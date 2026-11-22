@@ -1,0 +1,141 @@
+package com.audiostream.monitor
+
+import android.os.Handler
+import android.os.Looper
+import android.util.Log
+import com.google.gson.Gson
+import com.google.gson.JsonObject
+import okhttp3.*
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
+
+class MonitorSocketManager(private val gson: Gson = Gson()) {
+
+    companion object {
+        private const val TAG = "MonitorSocketManager"
+        private const val RECONNECT_DELAY_MS = 3000L
+    }
+
+    interface SocketEventListener {
+        fun onConnected()
+        fun onDisconnected(reason: String)
+        fun onTelemetryReceived(telemetry: TelemetryEvent)
+        fun onRawTelemetryLine(line: String)
+    }
+
+    private val client = OkHttpClient.Builder()
+        .connectTimeout(10, TimeUnit.SECONDS)
+        .readTimeout(0, TimeUnit.MILLISECONDS)
+        .pingInterval(15, TimeUnit.SECONDS)
+        .build()
+
+    private var currentWebSocket: WebSocket? = null
+    private var isManuallyClosed = AtomicBoolean(false)
+    private var currentServerUrl: String = ""
+    private val mainHandler = Handler(Looper.getMainLooper())
+    private var listener: SocketEventListener? = null
+
+    fun setListener(listener: SocketEventListener?) {
+        this.listener = listener
+    }
+
+    fun connect(serverUrl: String) {
+        if (serverUrl.isBlank()) return
+        currentServerUrl = serverUrl.trim().removeSuffix("/")
+        isManuallyClosed.set(false)
+        connectInternal()
+    }
+
+    fun disconnect() {
+        isManuallyClosed.set(true)
+        mainHandler.removeCallbacksAndMessages(null)
+        currentWebSocket?.close(1000, "User disconnected")
+        currentWebSocket = null
+    }
+
+    private fun connectInternal() {
+        if (isManuallyClosed.get()) return
+
+        val wsScheme = if (currentServerUrl.startsWith("https://", ignoreCase = true)) "wss://" else "ws://"
+        val hostPart = currentServerUrl
+            .removePrefix("https://")
+            .removePrefix("http://")
+        val fullWsUrl = "$wsScheme$hostPart/ws/device?client_id=android_monitor"
+
+        Log.d(TAG, "Connecting to WebSocket: $fullWsUrl")
+
+        val request = Request.Builder()
+            .url(fullWsUrl)
+            .build()
+
+        currentWebSocket = client.newWebSocket(request, object : WebSocketListener() {
+            override fun onOpen(webSocket: WebSocket, response: Response) {
+                Log.i(TAG, "WebSocket connected successfully to $fullWsUrl")
+                mainHandler.post {
+                    listener?.onConnected()
+                }
+            }
+
+            override fun onMessage(webSocket: WebSocket, text: String) {
+                handleIncomingMessage(text)
+            }
+
+            override fun onClosing(webSocket: WebSocket, code: Int, reason: String) {
+                Log.d(TAG, "WebSocket closing: $code / $reason")
+            }
+
+            override fun onClosed(webSocket: WebSocket, code: Int, reason: String) {
+                Log.w(TAG, "WebSocket closed: $code / $reason")
+                mainHandler.post {
+                    listener?.onDisconnected("Closed: $reason")
+                }
+                scheduleReconnect()
+            }
+
+            override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
+                val errorMsg = t.localizedMessage ?: "Connection error"
+                Log.e(TAG, "WebSocket failure: $errorMsg", t)
+                mainHandler.post {
+                    listener?.onDisconnected(errorMsg)
+                }
+                scheduleReconnect()
+            }
+        })
+    }
+
+    private fun scheduleReconnect() {
+        if (isManuallyClosed.get()) return
+        mainHandler.postDelayed({
+            if (!isManuallyClosed.get()) {
+                Log.d(TAG, "Attempting WebSocket reconnect...")
+                connectInternal()
+            }
+        }, RECONNECT_DELAY_MS)
+    }
+
+    private fun handleIncomingMessage(jsonText: String) {
+        try {
+            val root = gson.fromJson(jsonText, JsonObject::class.java) ?: return
+            val msgType = root.get("type")?.asString ?: ""
+
+            when (msgType) {
+                "live_telemetry" -> {
+                    val event = gson.fromJson(root, TelemetryEvent::class.java)
+                    val rawLine = event.toPureTelemetryLine()
+                    mainHandler.post {
+                        listener?.onTelemetryReceived(event)
+                        listener?.onRawTelemetryLine(rawLine)
+                    }
+                }
+                "connected" -> {
+                    Log.i(TAG, "Gateway acknowledged client registration: $jsonText")
+                }
+                else -> {
+                    // Non-telemetry messages (system pings/acks) are filtered out to keep feed 100% pure
+                }
+            }
+        } catch (e: Exception) {
+            Log.e(TAG, "Error parsing WS message: ${e.message}")
+        }
+    }
+}

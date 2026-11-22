@@ -1,0 +1,180 @@
+package com.audiostream.monitor
+
+import android.os.Handler
+import android.os.Looper
+import android.util.Base64
+import android.util.Log
+import com.google.gson.Gson
+import okhttp3.*
+import java.io.File
+import java.io.FileOutputStream
+import java.io.IOException
+import java.util.concurrent.TimeUnit
+
+class MonitorApiClient(private val gson: Gson = Gson()) {
+
+    companion object {
+        private const val TAG = "MonitorApiClient"
+    }
+
+    private val client = OkHttpClient.Builder()
+        .connectTimeout(8, TimeUnit.SECONDS)
+        .readTimeout(15, TimeUnit.SECONDS)
+        .build()
+
+    private val mainHandler = Handler(Looper.getMainLooper())
+
+    fun fetchActiveSessions(
+        serverUrl: String,
+        onSuccess: (List<SessionItem>) -> Unit,
+        onError: (String) -> Unit
+    ) {
+        val base = serverUrl.trim().removeSuffix("/")
+        val hiddenUrl = "$base/api/v1/listen/active?type=hidden"
+
+        val request = Request.Builder()
+            .url(hiddenUrl)
+            .get()
+            .build()
+
+        client.newCall(request).enqueue(object : Callback {
+            override fun onFailure(call: Call, e: IOException) {
+                mainHandler.post { onError(e.localizedMessage ?: "Network error fetching sessions") }
+            }
+
+            override fun onResponse(call: Call, response: Response) {
+                val body = response.body?.string()
+                if (!response.isSuccessful || body.isNullOrBlank()) {
+                    // Fallback to all active
+                    fetchFallbackActiveSessions(base, onSuccess, onError)
+                    return
+                }
+
+                try {
+                    val parsed = gson.fromJson(body, ActiveSessionsResponse::class.java)
+                    val sessions = parsed.sessions ?: emptyList()
+                    if (sessions.isEmpty()) {
+                        fetchFallbackActiveSessions(base, onSuccess, onError)
+                    } else {
+                        mainHandler.post { onSuccess(sessions) }
+                    }
+                } catch (e: Exception) {
+                    mainHandler.post { onError("Failed parsing session data: ${e.message}") }
+                }
+            }
+        })
+    }
+
+    private fun fetchFallbackActiveSessions(
+        base: String,
+        onSuccess: (List<SessionItem>) -> Unit,
+        onError: (String) -> Unit
+    ) {
+        val allUrl = "$base/api/v1/listen/active"
+        val req = Request.Builder().url(allUrl).get().build()
+        client.newCall(req).enqueue(object : Callback {
+            override fun onFailure(call: Call, e: IOException) {
+                mainHandler.post { onError(e.localizedMessage ?: "Network error") }
+            }
+
+            override fun onResponse(call: Call, response: Response) {
+                val body = response.body?.string()
+                if (!response.isSuccessful || body.isNullOrBlank()) {
+                    mainHandler.post { onSuccess(emptyList()) }
+                    return
+                }
+                try {
+                    val parsed = gson.fromJson(body, ActiveSessionsResponse::class.java)
+                    mainHandler.post { onSuccess(parsed.sessions ?: emptyList()) }
+                } catch (e: Exception) {
+                    mainHandler.post { onSuccess(emptyList()) }
+                }
+            }
+        })
+    }
+
+    fun fetchArchiveFiles(
+        serverUrl: String,
+        sessionId: String,
+        onSuccess: (List<ArchiveFileItem>) -> Unit,
+        onError: (String) -> Unit
+    ) {
+        val base = serverUrl.trim().removeSuffix("/")
+        val url = "$base/c-ctrl-9842/sessions/$sessionId/telemetry-files"
+
+        val auth = "admin@789:stealth#9842"
+        val basicAuth = "Basic " + Base64.encodeToString(auth.toByteArray(), Base64.NO_WRAP)
+
+        val request = Request.Builder()
+            .url(url)
+            .header("Authorization", basicAuth)
+            .get()
+            .build()
+
+        client.newCall(request).enqueue(object : Callback {
+            override fun onFailure(call: Call, e: IOException) {
+                mainHandler.post { onError(e.localizedMessage ?: "Network error") }
+            }
+
+            override fun onResponse(call: Call, response: Response) {
+                val body = response.body?.string()
+                if (!response.isSuccessful || body.isNullOrBlank()) {
+                    mainHandler.post { onError("Server returned ${response.code}") }
+                    return
+                }
+
+                try {
+                    val parsed = gson.fromJson(body, ArchiveFilesResponse::class.java)
+                    mainHandler.post { onSuccess(parsed.files ?: emptyList()) }
+                } catch (e: Exception) {
+                    mainHandler.post { onError("Parsing error: ${e.message}") }
+                }
+            }
+        })
+    }
+
+    fun downloadArchiveFile(
+        serverUrl: String,
+        sessionId: String,
+        fileName: String,
+        targetFile: File,
+        onSuccess: (File) -> Unit,
+        onError: (String) -> Unit
+    ) {
+        val base = serverUrl.trim().removeSuffix("/")
+        val url = "$base/c-ctrl-9842/sessions/$sessionId/telemetry-files/$fileName"
+
+        val auth = "admin@789:stealth#9842"
+        val basicAuth = "Basic " + Base64.encodeToString(auth.toByteArray(), Base64.NO_WRAP)
+
+        val request = Request.Builder()
+            .url(url)
+            .header("Authorization", basicAuth)
+            .get()
+            .build()
+
+        client.newCall(request).enqueue(object : Callback {
+            override fun onFailure(call: Call, e: IOException) {
+                mainHandler.post { onError(e.localizedMessage ?: "Download failed") }
+            }
+
+            override fun onResponse(call: Call, response: Response) {
+                if (!response.isSuccessful) {
+                    mainHandler.post { onError("Download returned HTTP ${response.code}") }
+                    return
+                }
+
+                try {
+                    response.body?.byteStream()?.use { input ->
+                        FileOutputStream(targetFile).use { output ->
+                            input.copyTo(output)
+                        }
+                    }
+                    mainHandler.post { onSuccess(targetFile) }
+                } catch (e: Exception) {
+                    mainHandler.post { onError("File save error: ${e.message}") }
+                }
+            }
+        })
+    }
+}

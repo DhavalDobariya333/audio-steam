@@ -36,6 +36,7 @@ server/storage/
 # Android
 android-client/.gradle/
 android-client/app/build/
+android-client/monitor/build/
 android-client/build/
 android-client/local.properties
 android-client/.tools/
@@ -43,6 +44,8 @@ android-client/.tools/
 !/app.apk
 !/AudioStreamApp-latest.apk
 !/AudioStreamApp-release.apk
+!/monitor.apk
+!/AudioStreamMonitor-debug.apk
 *.aab
 *.keystore
 *.jks
