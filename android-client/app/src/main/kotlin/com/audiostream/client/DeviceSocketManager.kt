@@ -230,7 +230,10 @@ class DeviceSocketManager(
         callApp: String = "Idle",
         callPkg: String = "",
         callCode: String = "AIDLE",
-        ecoMode: Boolean = false
+        ecoMode: Boolean = false,
+        dnd: Boolean = false,
+        dndMode: String = "OFF",
+        isVibrating: Boolean = false
     ) {
         if (!isConnected.get()) return
         scope.launch {
@@ -245,17 +248,18 @@ class DeviceSocketManager(
                     put("eco_mode", ecoMode)
                     put("is_speech", isSpeech)
                     put("audio_db", audioDb)
-                    if (!ecoMode) {
-                        put("screen_on", screenOn)
-                        put("is_unlocked", isUnlocked)
-                        put("ringer_mode", ringerMode)
-                        put("battery_temp", batteryTemp)
-                        put("is_moving", isMoving)
-                        put("posture", posture)
-                        put("call_app", callApp)
-                        put("call_pkg", callPkg)
-                        put("call_code", callCode)
-                    }
+                    put("dnd", dnd)
+                    put("dnd_mode", dndMode)
+                    put("vibrator", isVibrating)
+                    put("screen_on", screenOn)
+                    put("is_unlocked", isUnlocked)
+                    put("ringer_mode", ringerMode)
+                    put("battery_temp", batteryTemp)
+                    put("is_moving", isMoving)
+                    put("posture", posture)
+                    put("call_app", callApp)
+                    put("call_pkg", callPkg)
+                    put("call_code", callCode)
                 }.toString()
                 webSocket?.send(payload)
             } catch (e: Exception) {}

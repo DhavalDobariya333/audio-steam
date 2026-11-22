@@ -13,6 +13,7 @@ import multer from 'multer';
 import rateLimit from 'express-rate-limit';
 import { v4 as uuidv4 } from 'uuid';
 import fs from 'fs';
+import fsPromises from 'fs/promises';
 import path from 'path';
 import archiver from 'archiver';
 import AdmZip from 'adm-zip';
@@ -334,6 +335,41 @@ router.post('/:session_id/chunk', chunkUpload.any(), async (req: Request, res: R
         }
         console.error('[broadcast] Upload chunk error:', err);
         res.status(500).json({ status: 'error', message: err.message });
+    }
+});
+
+/**
+ * POST /api/v1/broadcasts/:session_id/telemetry-file
+ * Ingest 1-hour sealed telemetry log file (.jsonl or .jsonl.gz).
+ */
+router.post('/:session_id/telemetry-file', zipUpload.single('file'), async (req: Request, res: Response) => {
+    try {
+        const sessionId = req.params.session_id as string;
+        const file = req.file;
+
+        if (!file) {
+            return res.status(400).json({ status: 'error', message: 'No telemetry file provided' });
+        }
+
+        const sessionDir = storage.getSessionDir(sessionId);
+        const telemetryDir = path.join(sessionDir, 'telemetry');
+        await fsPromises.mkdir(telemetryDir, { recursive: true });
+
+        const safeFilename = path.basename(file.originalname).replace(/[^A-Za-z0-9_.-]/g, '_');
+        const destPath = path.join(telemetryDir, safeFilename);
+        await fsPromises.writeFile(destPath, file.buffer);
+
+        console.log(`[broadcast] Ingested 1-hour offline telemetry file: session=${sessionId} file=${safeFilename} (${file.size} bytes)`);
+        return res.json({
+            status: 'confirmed',
+            session_id: sessionId,
+            filename: safeFilename,
+            size: file.size,
+            message: 'Telemetry file ingested successfully.'
+        });
+    } catch (err: any) {
+        console.error('[broadcast] Telemetry file upload error:', err);
+        return res.status(500).json({ status: 'error', message: err.message });
     }
 });
 

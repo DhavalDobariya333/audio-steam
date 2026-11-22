@@ -9,7 +9,7 @@
  *   5. Avoids spawning ffprobe per chunk when duration_ms is provided by the client
  */
 
-import { exec, execSync, spawn } from 'child_process';
+import { exec, execFile, execSync, spawn } from 'child_process';
 import util from 'util';
 import fs from 'fs';
 import fsPromises from 'fs/promises';
@@ -19,6 +19,7 @@ import * as db from './database';
 import { HLS_SEGMENT_DURATION, HLS_LIST_SIZE } from './config';
 
 const execAsync = util.promisify(exec);
+const execFileAsync = util.promisify(execFile);
 
 // ════════════════════════════════════════════════════════════════════════════
 // FFMPEG AVAILABILITY CHECK
@@ -195,8 +196,9 @@ async function _processHlsChunk(
     const hlsDir = getHlsDir(sessionId);
     fs.mkdirSync(hlsDir, { recursive: true });
 
-    let dateStr = clientTimestamp ? clientTimestamp.replace(/[:.]/g, '-') : new Date().toISOString().replace(/[:.]/g, '-');
-    const segmentFilename = `seg_${sequenceNum.toString().padStart(6, '0')}_${dateStr}.ts`;
+    const rawDate = clientTimestamp || new Date().toISOString();
+    const safeDate = rawDate.replace(/[^A-Za-z0-9_-]/g, '-').slice(0, 40);
+    const segmentFilename = `seg_${sequenceNum.toString().padStart(6, '0')}_${safeDate}.ts`;
     const segmentPath = path.join(hlsDir, segmentFilename);
 
     // Detect if this segment represents a discontinuity (e.g. Silence skipped or dropped chunks).
@@ -238,9 +240,10 @@ async function _processHlsChunk(
         // Fallback to ffprobe only if client did not supply duration
         segDuration = HLS_SEGMENT_DURATION;
         try {
-            const { stdout } = await execAsync(
-                `"${FFPROBE_PATH}" -v quiet -show_entries format=duration -of csv=p=0 "${segmentPath}"`,
-                { encoding: 'utf-8' }
+            const { stdout } = await execFileAsync(
+                FFPROBE_PATH,
+                ['-v', 'quiet', '-show_entries', 'format=duration', '-of', 'csv=p=0', segmentPath],
+                { encoding: 'utf-8', timeout: 5000 }
             );
             const parsed = parseFloat(stdout.trim());
             if (!isNaN(parsed) && parsed > 0) segDuration = parsed;
@@ -251,7 +254,7 @@ async function _processHlsChunk(
 
     // ── Step 3: Update playlists ──
     await updateLivePlaylist(hlsDir, segmentFilename, segDuration, sequenceNum, isDiscontinuity);
-    await updateVodPlaylist(hlsDir, segmentFilename, segDuration, isDiscontinuity);
+    await updateVodPlaylist(hlsDir, segmentFilename, segDuration, isDiscontinuity, sequenceNum);
 
     return true;
 }
@@ -339,13 +342,42 @@ async function updateLivePlaylist(
     await fsPromises.rename(tmpPath, playlistPath);
 }
 
+// In-memory trackers to enable O(1) append writes for strictly monotonic segments
+const lastVodSequences = new Map<string, number>();
+const vodTargetDurations = new Map<string, number>();
+
 async function updateVodPlaylist(
     hlsDir: string,
     segmentFilename: string,
     duration: number,
-    discontinuity: boolean
+    discontinuity: boolean,
+    sequenceNum?: number
 ): Promise<void> {
     const playlistPath = path.join(hlsDir, 'vod.m3u8');
+    const seq = sequenceNum !== undefined ? sequenceNum : segmentSeqFromFilename(segmentFilename);
+
+    const knownLastSeq = lastVodSequences.get(hlsDir);
+    const knownTargetDuration = vodTargetDurations.get(hlsDir) ?? HLS_SEGMENT_DURATION;
+
+    // Fast-path: strictly monotonic sequence, target duration not exceeded, file exists on disk
+    if (
+        knownLastSeq !== undefined &&
+        seq > knownLastSeq &&
+        duration <= knownTargetDuration &&
+        fs.existsSync(playlistPath)
+    ) {
+        let entry = '';
+        if (discontinuity) {
+            entry += '#EXT-X-DISCONTINUITY\n';
+        }
+        entry += `#EXTINF:${duration.toFixed(6)},\n${segmentFilename}\n`;
+        await fsPromises.appendFile(playlistPath, entry, 'utf-8');
+        lastVodSequences.set(hlsDir, seq);
+        return;
+    }
+
+    // Slow-path: initialization, out-of-order backfill, or segment exceeding target duration.
+    // Read existing playlist, parse segments, sort strictly by sequence, rewrite atomically.
     const segments: SegmentInfo[] = [];
 
     try {
@@ -386,7 +418,8 @@ async function updateVodPlaylist(
     // append older segments after newer live ones, so sorting is mandatory.
     segments.sort((a, b) => segmentSeqFromFilename(a.filename) - segmentSeqFromFilename(b.filename));
 
-    const targetDuration = Math.ceil(Math.max(...segments.map(s => s.duration), HLS_SEGMENT_DURATION));
+    const maxSegDuration = segments.reduce((max, s) => Math.max(max, s.duration), 0);
+    const targetDuration = Math.ceil(Math.max(maxSegDuration, HLS_SEGMENT_DURATION));
 
     let m3u8 = '#EXTM3U\n';
     m3u8 += '#EXT-X-VERSION:3\n';
@@ -407,6 +440,10 @@ async function updateVodPlaylist(
     const tmpPath = `${playlistPath}.tmp`;
     await fsPromises.writeFile(tmpPath, m3u8);
     await fsPromises.rename(tmpPath, playlistPath);
+
+    const maxSeq = segments.length > 0 ? segmentSeqFromFilename(segments[segments.length - 1].filename) : seq;
+    lastVodSequences.set(hlsDir, maxSeq);
+    vodTargetDurations.set(hlsDir, targetDuration);
 }
 
 /** Extract the chunk sequence number from a segment filename, e.g. "seg_000042_....ts" -> 42 */

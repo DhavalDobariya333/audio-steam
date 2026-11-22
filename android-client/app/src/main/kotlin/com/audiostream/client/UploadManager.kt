@@ -468,6 +468,11 @@ class UploadManager(
     // SESSION MANAGEMENT
     // ══════════════════════════════════════════════════════════════════════
 
+    fun getActiveSessionId(streamType: String = "hidden"): String? {
+        val isMain = (streamType == "main")
+        return if (isMain) activeMainSessionId else activeHiddenSessionId
+    }
+
     private fun ensureSession(streamType: String): String? {
         val isMain = (streamType == "main")
         val current = if (isMain) activeMainSessionId else activeHiddenSessionId
@@ -683,26 +688,14 @@ class UploadManager(
                     false
                 }
             } else {
-                onLog("Upload failed: HTTP ${response.code}")
-                if (chunk.retryCount >= 10) {
-                    onLog("⚠️ Max retries (10) reached for ${file.name}; skipping to unblock stream")
-                    dao.markCompleted(chunk.uuid)
-                    storageManager.deleteChunkFile(chunk.filePath)
-                } else {
-                    dao.markFailed(chunk.uuid)
-                }
+                onLog("Upload failed: HTTP ${response.code} (Chunk: ${file.name}, Attempt: ${chunk.retryCount + 1})")
+                dao.markFailed(chunk.uuid)
                 updateStats()
                 false
             }
         } catch (e: Exception) {
-            onLog("Upload error: ${e.message}")
-            if (chunk.retryCount >= 10) {
-                onLog("⚠️ Max retries (10) reached for ${file.name}; skipping to unblock stream")
-                dao.markCompleted(chunk.uuid)
-                storageManager.deleteChunkFile(chunk.filePath)
-            } else {
-                dao.markFailed(chunk.uuid)
-            }
+            onLog("Upload error: ${e.message} (Chunk: ${file.name}, Attempt: ${chunk.retryCount + 1})")
+            dao.markFailed(chunk.uuid)
             updateStats()
             false
         }

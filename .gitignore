@@ -25,6 +25,8 @@ env/
 
 # Server data
 recordings/
+logs/
+server/logs/
 server/public/storage/
 server/storage/
 *.db

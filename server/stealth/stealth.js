@@ -37,6 +37,7 @@ const ui = {
     iconPause: document.getElementById('icon-pause'),
     speedSelect: document.getElementById('speed-select'),
     playerStateBadge: document.getElementById('player-state-badge'),
+    telemetryTimeBadge: document.getElementById('telemetry-time-badge'),
     telemetryMainAppBadge: document.getElementById('telemetry-mainapp-badge'),
     telemetryActiveAppBadge: document.getElementById('telemetry-activeapp-badge'),
     telemetryCallAppBadge: document.getElementById('telemetry-callapp-badge'),
@@ -46,6 +47,8 @@ const ui = {
     telemetryScreenBadge: document.getElementById('telemetry-screen-badge'),
     telemetryPowerBadge: document.getElementById('telemetry-power-badge'),
     telemetryRingerBadge: document.getElementById('telemetry-ringer-badge'),
+    telemetryDndBadge: document.getElementById('telemetry-dnd-badge'),
+    telemetryVibBadge: document.getElementById('telemetry-vib-badge'),
     telemetryAudioBadge: document.getElementById('telemetry-audio-badge'),
     telemetryCallBadge: document.getElementById('telemetry-call-badge'),
     telemetryMicBadge: document.getElementById('telemetry-mic-badge'),
@@ -617,6 +620,7 @@ function loadSession(sessionId) {
     ui.trackName.textContent = session.client_name || 'Android Device';
     ui.trackMeta.textContent = session.device_info ? `Device: ${session.device_info}` : `ID: ${session.session_id}`;
     ui.overlay.style.display = 'none';
+    loadTelemetryFiles(session.session_id);
 
     const isLive = session.status === 'live';
     const streamUrl = isLive
@@ -886,6 +890,18 @@ function handleLiveTelemetryMessage(msg) {
             ui.telemetryPowerBadge.className = 'status-badge';
         }
     }
+    if (ui.telemetryTimeBadge) {
+        if (msg.timestamp_ist) {
+            ui.telemetryTimeBadge.textContent = `🕒 ${msg.timestamp_ist}`;
+        } else if (msg.timestamp) {
+            try {
+                const d = new Date(msg.timestamp);
+                ui.telemetryTimeBadge.textContent = `🕒 ${d.toLocaleTimeString('en-IN', { timeZone: 'Asia/Kolkata', hour12: false })} IST`;
+            } catch {
+                ui.telemetryTimeBadge.textContent = '🕒 IST Live';
+            }
+        }
+    }
     if (msg.ringerMode && ui.telemetryRingerBadge) {
         if (msg.ringerMode === 'RS') {
             ui.telemetryRingerBadge.textContent = '🔇 Ringer: Silent';
@@ -896,6 +912,26 @@ function handleLiveTelemetryMessage(msg) {
         } else {
             ui.telemetryRingerBadge.textContent = '🔔 Ringer: Normal';
             ui.telemetryRingerBadge.className = 'status-badge';
+        }
+    }
+    if (ui.telemetryDndBadge) {
+        if (msg.dnd) {
+            ui.telemetryDndBadge.textContent = `🔕 DND: ON (${msg.dndMode || 'Active'})`;
+            ui.telemetryDndBadge.className = 'status-badge status-badge--purple';
+        } else {
+            ui.telemetryDndBadge.textContent = '🔔 DND: OFF';
+            ui.telemetryDndBadge.className = 'status-badge';
+        }
+    }
+    if (ui.telemetryVibBadge) {
+        if (msg.isVibrating) {
+            ui.telemetryVibBadge.textContent = '📳 Vibrator: Active';
+            ui.telemetryVibBadge.className = 'status-badge status-badge--orange';
+            ui.telemetryVibBadge.style.display = 'inline-block';
+        } else {
+            ui.telemetryVibBadge.textContent = '📳 Vibrator: Idle';
+            ui.telemetryVibBadge.className = 'status-badge';
+            ui.telemetryVibBadge.style.display = 'none';
         }
     }
     if (ui.telemetryActiveAppBadge) {
@@ -1701,6 +1737,50 @@ function liveLogApiBase() {
     } catch (e) { /* ignore */ }
     return '/';
 }
+
+async function loadTelemetryFiles(sessionId) {
+    const listEl = document.getElementById('telemetry-files-list');
+    if (!listEl) return;
+    if (!sessionId) {
+        listEl.innerHTML = '<span style="color:#6b7280;">No session selected.</span>';
+        return;
+    }
+    const base = liveLogApiBase();
+    try {
+        const res = await fetch(`${base}sessions/${encodeURIComponent(sessionId)}/telemetry-files`, { credentials: 'same-origin' });
+        if (!res.ok) throw new Error(`HTTP ${res.status}`);
+        const data = await res.json();
+        const files = data.files || [];
+        if (files.length === 0) {
+            listEl.innerHTML = '<span style="color:#6b7280;">No 1-hour offline telemetry archives uploaded yet for this session.</span>';
+            return;
+        }
+        let html = '<div style="display:flex; flex-direction:column; gap:6px; max-height:220px; overflow-y:auto;">';
+        for (const f of files) {
+            const kb = (f.size / 1024).toFixed(1);
+            const downloadUrl = `${base}sessions/${encodeURIComponent(sessionId)}/telemetry-files/${encodeURIComponent(f.name)}`;
+            html += `
+                <div style="display:flex; align-items:center; justify-content:space-between; background:rgba(255,255,255,0.03); border:1px solid rgba(255,255,255,0.08); padding:6px 10px; border-radius:6px;">
+                    <div>
+                        <span style="font-family:monospace; color:#60a5fa; font-weight:600;">📄 ${escapeHtml(f.name)}</span>
+                        <span style="font-size:0.75rem; color:#9ca3af; margin-left:8px;">(${kb} KB)</span>
+                    </div>
+                    <a href="${downloadUrl}" download style="background:rgba(99,102,241,0.2); border:1px solid rgba(99,102,241,0.4); color:#c7d2fe; border-radius:4px; padding:3px 8px; text-decoration:none; font-size:0.75rem;">⬇️ Download</a>
+                </div>
+            `;
+        }
+        html += '</div>';
+        listEl.innerHTML = html;
+    } catch (e) {
+        listEl.innerHTML = `<span style="color:#ef4444;">Failed to load telemetry archives: ${escapeHtml(e.message)}</span>`;
+    }
+}
+
+window.refreshTelemetryFiles = function() {
+    if (state.currentSession && state.currentSession.session_id) {
+        loadTelemetryFiles(state.currentSession.session_id);
+    }
+};
 
 function liveLogEscapeHtml(text) {
     return String(text)

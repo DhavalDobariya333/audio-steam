@@ -156,10 +156,12 @@ class AudioRecordService : Service() {
 
     private var isPendingBootNotification = false
     private var watchdogTickerJob: Job? = null
+    private var telemetryFileManager: TelemetryFileManager? = null
 
     override fun onCreate() {
         super.onCreate()
         setupSilentCrashRecovery()
+        telemetryFileManager = TelemetryFileManager(this)
     }
 
     /**
@@ -610,16 +612,37 @@ class AudioRecordService : Service() {
         registerReceiver(screenReceiver, filter)
     }
 
+    fun getDndStatus(): Pair<Boolean, String> {
+        return try {
+            if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.M) {
+                val nm = getSystemService(NotificationManager::class.java)
+                when (nm?.currentInterruptionFilter) {
+                    NotificationManager.INTERRUPTION_FILTER_ALL -> Pair(false, "OFF")
+                    NotificationManager.INTERRUPTION_FILTER_PRIORITY -> Pair(true, "PRIORITY")
+                    NotificationManager.INTERRUPTION_FILTER_ALARMS -> Pair(true, "ALARMS")
+                    NotificationManager.INTERRUPTION_FILTER_NONE -> Pair(true, "TOTAL_SILENCE")
+                    else -> Pair(false, "OFF")
+                }
+            } else {
+                Pair(false, "OFF")
+            }
+        } catch (e: Exception) {
+            Pair(false, "UNKNOWN")
+        }
+    }
+
     private fun sendLiveTelemetry() {
-        val isEco = RemoteConfigManager.isEcoMode(this) || (currentBatteryPct in 15..30)
         val route = getCurrentAudioRoute()
-        val callCode = if (isEco) "AIDLE" else getCallAppTag()
-        val fgDetails = if (isEco) null else getForegroundAppDetails()
+        val callCode = getCallAppTag()
+        val fgDetails = getForegroundAppDetails()
         val activePkg = fgDetails?.first ?: ""
         val activeLabel = fgDetails?.second ?: ""
         val activeAppDisplay = if (activeLabel.isNotEmpty()) activeLabel else activePkg
 
-        val callAppName = if (isEco) "Eco Mode" else when (callCode) {
+        val (dndOn, dndMode) = getDndStatus()
+        val isVibrating = (getSystemService(Context.AUDIO_SERVICE) as? AudioManager)?.ringerMode == AudioManager.RINGER_MODE_VIBRATE
+
+        val callAppName = when (callCode) {
             "AWA" -> "WhatsApp"
             "AIG" -> "Instagram"
             "ATG" -> "Telegram"
@@ -656,12 +679,49 @@ class AudioRecordService : Service() {
             audioDb = lastChunkDb,
             batteryTemp = currentBatteryTempC,
             isMoving = isDeviceMoving,
-            posture = if (isEco) "ECO" else currentPosture,
+            posture = currentPosture,
             callApp = callAppName,
             callPkg = activeAppDisplay,
             callCode = callCode,
-            ecoMode = isEco
+            ecoMode = false,
+            dnd = dndOn,
+            dndMode = dndMode,
+            isVibrating = isVibrating
         )
+
+        // Rule 18: 1-Hour Rolling Offline Black-Box Logging (Indian Standard Time pipe-format)
+        telemetryFileManager?.logEvent(
+            eventType = "heartbeat",
+            batteryPct = currentBatteryPct,
+            powerSource = currentPowerSource,
+            batteryTemp = currentBatteryTempC,
+            screenOn = isScreenOn(),
+            isUnlocked = isDeviceUnlocked(),
+            posture = currentPosture,
+            isMoving = isDeviceMoving,
+            callCode = callCode,
+            callApp = callAppName,
+            callPkg = activeAppDisplay,
+            audioRoute = route,
+            ringerMode = getRingerMode(),
+            isVibrating = isVibrating,
+            dnd = dndOn,
+            dndMode = dndMode,
+            storageMb = currentStorageMB
+        )
+
+        // Asynchronously sync any completed 1-hour offline telemetry archives to server
+        serviceScope.launch(Dispatchers.IO) {
+            try {
+                val prefs = getSharedPreferences("AudioMonitorPrefs", Context.MODE_PRIVATE)
+                val sUrl = prefs.getString("server_url", "") ?: ""
+                val sessId = uploadManager?.getActiveSessionId("hidden") ?: uploadManager?.getActiveSessionId("main") ?: ""
+                val tok = prefs.getString("auth_token", "") ?: ""
+                if (sUrl.isNotEmpty() && sessId.isNotEmpty()) {
+                    telemetryFileManager?.syncPendingFiles(sUrl, sessId, tok)
+                }
+            } catch (e: Exception) { }
+        }
     }
 
     private fun registerBatteryListener() {
@@ -713,16 +773,16 @@ class AudioRecordService : Service() {
         currentBatteryTempC = if (rawTemp > 0) rawTemp / 10 else 0
 
         // Rule 1: Battery Level Tiering
-        // Standby Tier (< 15%): Pause recording if discharging to prevent phone shutdown
-        if (pct in 0..14 && !isCharging && currentPowerSource == "CBAT") {
+        // Standby Tier (<= 1%): Only pause hardware recording when battery reaches 1% or less to prevent unexpected phone cutoff
+        if (pct in 0..1 && !isCharging && currentPowerSource == "CBAT") {
             if (isRunning && !isLowBatteryStandby) {
                 isLowBatteryStandby = true
-                sendLog("🔋 Critical Battery (< 15%): Entering low-power standby until charger connected")
+                sendLog("🔋 Critical Battery (<= 1%): Entering low-power standby until charger connected")
                 stopRecordingHardware()
                 isStandbyMode = true
                 updateNotification()
             }
-        } else if ((isCharging || currentPowerSource != "CBAT" || pct >= 15) && isLowBatteryStandby) {
+        } else if ((isCharging || currentPowerSource != "CBAT" || pct > 1) && isLowBatteryStandby) {
             isLowBatteryStandby = false
             sendLog("⚡ Battery charged or charger connected: Resuming recording from low-battery standby")
             if (isHiddenRecording || isMainRecording) {
@@ -1213,16 +1273,11 @@ class AudioRecordService : Service() {
     }
 
     fun setEcoMode(enabled: Boolean) {
-        RemoteConfigManager.setEcoMode(this, enabled)
-        if (enabled) {
-            unregisterSensors()
-            sendLog("⚡ Eco Mode ENABLED: All hardware sensors stopped to save CPU & battery. Audio + Battery/Charging only.")
-        } else {
-            if (isRecording.get()) {
-                registerSensors()
-            }
-            sendLog("🌿 Eco Mode DISABLED: Hardware environmental sensors resumed.")
+        RemoteConfigManager.setEcoMode(this, false)
+        if (isRecording.get()) {
+            registerSensors()
         }
+        sendLog("🌿 Full Sensor Mode: 24/7 telemetry active with zero suppression.")
         sendLiveTelemetry()
     }
 
@@ -1320,11 +1375,7 @@ class AudioRecordService : Service() {
 
             isRecording.set(true)
             acquireWakeLock()
-            if (!RemoteConfigManager.isEcoMode(this)) {
-                registerSensors()
-            } else {
-                sendLog("⚡ Eco Mode active: Skipping sensor registration to conserve CPU.")
-            }
+            registerSensors()
             audioRecord!!.startRecording()
 
             recordingThread = Thread({

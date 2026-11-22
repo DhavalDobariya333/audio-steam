@@ -69,8 +69,11 @@ export function verifySessionToken(token: string): SessionData | null {
         .update(payload)
         .digest('hex');
 
-    // Constant-time comparison to prevent timing attacks
-    if (!crypto.timingSafeEqual(Buffer.from(signature), Buffer.from(expectedSignature))) {
+    const sigBuf = Buffer.from(signature, 'utf8');
+    const expectedBuf = Buffer.from(expectedSignature, 'utf8');
+
+    // Constant-time comparison to prevent timing attacks; verify lengths match first to prevent RangeError crash
+    if (sigBuf.length !== expectedBuf.length || !crypto.timingSafeEqual(sigBuf, expectedBuf)) {
         return null;
     }
 

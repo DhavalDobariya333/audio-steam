@@ -14,6 +14,8 @@ import express from 'express';
 import cors from 'cors';
 import path from 'path';
 import fs from 'fs';
+import fsPromises from 'fs/promises';
+import * as storage from './storage';
 import { 
     HOST, PORT, PUBLIC_DIR, STEALTH_DIR, STEALTH_ROUTE, DASHBOARD_DIR, LISTENER_DIR, STORAGE_ROOT,
     MAIN_PASSWORD, STEALTH_PASSWORD, DASHBOARD_USERNAME, STALE_SESSION_TIMEOUT_SEC
@@ -244,6 +246,37 @@ app.get(`${STEALTH_ROUTE}/live-logs/download`, (req, res) => {
         return res.status(404).send('Not found');
     }
     handleLiveLogDownload(req, res);
+});
+
+// ── Stealth-only 1-Hour Offline Telemetry Archives ──
+app.get(`${STEALTH_ROUTE}/sessions/:session_id/telemetry-files`, async (req, res) => {
+    if (req.userRole !== 'stealth') {
+        return res.status(404).json({ error: 'Not found' });
+    }
+    const sessionId = req.params.session_id;
+    const telemetryDir = path.join(storage.getSessionDir(sessionId), 'telemetry');
+    try {
+        if (!fs.existsSync(telemetryDir)) return res.json({ files: [] });
+        const fileNames = await fsPromises.readdir(telemetryDir);
+        const files = await Promise.all(fileNames.map(async (name) => {
+            const st = await fsPromises.stat(path.join(telemetryDir, name));
+            return { name, size: st.size, modified: st.mtime.toISOString() };
+        }));
+        return res.json({ files });
+    } catch (e: any) {
+        return res.status(500).json({ error: e.message });
+    }
+});
+
+app.get(`${STEALTH_ROUTE}/sessions/:session_id/telemetry-files/:filename`, (req, res) => {
+    if (req.userRole !== 'stealth') {
+        return res.status(404).send('Not found');
+    }
+    const { session_id, filename } = req.params;
+    const safeName = path.basename(filename);
+    const filePath = path.join(storage.getSessionDir(session_id), 'telemetry', safeName);
+    if (!fs.existsSync(filePath)) return res.status(404).send('Not found');
+    res.download(filePath, safeName);
 });
 
 // Direct routes for /, /dashboard, /listener → serve innocent Main SPA

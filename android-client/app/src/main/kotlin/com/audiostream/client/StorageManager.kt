@@ -35,34 +35,41 @@ class StorageManager(private val context: Context) {
         }
 
     /**
-     * Enforce a 200MB minimum free space limit.
-     * Deletes the oldest chunk files and archives until space is reclaimed.
+     * Enforce a safe minimum free space limit (50MB emergency threshold).
+     * First purges temporary crash leftovers.
+     * If space is still critically low, reclaims space by purging oldest archives first,
+     * maintaining local cache synchronization.
      */
     fun enforceStorageLimit() {
-        val requiredMB = 200L
+        // Clean orphaned crash temps first
+        cleanupTempFiles()
+
+        val emergencyThresholdMB = 50L
         while (true) {
             val availableMB = getAvailableSpace() / (1024 * 1024)
-            if (availableMB >= requiredMB) break
-            
-            // Need more space, first delete oldest chunk (.dat or .aac)
-            val oldestChunk = chunksDir.listFiles()
-                ?.filter { it.isFile && (it.extension == "dat" || it.extension == "aac") }
-                ?.minByOrNull { it.lastModified() }
-                
-            if (oldestChunk != null && oldestChunk.delete()) {
-                // Successfully deleted, loop will check space again
-                continue
-            }
+            if (availableMB >= emergencyThresholdMB) break
 
-            // If no loose chunks left, delete oldest archive zip
+            // If space is critically exhausted, delete oldest archive zip first
             val oldestArchive = archivesDir.listFiles()
                 ?.filter { it.isFile && it.extension == "zip" }
                 ?.minByOrNull { it.lastModified() }
             if (oldestArchive != null && oldestArchive.delete()) {
-                // Successfully deleted archive
                 continue
             }
-            
+
+            // Only if archives are exhausted and space is still critically low (<50MB),
+            // delete the oldest unuploaded chunk to prevent app SIGKILL/OOM crash,
+            // notifying cache to stay in sync.
+            val oldestChunk = chunksDir.listFiles()
+                ?.filter { it.isFile && (it.extension == "dat" || it.extension == "aac") }
+                ?.minByOrNull { it.lastModified() }
+
+            if (oldestChunk != null) {
+                if (deleteChunkFile(oldestChunk.absolutePath)) {
+                    continue
+                }
+            }
+
             break
         }
     }

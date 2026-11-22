@@ -201,6 +201,9 @@ function handleDeviceMessage(meta: DeviceSocketMeta, msg: any) {
                 const callPkg = msg.call_pkg;
                 const callCode = msg.call_code;
                 const ecoMode = msg.eco_mode === true || msg.eco_mode === 1;
+                const dnd = msg.dnd === true || msg.dnd === 1;
+                const dndMode = msg.dnd_mode || 'OFF';
+                const isVibrating = msg.vibrator === true || msg.vibrator === 1;
 
                 let routeStr = '';
                 if (route === 'JCK') routeStr = ' | 🎧 Jack';
@@ -231,9 +234,11 @@ function handleDeviceMessage(meta: DeviceSocketMeta, msg: any) {
                 let postureStr = posture === 'POCK' ? ' | 👖 Pocket' : (posture === 'DESK' ? ' | 🪵 Desk' : (posture === 'OPEN' ? ' | ✋ Hand' : ''));
                 let callStr = (callCode && callCode !== 'AIDLE') ? ` | 📞 ${callApp || 'Call'} (${callCode})` : '';
                 let activeStr = (callPkg && (screenOn === true || screenOn === 1)) ? ` | 📱 Using: ${callPkg}` : '';
+                let dndStr = dnd ? ` | 🔕 DND (${dndMode})` : '';
+                let vibStr = isVibrating ? ' | 📳 Vibrating' : '';
                 let ecoStr = ecoMode ? ' | ⚡ Eco Mode (Sensors Off)' : '';
 
-                const telemetrySummary = `🔋 ${battery}% | 💾 ${storageMb}MB free${routeStr}${screenStr}${powerStr}${ringerStr}${audioStr}${tempStr}${motionStr}${postureStr}${callStr}${activeStr}${ecoStr}`;
+                const telemetrySummary = `🔋 ${battery}% | 💾 ${storageMb}MB free${routeStr}${screenStr}${powerStr}${ringerStr}${audioStr}${tempStr}${motionStr}${postureStr}${callStr}${activeStr}${dndStr}${vibStr}${ecoStr}`;
                 console.log(`[ws] Telemetry from ${clientId}: ${telemetrySummary}`);
 
                 // Broadcast live telemetry to connected dashboards (e.g. hidden/stealth view)
@@ -256,7 +261,11 @@ function handleDeviceMessage(meta: DeviceSocketMeta, msg: any) {
                     callPkg,
                     callCode,
                     ecoMode,
-                    timestamp: new Date().toISOString()
+                    dnd,
+                    dndMode,
+                    isVibrating,
+                    timestamp: new Date().toISOString(),
+                    timestamp_ist: new Date().toLocaleString('en-IN', { timeZone: 'Asia/Kolkata', hour12: false }) + ' IST'
                 });
             }
             break;

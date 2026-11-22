@@ -17,6 +17,7 @@
  */
 
 import { Request, Response } from 'express';
+import fs from 'fs';
 import fsPromises from 'fs/promises';
 import path from 'path';
 import { LOG_DIR, LOG_FILE_MAX_MB, LOG_MAX_FILES } from './config';
@@ -42,18 +43,63 @@ let captureInstalled = false;
 let inInternalCall = false;
 
 // ══════════════════════════════════════════════════════════════════════════
-// PERSISTENT LOG FILE (rotating, survives restarts-until-redeploy)
-// ════════════════════════════════════════════════════════════════════════
+// PERSISTENT LOG FILE (buffered stream, rotating, survives restarts)
+// ══════════════════════════════════════════════════════════════════════════
 
 const LOG_FILE = path.join(LOG_DIR, 'server.log');
 const LOG_MAX_BYTES = LOG_FILE_MAX_MB * 1024 * 1024;
 
-/** Serialized appender — guarantees lines never interleave, never blocks callers. */
-let writeChain: Promise<void> = Promise.resolve();
+let logStream: fs.WriteStream | null = null;
+let currentLogSize = -1;
+let isRotating = false;
+const pendingWritesQueue: string[] = [];
 
-function rotateLogFiles(): Promise<void> {
-    return (async () => {
-        // server.log.(N-1) -> deleted; server.log.(N-2) -> .(N-1); ... server.log -> server.log.1
+function ensureLogDir(): void {
+    if (!fs.existsSync(LOG_DIR)) {
+        fs.mkdirSync(LOG_DIR, { recursive: true });
+    }
+}
+
+function initLogSize(): void {
+    if (currentLogSize < 0) {
+        try {
+            ensureLogDir();
+            if (fs.existsSync(LOG_FILE)) {
+                const st = fs.statSync(LOG_FILE);
+                currentLogSize = st.size;
+            } else {
+                currentLogSize = 0;
+            }
+        } catch {
+            currentLogSize = 0;
+        }
+    }
+}
+
+function getLogStream(): fs.WriteStream {
+    if (!logStream || logStream.destroyed) {
+        ensureLogDir();
+        initLogSize();
+        logStream = fs.createWriteStream(LOG_FILE, { flags: 'a', encoding: 'utf8' });
+        logStream.on('error', () => {
+            logStream = null;
+        });
+    }
+    return logStream;
+}
+
+async function rotateLogFiles(): Promise<void> {
+    if (isRotating) return;
+    isRotating = true;
+
+    try {
+        if (logStream) {
+            await new Promise<void>((resolve) => {
+                logStream?.end(() => resolve());
+            });
+            logStream = null;
+        }
+
         const oldest = path.join(LOG_DIR, `server.log.${LOG_MAX_FILES - 1}`);
         try { await fsPromises.rm(oldest, { force: true }); } catch { }
         for (let i = LOG_MAX_FILES - 2; i >= 1; i--) {
@@ -62,27 +108,46 @@ function rotateLogFiles(): Promise<void> {
             try { await fsPromises.rename(from, to); } catch { /* missing file: skip */ }
         }
         try { await fsPromises.rename(LOG_FILE, path.join(LOG_DIR, 'server.log.1')); } catch { }
-    })();
+        currentLogSize = 0;
+    } catch {
+        // Ignore rotation errors
+    } finally {
+        isRotating = false;
+        // Drain pending writes that arrived during rotation
+        if (pendingWritesQueue.length > 0) {
+            const queued = pendingWritesQueue.splice(0, pendingWritesQueue.length);
+            const stream = getLogStream();
+            for (const line of queued) {
+                currentLogSize += Buffer.byteLength(line, 'utf8');
+                stream.write(line);
+            }
+        }
+    }
 }
 
-/** Append one line to logs/server.log, rotating at LOG_FILE_MAX_MB. */
+/** Append one line to logs/server.log via buffered WriteStream, rotating at LOG_FILE_MAX_MB. */
 function persistLine(line: string): void {
-    writeChain = writeChain.then(async () => {
-        try {
-            try {
-                const st = await fsPromises.stat(LOG_FILE);
-                if (st.size + line.length > LOG_MAX_BYTES) {
-                    await rotateLogFiles();
-                }
-            } catch {
-                // current file doesn't exist yet — ensure the directory does
-            }
-            await fsPromises.mkdir(path.dirname(LOG_FILE), { recursive: true });
-            await fsPromises.appendFile(LOG_FILE, line, 'utf8');
-        } catch {
-            /* NEVER break the app because of log persistence */
-        }
-    });
+    initLogSize();
+
+    if (isRotating) {
+        pendingWritesQueue.push(line);
+        return;
+    }
+
+    const lineBytes = Buffer.byteLength(line, 'utf8');
+    if (currentLogSize + lineBytes > LOG_MAX_BYTES) {
+        pendingWritesQueue.push(line);
+        rotateLogFiles();
+        return;
+    }
+
+    currentLogSize += lineBytes;
+    try {
+        const stream = getLogStream();
+        stream.write(line);
+    } catch {
+        /* NEVER break the app because of log persistence */
+    }
 }
 
 /** Every rotated log file that exists, OLDEST first (for download). */
@@ -98,7 +163,16 @@ async function listLogFilesOldestFirst(): Promise<string[]> {
 
 /** Await until every queued persistence write has hit the disk. */
 export async function flushPendingWrites(): Promise<void> {
-    await writeChain;
+    if (isRotating) {
+        while (isRotating) {
+            await new Promise((resolve) => setTimeout(resolve, 20));
+        }
+    }
+    if (logStream && !logStream.destroyed) {
+        await new Promise<void>((resolve) => {
+            logStream?.write('', () => resolve());
+        });
+    }
 }
 
 /** Extract the leading [tag] from a log line, e.g. "[ws] Telemetry ..." -> "ws" */
