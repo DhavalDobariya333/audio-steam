@@ -198,11 +198,24 @@
 
                     <!-- 1-Hour Offline Telemetry Archives (Black-Box Flight Recorder) -->
                     <div id="stealth-telemetry-files-card" style="margin-top: 14px; background: rgba(10, 10, 18, 0.85); border: 1px solid rgba(124, 92, 252, 0.35); border-radius: 8px; padding: 12px 16px;">
-                        <div style="display: flex; align-items: center; justify-content: space-between; margin-bottom: 8px;">
-                            <span style="font-size: 0.8rem; color: #a78bfa; font-weight: 600; text-transform: uppercase; letter-spacing: 0.05em;">📁 1-Hour Offline Telemetry Archives (Sensor Black-Box)</span>
-                            <button id="btn-refresh-telemetry-files" onclick="refreshTelemetryFiles()" style="background: rgba(255, 255, 255, 0.08); border: 1px solid rgba(255, 255, 255, 0.12); color: #d1d5db; border-radius: 6px; padding: 4px 10px; font-size: 0.75rem; cursor: pointer;">🔄 Refresh</button>
+                        <div style="display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 8px; margin-bottom: 8px;">
+                            <span style="font-size: 0.8rem; color: #a78bfa; font-weight: 600; text-transform: uppercase; letter-spacing: 0.05em;">📁 Offline Telemetry Archives (WebSocket Black-Box)</span>
+                            <div style="display: flex; align-items: center; gap: 6px; flex-wrap: wrap;">
+                                <select id="telemetry-device-select" class="select-field select-field--sm" style="width: auto; min-width: 150px; padding: 4px 8px; font-size: 0.75rem;">
+                                    <option value="">Select Device...</option>
+                                </select>
+                                <button id="btn-sync-telemetry-now" onclick="syncTelemetryNow()" title="Request current hour & pending offline telemetry immediately via WebSocket" style="background: rgba(16, 185, 129, 0.18); border: 1px solid rgba(16, 185, 129, 0.45); color: #6ee7b7; border-radius: 6px; padding: 4px 10px; font-size: 0.75rem; font-weight: 600; cursor: pointer;">📤 Sync Now</button>
+                                <button id="btn-refresh-telemetry-files" onclick="refreshTelemetryFiles()" style="background: rgba(255, 255, 255, 0.08); border: 1px solid rgba(255, 255, 255, 0.12); color: #d1d5db; border-radius: 6px; padding: 4px 10px; font-size: 0.75rem; cursor: pointer;">🔄 Refresh</button>
+                            </div>
                         </div>
-                        <div id="telemetry-files-list" style="font-size: 0.8rem; color: #9ca3af;">Select a session or wait for stream to load telemetry archives.</div>
+                        <div id="telemetry-files-list" style="font-size: 0.8rem; color: #9ca3af;">Select a device or session to view offline telemetry archives.</div>
+                        <div id="telemetry-preview-box" style="display: none; margin-top: 10px; background: #05050c; border: 1px solid rgba(99, 102, 241, 0.35); border-radius: 6px; overflow: hidden;">
+                            <div style="display: flex; align-items: center; justify-content: space-between; padding: 6px 10px; background: rgba(99, 102, 241, 0.14); border-bottom: 1px solid rgba(99, 102, 241, 0.25);">
+                                <span id="telemetry-preview-title" style="font-family: monospace; font-size: 0.75rem; color: #c7d2fe; font-weight: 600;">Preview</span>
+                                <button type="button" onclick="closeTelemetryPreview()" style="background: none; border: none; color: #fca5a5; font-size: 0.8rem; cursor: pointer; padding: 2px 6px;">✕ Close</button>
+                            </div>
+                            <pre id="telemetry-preview-content" style="margin: 0; padding: 10px; max-height: 240px; overflow-y: auto; font-family: 'SF Mono', 'Cascadia Mono', Consolas, monospace; font-size: 11px; line-height: 1.5; color: #34d399; white-space: pre-wrap; word-break: break-word;"></pre>
+                        </div>
                     </div>
 
                     <!-- Hidden Audio Element -->

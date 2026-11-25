@@ -103,6 +103,7 @@ const ui = {
     remoteServerUrlInput: document.getElementById('remote-server-url-input'),
     btnRemoteSwitchUrl: document.getElementById('btn-remote-switch-url'),
     telemetryEcoBadge: document.getElementById('telemetry-eco-badge'),
+    telemetryDeviceSelect: document.getElementById('telemetry-device-select'),
 
     tabAll: document.getElementById('tab-all'),
     tabPlayer: document.getElementById('tab-player'),
@@ -194,6 +195,11 @@ function bindEvents() {
     if (ui.btnRemoteRestartApp) ui.btnRemoteRestartApp.addEventListener('click', () => sendRemoteRestart('app'));
     if (ui.btnRemoteSchedule) ui.btnRemoteSchedule.addEventListener('click', sendRemoteSchedule);
     if (ui.btnRemoteSwitchUrl) ui.btnRemoteSwitchUrl.addEventListener('click', sendRemoteSwitchUrl);
+    if (ui.telemetryDeviceSelect) {
+        ui.telemetryDeviceSelect.addEventListener('change', () => {
+            loadTelemetryFiles(state.currentSession?.session_id || null, ui.telemetryDeviceSelect.value);
+        });
+    }
     initStealthLatencyControls();
 
     ui.tabAll?.addEventListener('click', () => setViewMode('all'));
@@ -307,6 +313,16 @@ function initWebSocket() {
                 } else if (msg.type === 'config_updated' && msg.config) {
                     if (msg.config.chunk_duration_sec) {
                         updateStealthLatencyUI(msg.config.chunk_duration_sec);
+                    }
+                } else if (msg.type === 'telemetry_file_uploaded') {
+                    const who = msg.clientId || 'device';
+                    showToast(`📁 Telemetry synced from ${who}: ${msg.filename}`, 'success');
+                    const activeClient = ui.telemetryDeviceSelect?.value || state.currentSession?.client_name || '';
+                    if (!activeClient || activeClient === msg.clientId || (msg.sessionId && state.currentSession?.session_id === msg.sessionId)) {
+                        if (ui.telemetryDeviceSelect && !ui.telemetryDeviceSelect.value && msg.clientId) {
+                            ui.telemetryDeviceSelect.value = msg.clientId;
+                        }
+                        loadTelemetryFiles(state.currentSession?.session_id || null, ui.telemetryDeviceSelect?.value || msg.clientId);
                     }
                 }
             } catch (e) { }
@@ -467,6 +483,35 @@ function updateRemoteSelectUI() {
     });
     ui.remoteClientSelect.innerHTML = remoteHtml;
     ui.remoteClientSelect.value = selectedRemote;
+
+    if (ui.telemetryDeviceSelect) {
+        const prevTelemetryClient = ui.telemetryDeviceSelect.value;
+        let tHtml = '<option value="">Select Device...</option>';
+        allClients.forEach(c => {
+            const deviceData = state.deviceStatus.find(d => d.client_id === c);
+            const status = deviceData ? deviceData.status : 'offline';
+            let icon = '🔴';
+            if (status === 'recording') icon = '🟢';
+            else if (status === 'idle') icon = '🟡';
+            tHtml += `<option value="${escapeHtml(c)}">${icon} ${escapeHtml(c)} (${escapeHtml(status)})</option>`;
+        });
+        ui.telemetryDeviceSelect.innerHTML = tHtml;
+
+        const preferred = (prevTelemetryClient && allClients.includes(prevTelemetryClient))
+            ? prevTelemetryClient
+            : (selectedRemote && allClients.includes(selectedRemote))
+                ? selectedRemote
+                : (state.currentSession?.client_name && allClients.includes(state.currentSession.client_name))
+                    ? state.currentSession.client_name
+                    : (allClients[0] || '');
+
+        if (preferred) {
+            ui.telemetryDeviceSelect.value = preferred;
+            if (!prevTelemetryClient) {
+                loadTelemetryFiles(state.currentSession?.session_id || null, preferred);
+            }
+        }
+    }
 }
 
 function updateClientFilterUI(allSessions) {
@@ -620,7 +665,11 @@ function loadSession(sessionId) {
     ui.trackName.textContent = session.client_name || 'Android Device';
     ui.trackMeta.textContent = session.device_info ? `Device: ${session.device_info}` : `ID: ${session.session_id}`;
     ui.overlay.style.display = 'none';
-    loadTelemetryFiles(session.session_id);
+    if (ui.telemetryDeviceSelect && session.client_name) {
+        const opt = Array.from(ui.telemetryDeviceSelect.options).find(o => o.value === session.client_name);
+        if (opt) ui.telemetryDeviceSelect.value = session.client_name;
+    }
+    loadTelemetryFiles(session.session_id, session.client_name || ui.telemetryDeviceSelect?.value || '');
 
     const isLive = session.status === 'live';
     const streamUrl = isLive
@@ -1738,34 +1787,80 @@ function liveLogApiBase() {
     return '/';
 }
 
-async function loadTelemetryFiles(sessionId) {
+function escapeHtml(text) {
+    return liveLogEscapeHtml(text);
+}
+
+async function loadTelemetryFiles(sessionId = null, clientId = null) {
     const listEl = document.getElementById('telemetry-files-list');
     if (!listEl) return;
-    if (!sessionId) {
-        listEl.innerHTML = '<span style="color:#6b7280;">No session selected.</span>';
+
+    const targetSessionId = sessionId || state.currentSession?.session_id || '';
+    const targetClientId = clientId
+        || ui.telemetryDeviceSelect?.value
+        || state.currentSession?.client_name
+        || ui.remoteClientSelect?.value
+        || '';
+
+    if (!targetSessionId && !targetClientId) {
+        listEl.innerHTML = '<span style="color:#6b7280;">Select a device or session to load offline telemetry archives.</span>';
         return;
     }
+
     const base = liveLogApiBase();
     try {
-        const res = await fetch(`${base}sessions/${encodeURIComponent(sessionId)}/telemetry-files`, { credentials: 'same-origin' });
-        if (!res.ok) throw new Error(`HTTP ${res.status}`);
-        const data = await res.json();
-        const files = data.files || [];
+        const merged = new Map();
+
+        if (targetSessionId) {
+            const sRes = await fetch(`${base}sessions/${encodeURIComponent(targetSessionId)}/telemetry-files`, { credentials: 'same-origin' });
+            if (sRes.ok) {
+                const sData = await sRes.json();
+                for (const f of (sData.files || [])) {
+                    merged.set(f.name, {
+                        ...f,
+                        downloadUrl: `${base}sessions/${encodeURIComponent(targetSessionId)}/telemetry-files/${encodeURIComponent(f.name)}`,
+                    });
+                }
+            }
+        }
+
+        if (targetClientId) {
+            const dRes = await fetch(`${base}devices/${encodeURIComponent(targetClientId)}/telemetry-files`, { credentials: 'same-origin' });
+            if (dRes.ok) {
+                const dData = await dRes.json();
+                for (const f of (dData.files || [])) {
+                    merged.set(f.name, {
+                        ...f,
+                        downloadUrl: `${base}devices/${encodeURIComponent(targetClientId)}/telemetry-files/${encodeURIComponent(f.name)}`,
+                    });
+                }
+            }
+        }
+
+        const files = Array.from(merged.values()).sort((a, b) => b.name.localeCompare(a.name));
         if (files.length === 0) {
-            listEl.innerHTML = '<span style="color:#6b7280;">No 1-hour offline telemetry archives uploaded yet for this session.</span>';
+            listEl.innerHTML = `<span style="color:#6b7280;">No offline telemetry archives uploaded yet${targetClientId ? ` for ${escapeHtml(targetClientId)}` : ''}.</span>`;
             return;
         }
+
         let html = '<div style="display:flex; flex-direction:column; gap:6px; max-height:220px; overflow-y:auto;">';
         for (const f of files) {
             const kb = (f.size / 1024).toFixed(1);
-            const downloadUrl = `${base}sessions/${encodeURIComponent(sessionId)}/telemetry-files/${encodeURIComponent(f.name)}`;
+            const isLive = /_live\.(txt\.gz|jsonl\.gz)$/i.test(f.name);
+            const liveBadge = isLive
+                ? '<span style="margin-left:6px; padding:1px 6px; font-size:0.65rem; border-radius:4px; background:rgba(16,185,129,0.18); border:1px solid rgba(16,185,129,0.45); color:#6ee7b7;">LIVE HOUR</span>'
+                : '';
+            const modStr = f.modified ? ` • ${escapeHtml(formatIST(f.modified))}` : '';
             html += `
-                <div style="display:flex; align-items:center; justify-content:space-between; background:rgba(255,255,255,0.03); border:1px solid rgba(255,255,255,0.08); padding:6px 10px; border-radius:6px;">
-                    <div>
-                        <span style="font-family:monospace; color:#60a5fa; font-weight:600;">📄 ${escapeHtml(f.name)}</span>
-                        <span style="font-size:0.75rem; color:#9ca3af; margin-left:8px;">(${kb} KB)</span>
+                <div style="display:flex; align-items:center; justify-content:space-between; gap:8px; background:rgba(255,255,255,0.03); border:1px solid rgba(255,255,255,0.08); padding:6px 10px; border-radius:6px;">
+                    <div style="min-width:0; overflow:hidden;">
+                        <span style="font-family:monospace; color:#60a5fa; font-weight:600; word-break:break-all;">📄 ${escapeHtml(f.name)}</span>${liveBadge}
+                        <span style="font-size:0.75rem; color:#9ca3af; margin-left:8px;">(${kb} KB${modStr})</span>
                     </div>
-                    <a href="${downloadUrl}" download style="background:rgba(99,102,241,0.2); border:1px solid rgba(99,102,241,0.4); color:#c7d2fe; border-radius:4px; padding:3px 8px; text-decoration:none; font-size:0.75rem;">⬇️ Download</a>
+                    <div style="display:flex; align-items:center; gap:6px; flex-shrink:0;">
+                        <button type="button" data-url="${escapeHtml(f.downloadUrl)}" data-name="${escapeHtml(f.name)}" onclick="viewTelemetryArchiveFromBtn(this)" style="background:rgba(16,185,129,0.16); border:1px solid rgba(16,185,129,0.4); color:#6ee7b7; border-radius:4px; padding:3px 8px; font-size:0.75rem; cursor:pointer;">👁️ View</button>
+                        <a href="${escapeHtml(f.downloadUrl)}" download style="background:rgba(99,102,241,0.2); border:1px solid rgba(99,102,241,0.4); color:#c7d2fe; border-radius:4px; padding:3px 8px; text-decoration:none; font-size:0.75rem;">⬇️ Download</a>
+                    </div>
                 </div>
             `;
         }
@@ -1776,10 +1871,66 @@ async function loadTelemetryFiles(sessionId) {
     }
 }
 
-window.refreshTelemetryFiles = function() {
-    if (state.currentSession && state.currentSession.session_id) {
-        loadTelemetryFiles(state.currentSession.session_id);
+window.viewTelemetryArchiveFromBtn = function(btn) {
+    if (!btn) return;
+    return window.viewTelemetryArchive(btn.dataset.url || '', btn.dataset.name || '');
+};
+
+window.viewTelemetryArchive = async function(url, name) {
+    const box = document.getElementById('telemetry-preview-box');
+    const titleEl = document.getElementById('telemetry-preview-title');
+    const preEl = document.getElementById('telemetry-preview-content');
+    if (!box || !titleEl || !preEl) return;
+
+    titleEl.textContent = `📄 ${name}`;
+    preEl.textContent = 'Loading & decompressing telemetry archive...';
+    box.style.display = 'block';
+
+    try {
+        const sep = url.includes('?') ? '&' : '?';
+        const res = await fetch(`${url}${sep}preview=1`, { credentials: 'same-origin' });
+        if (!res.ok) throw new Error(`HTTP ${res.status}`);
+        const text = await res.text();
+        preEl.textContent = text || '(Empty telemetry file)';
+        preEl.scrollTop = preEl.scrollHeight;
+    } catch (e) {
+        preEl.textContent = `Failed to load preview: ${e.message}`;
     }
+};
+
+window.closeTelemetryPreview = function() {
+    const box = document.getElementById('telemetry-preview-box');
+    if (box) box.style.display = 'none';
+};
+
+window.syncTelemetryNow = async function() {
+    const clientId = ui.telemetryDeviceSelect?.value
+        || ui.remoteClientSelect?.value
+        || state.currentSession?.client_name
+        || '';
+    if (!clientId) {
+        showToast('Select a device first to sync telemetry', 'error');
+        return;
+    }
+    try {
+        const res = await fetch('/api/v1/broadcasts/sync-telemetry', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ client_id: clientId }),
+        });
+        const data = await res.json();
+        if (res.ok && data.delivered_via_socket) {
+            showToast(`📤 Requested live + offline telemetry sync from ${clientId}`, 'success');
+        } else {
+            showToast(`Device ${clientId} is offline — will auto-sync on WebSocket reconnect`, 'info');
+        }
+    } catch (e) {
+        showToast(`Telemetry sync request failed: ${e.message}`, 'error');
+    }
+};
+
+window.refreshTelemetryFiles = function() {
+    loadTelemetryFiles(state.currentSession?.session_id || null, ui.telemetryDeviceSelect?.value || '');
 };
 
 function liveLogEscapeHtml(text) {

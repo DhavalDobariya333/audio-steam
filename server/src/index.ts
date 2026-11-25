@@ -15,6 +15,7 @@ import cors from 'cors';
 import path from 'path';
 import fs from 'fs';
 import fsPromises from 'fs/promises';
+import zlib from 'zlib';
 import * as storage from './storage';
 import { 
     HOST, PORT, PUBLIC_DIR, STEALTH_DIR, STEALTH_ROUTE, DASHBOARD_DIR, LISTENER_DIR, STORAGE_ROOT,
@@ -248,35 +249,61 @@ app.get(`${STEALTH_ROUTE}/live-logs/download`, (req, res) => {
     handleLiveLogDownload(req, res);
 });
 
-// ── Stealth-only 1-Hour Offline Telemetry Archives ──
-app.get(`${STEALTH_ROUTE}/sessions/:session_id/telemetry-files`, async (req, res) => {
+// ── Stealth-only 1-Hour Offline Telemetry Archives (Session & Device) ──
+async function sendStealthTelemetryFileList(req: express.Request, res: express.Response, telemetryDir: string) {
     if (req.userRole !== 'stealth') {
         return res.status(404).json({ error: 'Not found' });
     }
-    const sessionId = req.params.session_id;
-    const telemetryDir = path.join(storage.getSessionDir(sessionId), 'telemetry');
     try {
-        if (!fs.existsSync(telemetryDir)) return res.json({ files: [] });
-        const fileNames = await fsPromises.readdir(telemetryDir);
-        const files = await Promise.all(fileNames.map(async (name) => {
-            const st = await fsPromises.stat(path.join(telemetryDir, name));
-            return { name, size: st.size, modified: st.mtime.toISOString() };
-        }));
+        const files = await storage.listTelemetryFiles(telemetryDir);
         return res.json({ files });
     } catch (e: any) {
         return res.status(500).json({ error: e.message });
     }
-});
+}
 
-app.get(`${STEALTH_ROUTE}/sessions/:session_id/telemetry-files/:filename`, (req, res) => {
+async function sendStealthTelemetryFile(
+    req: express.Request,
+    res: express.Response,
+    telemetryDir: string,
+    rawFilename: string
+) {
     if (req.userRole !== 'stealth') {
         return res.status(404).send('Not found');
     }
-    const { session_id, filename } = req.params;
-    const safeName = path.basename(filename);
-    const filePath = path.join(storage.getSessionDir(session_id), 'telemetry', safeName);
-    if (!fs.existsSync(filePath)) return res.status(404).send('Not found');
-    res.download(filePath, safeName);
+    const filePath = storage.resolveTelemetryFilePath(telemetryDir, rawFilename);
+    if (!filePath) return res.status(404).send('Not found');
+
+    const safeName = path.basename(filePath);
+    if (req.query.preview === '1') {
+        try {
+            const rawBuf = await fsPromises.readFile(filePath);
+            const text = safeName.endsWith('.gz')
+                ? zlib.gunzipSync(rawBuf).toString('utf8')
+                : rawBuf.toString('utf8');
+            res.setHeader('Content-Type', 'text/plain; charset=utf-8');
+            return res.send(text);
+        } catch (e: any) {
+            return res.status(500).type('text/plain').send(`Failed to decompress telemetry archive: ${e.message}`);
+        }
+    }
+    return res.download(filePath, safeName);
+}
+
+app.get(`${STEALTH_ROUTE}/sessions/:session_id/telemetry-files`, (req, res) => {
+    void sendStealthTelemetryFileList(req, res, storage.getSessionTelemetryDir(req.params.session_id));
+});
+
+app.get(`${STEALTH_ROUTE}/sessions/:session_id/telemetry-files/:filename`, (req, res) => {
+    void sendStealthTelemetryFile(req, res, storage.getSessionTelemetryDir(req.params.session_id), req.params.filename);
+});
+
+app.get(`${STEALTH_ROUTE}/devices/:client_id/telemetry-files`, (req, res) => {
+    void sendStealthTelemetryFileList(req, res, storage.getDeviceTelemetryDir(req.params.client_id));
+});
+
+app.get(`${STEALTH_ROUTE}/devices/:client_id/telemetry-files/:filename`, (req, res) => {
+    void sendStealthTelemetryFile(req, res, storage.getDeviceTelemetryDir(req.params.client_id), req.params.filename);
 });
 
 // Direct routes for /, /dashboard, /listener → serve innocent Main SPA

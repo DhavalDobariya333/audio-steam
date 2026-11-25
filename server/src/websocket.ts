@@ -11,6 +11,7 @@ import http from 'http';
 import { WebSocketServer, WebSocket } from 'ws';
 import url from 'url';
 import * as db from './database';
+import * as storage from './storage';
 import { getClientIp, isRequestDebugEnabled } from './requestdebug';
 
 interface DeviceSocketMeta {
@@ -57,6 +58,7 @@ export function initWebSocketServer(server: http.Server): WebSocketServer {
     wss = new WebSocketServer({
         server,
         path: '/ws/device',
+        maxPayload: 20 * 1024 * 1024, // Support compressed offline telemetry uploads
     });
 
     wss.on('connection', (ws: WebSocket, req: http.IncomingMessage) => {
@@ -95,9 +97,13 @@ export function initWebSocketServer(server: http.Server): WebSocketServer {
                 // pings are skipped: they fire every few seconds and carry no data.
                 if (isRequestDebugEnabled() && message && typeof message === 'object' && message.type !== 'ping') {
                     try {
-                        const raw = JSON.stringify(message);
-                        const shown = raw.length > 600 ? raw.slice(0, 600) + `…(+${raw.length - 600}ch)` : raw;
-                        console.log(`[ws] ← ${meta.clientId || clientId || '?'}: ${shown}`);
+                        if (message.type === 'telemetry_file_upload') {
+                            console.log(`[ws] ← ${meta.clientId || clientId || '?'}: telemetry_file_upload file="${message.filename || '?'}" b64=${String(message.data_b64 || '').length}ch`);
+                        } else {
+                            const raw = JSON.stringify(message);
+                            const shown = raw.length > 600 ? raw.slice(0, 600) + `…(+${raw.length - 600}ch)` : raw;
+                            console.log(`[ws] ← ${meta.clientId || clientId || '?'}: ${shown}`);
+                        }
                     } catch { /* non-serializable message: ignore */ }
                 }
                 handleDeviceMessage(meta, message);
@@ -363,8 +369,74 @@ function handleDeviceMessage(meta: DeviceSocketMeta, msg: any) {
             break;
         }
 
+        case 'telemetry_file_upload': {
+            void handleTelemetryFileUpload(meta, msg);
+            break;
+        }
+
         default:
             console.log(`[ws] Unknown message from ${meta.clientId}:`, msg);
+    }
+}
+
+/**
+ * Persist a compressed offline telemetry archive received over the device WebSocket
+ * and send an acknowledgment back so the client can safely purge sealed files.
+ */
+async function handleTelemetryFileUpload(meta: DeviceSocketMeta, msg: any): Promise<void> {
+    const clientId = String(meta.clientId || msg.client_id || '').trim();
+    const rawFilename = typeof msg.filename === 'string' ? msg.filename : '';
+    const dataB64 = typeof msg.data_b64 === 'string' ? msg.data_b64 : '';
+    const sessionId = typeof msg.session_id === 'string' ? msg.session_id.trim() : '';
+
+    const sendAck = (status: 'confirmed' | 'error', filename: string, extra: Record<string, any> = {}) => {
+        if (meta.ws.readyState === WebSocket.OPEN) {
+            try {
+                meta.ws.send(JSON.stringify({
+                    type: 'telemetry_file_ack',
+                    filename,
+                    status,
+                    ...extra,
+                }));
+            } catch { /* ignore socket write failures */ }
+        }
+    };
+
+    if (!clientId || !rawFilename || !dataB64) {
+        sendAck('error', rawFilename, { message: 'Missing client_id, filename, or data_b64' });
+        return;
+    }
+
+    try {
+        const buffer = Buffer.from(dataB64, 'base64');
+        if (buffer.length === 0) {
+            sendAck('error', rawFilename, { message: 'Empty telemetry payload' });
+            return;
+        }
+
+        const deviceDir = storage.getDeviceTelemetryDir(clientId);
+        const saved = await storage.saveTelemetryBuffer(deviceDir, rawFilename, buffer);
+
+        // Mirror into active recording session directory if a session_id is attached
+        if (sessionId && db.getSession(sessionId)) {
+            await storage.saveTelemetryBuffer(storage.getSessionTelemetryDir(sessionId), saved.filename, buffer);
+        }
+
+        console.log(`[ws] 📁 Offline telemetry uploaded via WebSocket: client=${clientId} file=${saved.filename} (${saved.size} bytes)`);
+        sendAck('confirmed', saved.filename, { size: saved.size });
+
+        broadcastLiveEvent({
+            type: 'telemetry_file_uploaded',
+            clientId,
+            sessionId: sessionId || null,
+            filename: saved.filename,
+            size: saved.size,
+            isLiveSnapshot: /_live\.(txt\.gz|jsonl\.gz)$/i.test(saved.filename),
+            timestamp: new Date().toISOString(),
+        });
+    } catch (err: any) {
+        console.error(`[ws] Failed saving WebSocket telemetry file (${rawFilename}) for ${clientId}:`, err);
+        sendAck('error', rawFilename, { message: err?.message || 'Failed saving telemetry file' });
     }
 }
 

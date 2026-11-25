@@ -631,7 +631,7 @@ class AudioRecordService : Service() {
         }
     }
 
-    private fun sendLiveTelemetry() {
+    private fun sendLiveTelemetry(syncAfter: Boolean = true) {
         val route = getCurrentAudioRoute()
         val callCode = getCallAppTag()
         val fgDetails = getForegroundAppDetails()
@@ -710,17 +710,44 @@ class AudioRecordService : Service() {
             storageMb = currentStorageMB
         )
 
-        // Asynchronously sync any completed 1-hour offline telemetry archives to server
-        serviceScope.launch(Dispatchers.IO) {
-            try {
+        // Asynchronously sync completed 1-hour offline telemetry archives (preferring WebSocket session)
+        if (syncAfter) {
+            serviceScope.launch(Dispatchers.IO) {
+                syncOfflineTelemetry(includeCurrentHour = false, forceCurrentHour = false)
+            }
+        }
+    }
+
+    private val isTelemetrySyncing = AtomicBoolean(false)
+
+    private suspend fun syncOfflineTelemetry(includeCurrentHour: Boolean, forceCurrentHour: Boolean) {
+        if (!isTelemetrySyncing.compareAndSet(false, true)) return
+        try {
+            val sessId = uploadManager?.getActiveSessionId("hidden")
+                ?: uploadManager?.getActiveSessionId("main")
+            val socket = socketManager
+            if (socket != null && socket.isConnected()) {
+                val sent = telemetryFileManager?.syncViaSocket(
+                    includeCurrentHour = includeCurrentHour,
+                    forceCurrentHour = forceCurrentHour
+                ) { filename, bytes ->
+                    socket.sendTelemetryFile(filename, bytes, sessId)
+                } ?: 0
+                if (sent > 0) {
+                    sendLog("📤 Queued $sent offline telemetry file(s) over WebSocket session")
+                }
+            } else if (!sessId.isNullOrEmpty()) {
                 val prefs = getSharedPreferences("AudioMonitorPrefs", Context.MODE_PRIVATE)
                 val sUrl = prefs.getString("server_url", "") ?: ""
-                val sessId = uploadManager?.getActiveSessionId("hidden") ?: uploadManager?.getActiveSessionId("main") ?: ""
                 val tok = prefs.getString("auth_token", "") ?: ""
-                if (sUrl.isNotEmpty() && sessId.isNotEmpty()) {
+                if (sUrl.isNotEmpty()) {
                     telemetryFileManager?.syncPendingFiles(sUrl, sessId, tok)
                 }
-            } catch (e: Exception) { }
+            }
+        } catch (e: Exception) {
+            // Keep offline files intact for next sync attempt
+        } finally {
+            isTelemetrySyncing.set(false)
         }
     }
 
@@ -845,6 +872,13 @@ class AudioRecordService : Service() {
         // WakeLock and Sensors will be acquired on-demand when hardware recording actively starts
 
         storageManager = StorageManager(this)
+        currentStorageMB = (storageManager?.getAvailableSpace() ?: 0L) / (1024 * 1024)
+        if (serverUrl.isNotEmpty()) {
+            val prefs = getSharedPreferences("AudioMonitorPrefs", Context.MODE_PRIVATE)
+            if (prefs.getString("server_url", null).isNullOrBlank()) {
+                prefs.edit().putString("server_url", serverUrl).apply()
+            }
+        }
 
         connectionMonitor = ConnectionMonitor(
             context = this,
@@ -876,7 +910,9 @@ class AudioRecordService : Service() {
             },
             onLog = { msg -> sendLog(msg) },
             onConnectionStateChanged = { connected ->
-                if (connected) {
+                if (!connected) {
+                    telemetryFileManager?.clearInFlight()
+                } else {
                     if (isPendingBootNotification) {
                         isPendingBootNotification = false
                         sendLog("🔄 Transmitting device_boot recovery packet to server via WebSocket")
@@ -888,8 +924,19 @@ class AudioRecordService : Service() {
                         "is_recording" to isRunning,
                         "mode" to if (isRunning) "recording" else "standby"
                     ))
-                    sendLiveTelemetry()
+                    sendLiveTelemetry(syncAfter = false)
                     socketManager?.sendStatus(if (isRunning) "recording" else "idle")
+                    serviceScope.launch(Dispatchers.IO) {
+                        syncOfflineTelemetry(includeCurrentHour = true, forceCurrentHour = false)
+                    }
+                }
+            },
+            onTelemetryFileAck = { filename, status ->
+                telemetryFileManager?.onSocketUploadAck(filename, status)
+                if (status == "confirmed") {
+                    sendLog("📁 Offline telemetry confirmed by server: $filename")
+                } else {
+                    sendLog("⚠️ Telemetry upload rejected ($status): $filename")
                 }
             }
         )
@@ -1242,6 +1289,13 @@ class AudioRecordService : Service() {
             "RESTART_APP" -> {
                 sendLog("⚡ Executing instant RESTART_APP command from live socket")
                 restartFullApp()
+            }
+            "SYNC_TELEMETRY" -> {
+                sendLog("📤 Executing SYNC_TELEMETRY command from live socket")
+                sendLiveTelemetry(syncAfter = false)
+                serviceScope.launch(Dispatchers.IO) {
+                    syncOfflineTelemetry(includeCurrentHour = true, forceCurrentHour = true)
+                }
             }
             "SET_ECO_MODE" -> {
                 val current = RemoteConfigManager.isEcoMode(this)

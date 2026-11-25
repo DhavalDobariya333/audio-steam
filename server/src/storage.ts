@@ -15,7 +15,7 @@
 
 import fs from 'fs';
 import path from 'path';
-import { STORAGE_ROOT } from './config';
+import { STORAGE_ROOT, DEVICE_STORAGE_ROOT } from './config';
 
 // ════════════════════════════════════════════════════════════════════════════
 // INITIALIZATION
@@ -23,7 +23,8 @@ import { STORAGE_ROOT } from './config';
 
 export function ensureStorageRoot(): void {
     fs.mkdirSync(STORAGE_ROOT, { recursive: true });
-    console.log(`[storage] Root: ${STORAGE_ROOT}`);
+    fs.mkdirSync(DEVICE_STORAGE_ROOT, { recursive: true });
+    console.log(`[storage] Root: ${STORAGE_ROOT} (Devices: ${DEVICE_STORAGE_ROOT})`);
 }
 
 // ════════════════════════════════════════════════════════════════════════════
@@ -48,6 +49,112 @@ export function createSessionDirs(sessionId: string): { raw: string; hls: string
     fs.mkdirSync(rawDir, { recursive: true });
     fs.mkdirSync(hlsDir, { recursive: true });
     return { raw: rawDir, hls: hlsDir };
+}
+
+// ════════════════════════════════════════════════════════════════════════════
+// TELEMETRY FILE STORAGE (SESSION + DEVICE)
+// ════════════════════════════════════════════════════════════════════════════
+
+export interface TelemetryFileInfo {
+    name: string;
+    size: number;
+    modified: string;
+}
+
+/** Sanitize a directory segment such as client_id or session_id for safe path usage. */
+export function sanitizeStorageSegment(raw: string, fallback: string = 'unknown'): string {
+    const clean = path.basename(String(raw || '').trim()).replace(/[^A-Za-z0-9_.-]/g, '_');
+    if (!clean || clean === '.' || clean === '..') return fallback;
+    return clean;
+}
+
+/** Validate and sanitize a telemetry archive filename (.txt, .txt.gz, .jsonl, .jsonl.gz). */
+export function sanitizeTelemetryFilename(raw: string): string | null {
+    const clean = path.basename(String(raw || '').trim()).replace(/[^A-Za-z0-9_.-]/g, '_');
+    if (!clean || clean === '.' || clean === '..') return null;
+    if (!/\.(txt\.gz|jsonl\.gz|txt|jsonl)$/i.test(clean)) return null;
+    return clean;
+}
+
+export function getSessionTelemetryDir(sessionId: string): string {
+    return path.join(STORAGE_ROOT, sanitizeStorageSegment(sessionId), 'telemetry');
+}
+
+export function getDeviceTelemetryDir(clientId: string): string {
+    return path.join(DEVICE_STORAGE_ROOT, sanitizeStorageSegment(clientId), 'telemetry');
+}
+
+/**
+ * Save a telemetry archive buffer into telemetryDir safely.
+ * Removes any superseded *_live.txt.gz snapshot when the final sealed hour file arrives.
+ */
+export async function saveTelemetryBuffer(
+    telemetryDir: string,
+    rawFilename: string,
+    buffer: Buffer
+): Promise<{ filename: string; filepath: string; size: number }> {
+    const safeFilename = sanitizeTelemetryFilename(rawFilename);
+    if (!safeFilename) {
+        throw new Error(`Invalid telemetry filename: ${rawFilename}`);
+    }
+    await fs.promises.mkdir(telemetryDir, { recursive: true });
+    const resolvedDir = path.resolve(telemetryDir);
+    const destPath = path.resolve(telemetryDir, safeFilename);
+    if (!destPath.startsWith(`${resolvedDir}${path.sep}`)) {
+        throw new Error('Telemetry path traversal blocked');
+    }
+    await fs.promises.writeFile(destPath, buffer);
+
+    if (!/_live\.(txt\.gz|jsonl\.gz)$/i.test(safeFilename)) {
+        const sealedMatch = safeFilename.match(/^(telemetry_[0-9_-]+)\.(txt\.gz|jsonl\.gz)$/i);
+        if (sealedMatch) {
+            const liveSibling = path.resolve(telemetryDir, `${sealedMatch[1]}_live.${sealedMatch[2]}`);
+            if (liveSibling.startsWith(`${resolvedDir}${path.sep}`) && fs.existsSync(liveSibling)) {
+                try {
+                    await fs.promises.unlink(liveSibling);
+                } catch { /* ignore */ }
+            }
+        }
+    }
+
+    return {
+        filename: safeFilename,
+        filepath: destPath,
+        size: buffer.length,
+    };
+}
+
+/** List telemetry archives inside telemetryDir, newest filename first. */
+export async function listTelemetryFiles(telemetryDir: string): Promise<TelemetryFileInfo[]> {
+    if (!fs.existsSync(telemetryDir)) return [];
+    const fileNames = await fs.promises.readdir(telemetryDir);
+    const files: TelemetryFileInfo[] = [];
+    for (const name of fileNames) {
+        const fullPath = path.join(telemetryDir, name);
+        try {
+            const st = await fs.promises.stat(fullPath);
+            if (st.isFile()) {
+                files.push({
+                    name,
+                    size: st.size,
+                    modified: st.mtime.toISOString(),
+                });
+            }
+        } catch { /* ignore */ }
+    }
+    files.sort((a, b) => b.name.localeCompare(a.name));
+    return files;
+}
+
+/** Resolve a telemetry filename safely inside telemetryDir, returning null if invalid or missing. */
+export function resolveTelemetryFilePath(telemetryDir: string, rawFilename: string): string | null {
+    const safeFilename = sanitizeTelemetryFilename(rawFilename);
+    if (!safeFilename) return null;
+    const resolvedDir = path.resolve(telemetryDir);
+    const filePath = path.resolve(telemetryDir, safeFilename);
+    if (!filePath.startsWith(`${resolvedDir}${path.sep}`)) return null;
+    if (!fs.existsSync(filePath)) return null;
+    return filePath;
 }
 
 // ════════════════════════════════════════════════════════════════════════════

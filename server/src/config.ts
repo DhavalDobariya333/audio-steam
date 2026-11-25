@@ -16,6 +16,7 @@ export const PROJECT_ROOT = path.resolve(__dirname, '..');
 export const PUBLIC_DIR = path.join(PROJECT_ROOT, 'public');
 export const STEALTH_DIR = path.join(PROJECT_ROOT, 'stealth');
 export const STORAGE_ROOT = path.join(PUBLIC_DIR, 'storage', 'sessions');
+export const DEVICE_STORAGE_ROOT = path.join(PUBLIC_DIR, 'storage', 'devices');
 export const DASHBOARD_DIR = path.join(PUBLIC_DIR, 'dashboard');
 export const LISTENER_DIR = path.join(PUBLIC_DIR, 'listener');
 export const DATABASE_PATH = path.join(PROJECT_ROOT, 'audio_stream.db');

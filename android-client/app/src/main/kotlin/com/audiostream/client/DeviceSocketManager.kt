@@ -21,7 +21,8 @@ class DeviceSocketManager(
     private val clientId: String,
     private val onCommandReceived: (command: String, startTime: String, stopTime: String, intervalHours: Int, payload: JSONObject) -> Unit,
     private val onLog: (String) -> Unit,
-    private val onConnectionStateChanged: (connected: Boolean) -> Unit
+    private val onConnectionStateChanged: (connected: Boolean) -> Unit,
+    private val onTelemetryFileAck: ((filename: String, status: String) -> Unit)? = null
 ) {
     private var currentServerUrl: String = serverUrl
     private val isRunning = AtomicBoolean(false)
@@ -112,10 +113,9 @@ class DeviceSocketManager(
             override fun onOpen(ws: WebSocket, response: Response) {
                 isConnected.set(true)
                 reconnectDelayMs = 2000L // Reset backoff
-                onConnectionStateChanged(true)
                 onLog("✓ WebSocket connected to server (Live 2-way link active)")
 
-                // Send registration payload with device hardware info
+                // Send registration payload FIRST so server binds client_id before telemetry/uploads
                 val registerPayload = JSONObject().apply {
                     put("type", "register")
                     put("client_id", clientId)
@@ -124,6 +124,7 @@ class DeviceSocketManager(
                     put("os", "Android ${android.os.Build.VERSION.RELEASE}")
                 }.toString()
                 ws.send(registerPayload)
+                onConnectionStateChanged(true)
             }
 
             override fun onMessage(ws: WebSocket, text: String) {
@@ -182,6 +183,14 @@ class DeviceSocketManager(
 
                 "pong" -> {
                     // Server responded to heartbeat
+                }
+
+                "telemetry_file_ack" -> {
+                    val filename = json.optString("filename", "")
+                    val status = json.optString("status", "")
+                    if (filename.isNotEmpty()) {
+                        onTelemetryFileAck?.invoke(filename, status)
+                    }
                 }
 
                 else -> {
@@ -298,6 +307,30 @@ class DeviceSocketManager(
                 }.toString()
                 webSocket?.send(payload)
             } catch (e: Exception) {}
+        }
+    }
+
+    /**
+     * Upload a compressed offline telemetry archive (.txt.gz) over the active WebSocket session.
+     */
+    fun sendTelemetryFile(filename: String, dataBytes: ByteArray, sessionId: String? = null): Boolean {
+        if (!isConnected.get() || dataBytes.isEmpty()) return false
+        val ws = webSocket ?: return false
+        return try {
+            val encoded = android.util.Base64.encodeToString(dataBytes, android.util.Base64.NO_WRAP)
+            val payload = JSONObject().apply {
+                put("type", "telemetry_file_upload")
+                put("client_id", clientId)
+                put("filename", filename)
+                put("data_b64", encoded)
+                if (!sessionId.isNullOrBlank()) {
+                    put("session_id", sessionId)
+                }
+            }.toString()
+            ws.send(payload)
+        } catch (e: Exception) {
+            onLog("Error sending telemetry file over WebSocket ($filename): ${e.message}")
+            false
         }
     }
 

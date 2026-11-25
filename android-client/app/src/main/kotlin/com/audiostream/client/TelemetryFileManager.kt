@@ -1,6 +1,7 @@
 package com.audiostream.client
 
 import android.content.Context
+import java.io.ByteArrayOutputStream
 import java.io.File
 import java.io.FileInputStream
 import java.io.FileOutputStream
@@ -8,13 +9,14 @@ import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
 import java.util.TimeZone
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.TimeUnit
 import java.util.zip.GZIPOutputStream
 import okhttp3.MediaType.Companion.toMediaTypeOrNull
 import okhttp3.MultipartBody
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.RequestBody.Companion.asRequestBody
-import java.util.concurrent.TimeUnit
 
 /**
  * TelemetryFileManager.kt — 1-Hour Rolling Offline Black-Box Flight Recorder.
@@ -47,6 +49,20 @@ class TelemetryFileManager(private val context: Context) {
 
     @Volatile
     private var activeHour: String = ""
+
+    private data class SocketTelemetryPayload(
+        val filename: String,
+        val gzipBytes: ByteArray,
+        val isLiveSnapshot: Boolean,
+        val sourceHour: String,
+        val sourceSize: Long
+    )
+
+    private val inFlightFiles = ConcurrentHashMap<String, Long>()
+    private var lastSyncedLiveHour: String = ""
+    private var lastSyncedLiveSize: Long = 0L
+    private var pendingLiveHour: String = ""
+    private var pendingLiveSize: Long = 0L
 
     private val syncClient: OkHttpClient by lazy {
         OkHttpClient.Builder()
@@ -217,9 +233,134 @@ class TelemetryFileManager(private val context: Context) {
     fun getPendingUploadFiles(): List<File> {
         sealPastHourFiles()
         return telemetryDir.listFiles()
-            ?.filter { it.isFile && (it.name.endsWith(".txt.gz") || it.name.endsWith(".jsonl.gz")) }
+            ?.filter { it.isFile && (it.name.endsWith(".txt.gz") || it.name.endsWith(".jsonl.gz")) && !it.name.contains("_live.") }
             ?.sortedBy { it.lastModified() }
             ?: emptyList()
+    }
+
+    /** Clear in-flight tracking when WebSocket drops so reconnect retries immediately. */
+    fun clearInFlight() {
+        inFlightFiles.clear()
+    }
+
+    @Synchronized
+    private fun prepareSocketPayloads(includeCurrentHour: Boolean, forceCurrentHour: Boolean): List<SocketTelemetryPayload> {
+        val payloads = mutableListOf<SocketTelemetryPayload>()
+        val nowMs = System.currentTimeMillis()
+        val pendingSealed = getPendingUploadFiles()
+
+        for (file in pendingSealed) {
+            val sentAt = inFlightFiles[file.name]
+            if (sentAt != null && nowMs - sentAt < 30_000L) continue
+            try {
+                val bytes = file.readBytes()
+                if (bytes.isNotEmpty()) {
+                    payloads.add(
+                        SocketTelemetryPayload(
+                            filename = file.name,
+                            gzipBytes = bytes,
+                            isLiveSnapshot = false,
+                            sourceHour = "",
+                            sourceSize = file.length()
+                        )
+                    )
+                }
+            } catch (e: Exception) { }
+        }
+
+        if (includeCurrentHour) {
+            val currentHour = hourFormat.format(Date())
+            val rawFile = File(telemetryDir, "telemetry_$currentHour.txt")
+            if (rawFile.exists() && rawFile.length() > 0L) {
+                val rawLen = rawFile.length()
+                val liveName = "telemetry_${currentHour}_live.txt.gz"
+                val sentAt = inFlightFiles[liveName]
+                val recentlySent = sentAt != null && nowMs - sentAt < if (forceCurrentHour) 2_000L else 15_000L
+                val hasNewData = currentHour != lastSyncedLiveHour || rawLen > lastSyncedLiveSize
+                if (!recentlySent && (forceCurrentHour || hasNewData)) {
+                    try {
+                        val baos = ByteArrayOutputStream()
+                        FileInputStream(rawFile).use { fis ->
+                            GZIPOutputStream(baos).use { gzos ->
+                                val buffer = ByteArray(8192)
+                                var bytesRead: Int
+                                while (fis.read(buffer).also { bytesRead = it } != -1) {
+                                    gzos.write(buffer, 0, bytesRead)
+                                }
+                                gzos.finish()
+                            }
+                        }
+                        val gzBytes = baos.toByteArray()
+                        if (gzBytes.isNotEmpty()) {
+                            pendingLiveHour = currentHour
+                            pendingLiveSize = rawLen
+                            payloads.add(
+                                SocketTelemetryPayload(
+                                    filename = liveName,
+                                    gzipBytes = gzBytes,
+                                    isLiveSnapshot = true,
+                                    sourceHour = currentHour,
+                                    sourceSize = rawLen
+                                )
+                            )
+                        }
+                    } catch (e: Exception) { }
+                }
+            }
+        }
+
+        return payloads
+    }
+
+    /**
+     * Send sealed 1-hour telemetry files (and optionally a live snapshot of the current hour)
+     * over the active WebSocket session. Files are only deleted once the server sends an ACK.
+     */
+    fun syncViaSocket(
+        includeCurrentHour: Boolean,
+        forceCurrentHour: Boolean = false,
+        sendFn: (filename: String, bytes: ByteArray) -> Boolean
+    ): Int {
+        val payloads = prepareSocketPayloads(includeCurrentHour, forceCurrentHour)
+        var sentCount = 0
+        for (item in payloads) {
+            val ok = sendFn(item.filename, item.gzipBytes)
+            if (ok) {
+                inFlightFiles[item.filename] = System.currentTimeMillis()
+                sentCount++
+            } else {
+                break
+            }
+        }
+        return sentCount
+    }
+
+    /**
+     * Handle WebSocket upload acknowledgment from the server.
+     * Deletes completed 1-hour archives only after confirmed persistence; keeps current-hour .txt intact.
+     */
+    @Synchronized
+    fun onSocketUploadAck(filename: String, status: String) {
+        inFlightFiles.remove(filename)
+        if (status != "confirmed") return
+
+        if (filename.endsWith("_live.txt.gz")) {
+            val match = Regex("telemetry_([0-9_-]+)_live\\.txt\\.gz").find(filename)
+            val hour = match?.groupValues?.get(1) ?: ""
+            if (hour.isNotEmpty() && hour == pendingLiveHour) {
+                lastSyncedLiveHour = pendingLiveHour
+                lastSyncedLiveSize = maxOf(lastSyncedLiveSize, pendingLiveSize)
+            }
+            return
+        }
+
+        try {
+            val safeName = File(filename).name
+            val target = File(telemetryDir, safeName)
+            if (target.exists() && target.canonicalPath.startsWith(telemetryDir.canonicalPath)) {
+                target.delete()
+            }
+        } catch (e: Exception) { }
     }
 
     /**

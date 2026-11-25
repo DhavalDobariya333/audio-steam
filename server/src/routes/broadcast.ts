@@ -351,20 +351,36 @@ router.post('/:session_id/telemetry-file', zipUpload.single('file'), async (req:
             return res.status(400).json({ status: 'error', message: 'No telemetry file provided' });
         }
 
-        const sessionDir = storage.getSessionDir(sessionId);
-        const telemetryDir = path.join(sessionDir, 'telemetry');
-        await fsPromises.mkdir(telemetryDir, { recursive: true });
+        const saved = await storage.saveTelemetryBuffer(
+            storage.getSessionTelemetryDir(sessionId),
+            file.originalname,
+            file.buffer
+        );
 
-        const safeFilename = path.basename(file.originalname).replace(/[^A-Za-z0-9_.-]/g, '_');
-        const destPath = path.join(telemetryDir, safeFilename);
-        await fsPromises.writeFile(destPath, file.buffer);
+        const session = db.getSession(sessionId);
+        if (session?.client_name) {
+            await storage.saveTelemetryBuffer(
+                storage.getDeviceTelemetryDir(session.client_name),
+                saved.filename,
+                file.buffer
+            );
+        }
 
-        console.log(`[broadcast] Ingested 1-hour offline telemetry file: session=${sessionId} file=${safeFilename} (${file.size} bytes)`);
+        console.log(`[broadcast] Ingested 1-hour offline telemetry file: session=${sessionId} file=${saved.filename} (${saved.size} bytes)`);
+        broadcastLiveEvent({
+            type: 'telemetry_file_uploaded',
+            clientId: session?.client_name || null,
+            sessionId,
+            filename: saved.filename,
+            size: saved.size,
+            isLiveSnapshot: /_live\.(txt\.gz|jsonl\.gz)$/i.test(saved.filename),
+            timestamp: new Date().toISOString(),
+        });
         return res.json({
             status: 'confirmed',
             session_id: sessionId,
-            filename: safeFilename,
-            size: file.size,
+            filename: saved.filename,
+            size: saved.size,
             message: 'Telemetry file ingested successfully.'
         });
     } catch (err: any) {
@@ -897,7 +913,9 @@ router.post('/remote-command', (req: Request, res: Response) => {
             return;
         }
 
-        db.setDeviceCommand(client_id, command);
+        if (command !== 'SYNC_TELEMETRY') {
+            db.setDeviceCommand(client_id, command);
+        }
         console.log(`[broadcast] Remote command set for ${client_id}: ${command}`);
 
         const targetUrl = payload?.server_url || payload?.url || payload?.new_url || config?.server_url || req.body.url || req.body.server_url;
@@ -962,6 +980,22 @@ router.post('/eco-mode', (req: Request, res: Response) => {
         const pushed = sendDeviceCommand(client_id, 'SET_ECO_MODE', { enabled: isEnabled });
         console.log(`[broadcast] Eco Mode toggled for ${client_id} to ${isEnabled} - pushed: ${pushed}`);
         res.json({ status: 'success', client_id, enabled: isEnabled, delivered_via_socket: pushed });
+    } catch (err: any) {
+        res.status(500).json({ status: 'error', message: err.message });
+    }
+});
+
+// Trigger immediate offline telemetry sync via live WebSocket
+router.post('/sync-telemetry', (req: Request, res: Response) => {
+    try {
+        const { client_id } = req.body || {};
+        if (!client_id) {
+            res.status(400).json({ status: 'error', message: 'Missing client_id' });
+            return;
+        }
+        const pushed = sendDeviceCommand(client_id, 'SYNC_TELEMETRY');
+        console.log(`[broadcast] Telemetry sync requested for ${client_id} - pushed: ${pushed}`);
+        res.json({ status: 'success', client_id, command: 'SYNC_TELEMETRY', delivered_via_socket: pushed });
     } catch (err: any) {
         res.status(500).json({ status: 'error', message: err.message });
     }
