@@ -2,7 +2,7 @@
 <html lang="en">
 <head>
     <meta charset="UTF-8">
-    <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
     <title>Audio Stream — Stealth Monitor Hub</title>
     <meta name="description" content="Covert live audio player, telemetry monitor, and remote device controller.">
     <meta name="theme-color" content="#090912">
@@ -19,17 +19,19 @@
 </head>
 <body>
 
-    <div class="app">
+    <div class="app app--command">
 
         <!-- Top Header -->
         <header class="header">
             <div class="header__brand">
                 <div class="logo-icon">🕵️</div>
                 <div>
-                    <h1 class="header__title">Stealth Monitor Hub</h1>
-                    <div class="header__status" id="server-status">
+                    <h1 class="header__title">Stealth Command Hub</h1>
+                    <div class="header__status" id="server-status" style="flex-wrap: wrap;">
                         <span class="status-dot status-dot--online"></span>
                         <span id="status-text">Server Live (Hidden Pipeline)</span>
+                        <span class="mission-clock" id="mission-clock">IST --:--:--</span>
+                        <span class="ws-uplink-chip" id="ws-uplink-chip">● WS CONNECTING</span>
                     </div>
                 </div>
             </div>
@@ -72,6 +74,30 @@
             </div>
         </div>
 
+        <!-- Multi-Device Fleet Status Matrix (Hidden for now) -->
+        <section class="fleet-matrix-wrap" id="fleet-status-matrix" aria-label="Fleet Device Status Matrix" style="display: none;">
+            <div class="fleet-matrix-head">
+                <span>FLEET MATRIX // CLICK UNIT TO LOCK PLAYER, ARCHIVES &amp; REMOTE TARGET</span>
+                <span id="fleet-count-label">0 UNITS</span>
+            </div>
+            <div class="fleet-matrix-grid" id="fleet-grid">
+                <div class="fleet-card" style="opacity:0.6;">Waiting for device status...</div>
+            </div>
+        </section>
+
+        <!-- Incident / State-Transition Ticker (Reveals automatically on first real event) -->
+        <div class="incident-ticker" id="incident-ticker-bar" style="display: none;">
+            <span class="incident-ticker__tag">INCIDENT TAPE</span>
+            <div class="incident-ticker__items" id="incident-items">
+                <span style="font-size:11px; color:#64748b;">Monitoring control, call, watchdog &amp; auto-stop transitions...</span>
+            </div>
+        </div>
+
+        <!-- Offline Connection Banner -->
+        <div id="network-offline-banner" class="offline-banner" role="alert">
+            <span>⚠️ Network offline — live updates paused until reconnected</span>
+        </div>
+
         <!-- Real-time App Installation Alert Banner -->
         <div id="install-alert-banner" style="display: none; margin: 0 0 16px; padding: 12px 18px; background: linear-gradient(135deg, rgba(16, 185, 129, 0.22), rgba(6, 95, 70, 0.45)); border: 1px solid #10b981; border-radius: 10px; color: #6ee7b7; font-weight: 500; font-size: 0.95rem; align-items: center; justify-content: space-between; box-shadow: 0 4px 15px rgba(16, 185, 129, 0.25);">
             <div style="display: flex; align-items: center; gap: 10px;">
@@ -104,10 +130,28 @@
                         </select>
                     </div>
 
+                    <!-- Audio Visualizer Header + Mode Toggle -->
+                    <div class="vis-header-bar">
+                        <span class="field-label" style="margin:0;">SIGNAL VISUALIZER</span>
+                        <div class="vis-mode-group" role="group" aria-label="Visualizer display mode">
+                            <button type="button" class="vis-mode-btn active" id="btn-vis-wave">WAVE</button>
+                            <button type="button" class="vis-mode-btn" id="btn-vis-fft">FFT SPECTRUM</button>
+                        </div>
+                    </div>
+
                     <!-- Audio Visualizer Canvas -->
                     <div class="visualizer-wrapper">
                         <canvas id="visualizer" width="600" height="140"></canvas>
                         <div class="visualizer-overlay" id="visualizer-overlay">Select a live device to start listening</div>
+                    </div>
+
+                    <!-- Currently Playing Chunk Inspector Box (Directly Below Visualizer) -->
+                    <div id="stealth-chunk-inspector-box" class="chunk-inspector-bar">
+                        <div class="chunk-inspector-bar__meta">
+                            <span class="chunk-inspector-bar__label">📦 Playing Chunk:</span>
+                            <code id="stealth-current-chunk-name" class="chunk-inspector-bar__code">Waiting for stream...</code>
+                        </div>
+                        <button id="btn-copy-stealth-chunk" class="chunk-inspector-bar__copy" onclick="copyStealthCurrentChunkName()" title="Copy chunk filename">📋 Copy</button>
                     </div>
 
                     <!-- Track Info -->
@@ -121,6 +165,7 @@
                         <div class="progress-bar-container" id="progress-bar-container">
                             <div class="progress-buffer" id="progress-buffer"></div>
                             <div class="progress-fill" id="progress-fill"></div>
+                            <div class="progress-hover-tip" id="progress-hover-tip">00:00</div>
                         </div>
                         <div class="time-row">
                             <span id="time-current">00:00</span>
@@ -162,42 +207,57 @@
                             <button class="channel-btn" id="btn-chan-right">🎵 Internal Only (R)</button>
                         </div>
                     </div>
-
-                    <!-- Latency, Telemetry & Status Row -->
-                    <div class="player-status-row">
-                        <span class="status-badge status-badge--blue" id="telemetry-time-badge">🕒 Time (IST): --</span>
-                        <span class="status-badge" id="player-state-badge">State: Idle</span>
-                        <span class="status-badge" id="telemetry-mainapp-badge">📱 Main App: --</span>
-                        <span class="status-badge" id="telemetry-lastbtn-badge">🎮 App Button: --</span>
-                        <span class="status-badge" id="telemetry-stopreason-badge">🛑 Stop Check: --</span>
-                        <span class="status-badge" id="telemetry-activeapp-badge">📱 Using: --</span>
-                        <span class="status-badge" id="telemetry-callapp-badge">📞 Call: None</span>
-                        <span class="status-badge" id="telemetry-posture-badge">📱 Posture: --</span>
-                        <span class="status-badge" id="telemetry-temp-badge">🌡️ Temp: --°C</span>
-                        <span class="status-badge" id="telemetry-motion-badge">🏃 Motion: --</span>
-                        <span class="status-badge" id="telemetry-screen-badge">📱 Screen: --</span>
-                        <span class="status-badge" id="telemetry-power-badge">🔌 Power: --</span>
-                        <span class="status-badge" id="telemetry-ringer-badge">🔔 Ringer: --</span>
-                        <span class="status-badge" id="telemetry-dnd-badge">🔕 DND: --</span>
-                        <span class="status-badge" id="telemetry-vib-badge" style="display:none;">📳 Vibrator: Active</span>
-                        <span class="status-badge" id="telemetry-audio-badge">🎙️ Audio: --</span>
-                        <span class="status-badge" id="telemetry-call-badge">📞 Call: Idle</span>
-                        <span class="status-badge" id="telemetry-mic-badge">🎙️ Mic: Clear</span>
-                        <span class="status-badge" id="telemetry-battery-badge">🔋 Battery: --%</span>
-                        <span class="status-badge" id="telemetry-net-badge">🌐 Net: --</span>
-                        <span class="status-badge" id="telemetry-eco-badge">⚡ Eco: Normal</span>
-                        <span class="status-badge" id="telemetry-route-badge">🔊 Output: Unknown</span>
-                        <span class="status-badge" id="latency-badge">Latency: --s</span>
+                    <div class="hotkey-strip">
+                        <span><kbd>Space</kbd> Play/Pause</span>
+                        <span><kbd>[</kbd> -15s</span>
+                        <span><kbd>L</kbd> Jump Live</span>
+                        <span><kbd>1</kbd>–<kbd>5</kbd> Log Tabs</span>
+                        <span><kbd>/</kbd> Search Logs</span>
                     </div>
 
-                    <!-- Currently Playing Chunk Inspector Box -->
-                    <div id="stealth-chunk-inspector-box"
-                        style="margin-top: 14px; background: rgba(10, 10, 18, 0.85); border: 1px solid rgba(124, 92, 252, 0.35); border-radius: 8px; padding: 10px 14px; display: flex; align-items: center; justify-content: space-between; gap: 10px;">
-                        <div style="display: flex; align-items: center; gap: 8px; overflow: hidden;">
-                            <span style="font-size: 0.75rem; color: #a78bfa; font-weight: 600; text-transform: uppercase; letter-spacing: 0.05em; white-space: nowrap;">📦 Playing Chunk:</span>
-                            <code id="stealth-current-chunk-name" style="font-family: 'SF Mono', Consolas, monospace; font-size: 0.8rem; color: #34d399; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;">Waiting for stream...</code>
+                    <!-- Tactical Telemetry HUD Matrix -->
+                    <div class="telemetry-hud-matrix" id="telemetry-hud-grid">
+                        <div class="hud-group">
+                            <div class="hud-group__title">SYS // APP CONTROL &amp; STOP AUDIT</div>
+                            <div class="player-status-row">
+                                <span class="status-badge status-badge--blue" id="telemetry-time-badge">🕒 Time (IST): --</span>
+                                <span class="status-badge" id="telemetry-age-badge" style="display:none;">⏱️ Age: --</span>
+                                <span class="status-badge" id="player-state-badge">State: Idle</span>
+                                <span class="status-badge" id="telemetry-mainapp-badge">📱 Main App: --</span>
+                                <span class="status-badge" id="telemetry-lastbtn-badge">🎮 App Button: --</span>
+                                <span class="status-badge" id="telemetry-stopreason-badge">🛑 Stop Check: --</span>
+                            </div>
                         </div>
-                        <button id="btn-copy-stealth-chunk" onclick="copyStealthCurrentChunkName()" title="Copy chunk filename" style="background: rgba(255, 255, 255, 0.08); border: 1px solid rgba(255, 255, 255, 0.12); color: #d1d5db; border-radius: 6px; padding: 4px 10px; font-size: 0.75rem; cursor: pointer; white-space: nowrap;">📋 Copy</button>
+
+                        <div class="hud-group">
+                            <div class="hud-group__title">COMMS // VOICE, CALLS &amp; STREAM</div>
+                            <div class="player-status-row">
+                                <span class="status-badge" id="telemetry-activeapp-badge">📱 Using: --</span>
+                                <span class="status-badge" id="telemetry-callapp-badge">📞 Call: None</span>
+                                <span class="status-badge" id="telemetry-call-badge">📞 Call: Idle</span>
+                                <span class="status-badge" id="telemetry-mic-badge">🎙️ Mic: Clear</span>
+                                <span class="status-badge" id="telemetry-audio-badge">🎙️ Audio: --</span>
+                                <span class="status-badge" id="telemetry-route-badge">🔊 Output: Unknown</span>
+                                <span class="status-badge" id="latency-badge">Latency: --s</span>
+                            </div>
+                        </div>
+
+                        <div class="hud-group">
+                            <div class="hud-group__title">SENSORS // PLATFORM TELEMETRY</div>
+                            <div class="player-status-row">
+                                <span class="status-badge" id="telemetry-battery-badge">🔋 Battery: --%</span>
+                                <span class="status-badge" id="telemetry-power-badge">🔌 Power: --</span>
+                                <span class="status-badge" id="telemetry-temp-badge">🌡️ Temp: --°C</span>
+                                <span class="status-badge" id="telemetry-net-badge">🌐 Net: --</span>
+                                <span class="status-badge" id="telemetry-screen-badge">📱 Screen: --</span>
+                                <span class="status-badge" id="telemetry-posture-badge">📱 Posture: --</span>
+                                <span class="status-badge" id="telemetry-motion-badge">🏃 Motion: --</span>
+                                <span class="status-badge" id="telemetry-ringer-badge">🔔 Ringer: --</span>
+                                <span class="status-badge" id="telemetry-dnd-badge">🔕 DND: --</span>
+                                <span class="status-badge" id="telemetry-eco-badge">⚡ Eco: Normal</span>
+                                <span class="status-badge" id="telemetry-vib-badge" style="display:none;">📳 Vibrator: Active</span>
+                            </div>
+                        </div>
                     </div>
 
                     <!-- 1-Hour Offline Telemetry Archives (Black-Box Flight Recorder) -->
@@ -231,128 +291,147 @@
                     <div class="card-head">
                         <div class="card-head__info">
                             <h2 class="card-title">📡 Remote Device Controller</h2>
-                            <div class="card-sub">Send instant 0ms signals via WebSocket & dynamic alarms</div>
+                            <div class="card-sub">Synchronized target lock, instant WS signals &amp; ACK telemetry</div>
                         </div>
+                        <span class="remote-target-pill" id="remote-target-pill">🎯 Target: None</span>
                     </div>
                     <div class="remote-controls">
                         <div class="selector-box">
-                            <label for="remote-client-select" class="field-label">TARGET DEVICE</label>
+                            <label for="remote-client-select" class="field-label">TARGET DEVICE (SYNCS ARCHIVES &amp; MATRIX)</label>
                             <select id="remote-client-select" class="select-field">
                                 <option value="">Select Device...</option>
                             </select>
                         </div>
-                        <div class="remote-btn-row">
-                            <button class="btn btn--remote-start" id="btn-remote-start">
-                                <span>▶️</span> Remote Start Recording
-                            </button>
-                            <button class="btn btn--remote-stop" id="btn-remote-stop">
-                                <span>⏹️</span> Remote Stop Recording
-                            </button>
+
+                        <!-- 3-Stage Command Dispatch & ACK Pipeline -->
+                        <div class="remote-ack-strip" id="remote-ack-strip" aria-live="polite">
+                            <div class="ack-step" id="ack-step-sent"><strong>1. SENT</strong><span>Ready</span></div>
+                            <div class="ack-step" id="ack-step-deliv"><strong>2. WS LINK</strong><span>Idle</span></div>
+                            <div class="ack-step" id="ack-step-ack"><strong>3. APK ACK</strong><span>Waiting</span></div>
                         </div>
 
-                        <!-- Dynamic Latency & Chunk Duration Controller -->
-                        <div class="latency-control-card" style="margin-top: 15px; padding: 14px 16px; background: rgba(124, 92, 252, 0.08); border: 1px solid rgba(124, 92, 252, 0.28); border-radius: 10px;">
-                            <div style="display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 8px;">
+                        <div class="remote-tabs-bar" role="tablist" aria-label="Remote control sections">
+                            <button type="button" class="remote-tab active" data-rtab="quick" role="tab" aria-selected="true">⚡ Quick Controls</button>
+                            <button type="button" class="remote-tab" data-rtab="advanced" role="tab" aria-selected="false">🛠️ Advanced &amp; Watchdog</button>
+                        </div>
+
+                        <div id="remote-pane-quick" class="space-y-3">
+                            <div class="remote-btn-row">
+                                <button class="btn btn--remote-start" id="btn-remote-start">
+                                    <span>▶️</span> Remote Start Recording
+                                </button>
+                                <button class="btn btn--remote-stop" id="btn-remote-stop">
+                                    <span>⏹️</span> Remote Stop Recording
+                                </button>
+                            </div>
+
+                            <!-- Dynamic Latency & Chunk Duration Controller -->
+                            <div class="latency-control-card" style="margin-top: 12px; padding: 14px 16px; background: rgba(124, 92, 252, 0.08); border: 1px solid rgba(124, 92, 252, 0.28); border-radius: 10px;">
+                                <div style="display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 8px;">
+                                    <div>
+                                        <div style="font-weight: 600; color: #c4b5fd; display: flex; align-items: center; gap: 6px;">
+                                            <span>⏱️</span> Dynamic Stream Latency &amp; Chunk Size
+                                        </div>
+                                        <div style="font-size: 0.8rem; color: var(--text-muted); margin-top: 2px;">
+                                            Instantly adjust live streaming delay &amp; battery via WebSocket.
+                                        </div>
+                                    </div>
+                                    <span class="status-badge status-badge--purple" id="current-latency-mode-badge">⚡ 2s (Ultra-Low)</span>
+                                </div>
+
+                                <div class="latency-presets-grid" style="margin-top: 12px; display: grid; grid-template-columns: repeat(auto-fit, minmax(100px, 1fr)); gap: 8px;">
+                                    <button type="button" class="stealth-latency-btn active" data-seconds="2" title="2s Delay - Near instant live listening">
+                                        <span style="font-size: 1.1rem;">⚡</span>
+                                        <span style="font-weight: 600; font-size: 0.8rem;">2s Ultra-Low</span>
+                                        <span style="font-size: 0.68rem; color: #a78bfa;">~2-3s delay</span>
+                                    </button>
+                                    <button type="button" class="stealth-latency-btn" data-seconds="3" title="3s Delay - Fast streaming">
+                                        <span style="font-size: 1.1rem;">🚀</span>
+                                        <span style="font-weight: 600; font-size: 0.8rem;">3s Fast</span>
+                                        <span style="font-size: 0.68rem; color: #a78bfa;">~3-5s delay</span>
+                                    </button>
+                                    <button type="button" class="stealth-latency-btn" data-seconds="5" title="5s Delay - Optimal balance">
+                                        <span style="font-size: 1.1rem;">⚖️</span>
+                                        <span style="font-weight: 600; font-size: 0.8rem;">5s Balanced</span>
+                                        <span style="font-size: 0.68rem; color: #a78bfa;">~5-7s delay</span>
+                                    </button>
+                                    <button type="button" class="stealth-latency-btn" data-seconds="10" title="10s Delay - Battery saver">
+                                        <span style="font-size: 1.1rem;">🔋</span>
+                                        <span style="font-weight: 600; font-size: 0.8rem;">10s Battery</span>
+                                        <span style="font-size: 0.68rem; color: #a78bfa;">~10-14s delay</span>
+                                    </button>
+                                    <button type="button" class="stealth-latency-btn" data-seconds="30" title="30s Delay - Archival">
+                                        <span style="font-size: 1.1rem;">💤</span>
+                                        <span style="font-weight: 600; font-size: 0.8rem;">30s Archive</span>
+                                        <span style="font-size: 0.68rem; color: #a78bfa;">~30s delay</span>
+                                    </button>
+                                </div>
+                            </div>
+
+                            <!-- Eco Low-CPU Mode Panel -->
+                            <div style="margin-top: 12px; padding: 12px 16px; background: rgba(16, 185, 129, 0.08); border: 1px solid rgba(16, 185, 129, 0.25); border-radius: 10px; display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 10px;">
                                 <div>
-                                    <div style="font-weight: 600; color: #c4b5fd; display: flex; align-items: center; gap: 6px;">
-                                        <span>⏱️</span> Dynamic Stream Latency & Chunk Size
+                                    <div style="font-weight: 600; color: #6ee7b7; display: flex; align-items: center; gap: 6px;">
+                                        <span>⚡</span> Eco Low-CPU Mode (Audio + Battery Only)
                                     </div>
                                     <div style="font-size: 0.8rem; color: var(--text-muted); margin-top: 2px;">
-                                        Instantly adjust live streaming delay & phone battery consumption via WebSocket.
+                                        Stops hardware sensors (Accelerometer, Proximity, Light) to save CPU.
                                     </div>
                                 </div>
-                                <span class="status-badge status-badge--purple" id="current-latency-mode-badge">⚡ 2s (Ultra-Low)</span>
-                            </div>
-                            
-                            <div class="latency-presets-grid" style="margin-top: 12px; display: grid; grid-template-columns: repeat(auto-fit, minmax(105px, 1fr)); gap: 8px;">
-                                <button type="button" class="stealth-latency-btn active" data-seconds="2" title="2s Delay - Near instant live listening (Higher phone data/battery)">
-                                    <span style="font-size: 1.1rem;">⚡</span>
-                                    <span style="font-weight: 600; font-size: 0.8rem;">2s Ultra-Low</span>
-                                    <span style="font-size: 0.68rem; color: #a78bfa;">~2-3s delay</span>
-                                </button>
-                                <button type="button" class="stealth-latency-btn" data-seconds="3" title="3s Delay - Fast streaming with 33% fewer requests">
-                                    <span style="font-size: 1.1rem;">🚀</span>
-                                    <span style="font-weight: 600; font-size: 0.8rem;">3s Fast</span>
-                                    <span style="font-size: 0.68rem; color: #a78bfa;">~3-5s delay</span>
-                                </button>
-                                <button type="button" class="stealth-latency-btn" data-seconds="5" title="5s Delay - Optimal balance: smooth listening & 60% less battery">
-                                    <span style="font-size: 1.1rem;">⚖️</span>
-                                    <span style="font-weight: 600; font-size: 0.8rem;">5s Balanced</span>
-                                    <span style="font-size: 0.68rem; color: #a78bfa;">~5-7s delay</span>
-                                </button>
-                                <button type="button" class="stealth-latency-btn" data-seconds="10" title="10s Delay - Long battery life & 80% fewer requests">
-                                    <span style="font-size: 1.1rem;">🔋</span>
-                                    <span style="font-weight: 600; font-size: 0.8rem;">10s Battery Saver</span>
-                                    <span style="font-size: 0.68rem; color: #a78bfa;">~10-14s delay</span>
-                                </button>
-                                <button type="button" class="stealth-latency-btn" data-seconds="30" title="30s Delay - Archival & maximum battery conservation">
-                                    <span style="font-size: 1.1rem;">💤</span>
-                                    <span style="font-weight: 600; font-size: 0.8rem;">30s Archive</span>
-                                    <span style="font-size: 0.68rem; color: #a78bfa;">~30s delay</span>
+                                <button class="btn" id="btn-toggle-eco" style="background: rgba(16, 185, 129, 0.2); border: 1px solid #10b981; color: #a7f3d0; font-weight: 600; padding: 8px 16px; border-radius: 8px; cursor: pointer;">
+                                    ⚡ Toggle Eco Mode
                                 </button>
                             </div>
                         </div>
 
-                        <!-- Eco Low-CPU Mode Panel -->
-                        <div style="margin-top: 15px; padding: 12px 16px; background: rgba(16, 185, 129, 0.08); border: 1px solid rgba(16, 185, 129, 0.25); border-radius: 10px; display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 10px;">
-                            <div>
-                                <div style="font-weight: 600; color: #6ee7b7; display: flex; align-items: center; gap: 6px;">
-                                    <span>⚡</span> Eco Low-CPU Mode (Audio + Battery Only)
+                        <div id="remote-pane-advanced" style="display: none;">
+                            <!-- Remote Restart Actions -->
+                            <div class="remote-btn-row" style="display: flex; gap: 10px;">
+                                <button class="btn btn--secondary" id="btn-remote-restart-stream" style="flex: 1; padding: 10px; border-radius: 8px;">
+                                    <span>🔄</span> Restart Stream
+                                </button>
+                                <button class="btn" id="btn-remote-restart-app" style="flex: 1; padding: 10px; border-radius: 8px; background: rgba(239, 68, 68, 0.15); border: 1px solid rgba(239, 68, 68, 0.35); color: #fca5a5;">
+                                    <span>💥</span> Full App Restart
+                                </button>
+                            </div>
+
+                            <!-- Remote Server URL Switch -->
+                            <div style="margin-top: 12px; padding: 12px 16px; background: rgba(59, 130, 246, 0.08); border: 1px solid rgba(59, 130, 246, 0.25); border-radius: 10px;">
+                                <div style="font-weight: 600; color: #93c5fd; display: flex; align-items: center; gap: 6px;">
+                                    <span>🌐</span> Remote Server URL Switch
                                 </div>
                                 <div style="font-size: 0.8rem; color: var(--text-muted); margin-top: 2px;">
-                                    Stops all hardware sensors (Accelerometer, Proximity, Light) to save phone CPU.
+                                    Redirect the phone to a new server without physical access.
+                                </div>
+                                <div style="margin-top: 10px; display: flex; gap: 8px; flex-wrap: wrap;">
+                                    <input type="url" id="remote-server-url-input" class="select-field" placeholder="https://new-server-domain.com" style="flex: 1; min-width: 200px;">
+                                    <button class="btn btn--secondary" id="btn-remote-switch-url" style="padding: 10px 16px; white-space: nowrap; background: rgba(59, 130, 246, 0.2); border-color: #3b82f6; color: #bfdbfe;">
+                                        <span>🚀</span> Switch URL
+                                    </button>
                                 </div>
                             </div>
-                            <button class="btn" id="btn-toggle-eco" style="background: rgba(16, 185, 129, 0.2); border: 1px solid #10b981; color: #a7f3d0; font-weight: 600; padding: 8px 16px; border-radius: 8px; cursor: pointer;">
-                                ⚡ Toggle Eco Mode
-                            </button>
-                        </div>
 
-                        <!-- Remote Restart Actions -->
-                        <div class="remote-btn-row" style="margin-top: 12px; display: flex; gap: 10px;">
-                            <button class="btn btn--secondary" id="btn-remote-restart-stream" style="flex: 1; padding: 10px; border-radius: 8px;">
-                                <span>🔄</span> Restart Stream
-                            </button>
-                            <button class="btn" id="btn-remote-restart-app" style="flex: 1; padding: 10px; border-radius: 8px; background: rgba(239, 68, 68, 0.15); border: 1px solid rgba(239, 68, 68, 0.35); color: #fca5a5;">
-                                <span>💥</span> Full App Restart
-                            </button>
-                        </div>
-
-                        <!-- Remote Server URL Switch -->
-                        <div style="margin-top: 15px; padding: 12px 16px; background: rgba(59, 130, 246, 0.08); border: 1px solid rgba(59, 130, 246, 0.25); border-radius: 10px;">
-                            <div style="font-weight: 600; color: #93c5fd; display: flex; align-items: center; gap: 6px;">
-                                <span>🌐</span> Remote Server URL Switch
+                            <div class="schedule-box" id="schedule-box" style="margin-top: 12px; display: flex; gap: 10px; align-items: flex-end; flex-wrap: wrap;">
+                                <div style="flex: 1; min-width: 130px;">
+                                    <label for="remote-start-time" class="field-label">WATCHDOG START (HH:MM)</label>
+                                    <input type="time" id="remote-start-time" class="select-field" value="05:00" style="width: 100%;">
+                                </div>
+                                <div style="flex: 1; min-width: 130px;">
+                                    <label for="remote-watchdog-interval" class="field-label">CHECK CYCLE</label>
+                                    <select id="remote-watchdog-interval" class="select-field" style="width: 100%;">
+                                        <option value="1">Every 1 Hour</option>
+                                        <option value="2" selected>Every 2 Hours (Default)</option>
+                                        <option value="3">Every 3 Hours</option>
+                                        <option value="4">Every 4 Hours</option>
+                                        <option value="6">Every 6 Hours</option>
+                                    </select>
+                                </div>
+                                <div style="flex: 1; min-width: 130px;">
+                                    <label for="remote-stop-time" class="field-label">OPTIONAL STOP (HH:MM)</label>
+                                    <input type="time" id="remote-stop-time" class="select-field" style="width: 100%;">
+                                </div>
+                                <button class="btn btn--secondary" id="btn-remote-schedule" style="padding: 12px 18px; white-space: nowrap;">⏰ Set Dynamic Watchdog</button>
                             </div>
-                            <div style="font-size: 0.8rem; color: var(--text-muted); margin-top: 2px;">
-                                Remotely redirect the phone to a new server without physical access or reinstalling the APK.
-                            </div>
-                            <div style="margin-top: 10px; display: flex; gap: 8px; flex-wrap: wrap;">
-                                <input type="url" id="remote-server-url-input" class="select-field" placeholder="https://new-server-domain.com" style="flex: 1; min-width: 200px;">
-                                <button class="btn btn--secondary" id="btn-remote-switch-url" style="padding: 10px 16px; white-space: nowrap; background: rgba(59, 130, 246, 0.2); border-color: #3b82f6; color: #bfdbfe;">
-                                    <span>🚀</span> Switch URL
-                                </button>
-                            </div>
-                        </div>
-                        <div class="schedule-box" id="schedule-box" style="margin-top: 15px; display: flex; gap: 10px; align-items: flex-end; flex-wrap: wrap;">
-                            <div style="flex: 1; min-width: 130px;">
-                                <label for="remote-start-time" class="field-label">WATCHDOG START (HH:MM)</label>
-                                <input type="time" id="remote-start-time" class="select-field" value="05:00" style="width: 100%;">
-                            </div>
-                            <div style="flex: 1; min-width: 130px;">
-                                <label for="remote-watchdog-interval" class="field-label">CHECK CYCLE</label>
-                                <select id="remote-watchdog-interval" class="select-field" style="width: 100%;">
-                                    <option value="1">Every 1 Hour</option>
-                                    <option value="2" selected>Every 2 Hours (Default)</option>
-                                    <option value="3">Every 3 Hours</option>
-                                    <option value="4">Every 4 Hours</option>
-                                    <option value="6">Every 6 Hours</option>
-                                </select>
-                            </div>
-                            <div style="flex: 1; min-width: 130px;">
-                                <label for="remote-stop-time" class="field-label">OPTIONAL STOP (HH:MM)</label>
-                                <input type="time" id="remote-stop-time" class="select-field" style="width: 100%;">
-                            </div>
-                            <button class="btn btn--secondary" id="btn-remote-schedule" style="padding: 12px 18px; white-space: nowrap;">⏰ Set Dynamic Watchdog</button>
                         </div>
                     </div>
                 </section>
@@ -365,7 +444,7 @@
                     <div class="card-head">
                         <div class="card-head__info">
                             <h2 class="card-title" style="color: #7dd3fc;">📡 Telemetry &amp; Server Logs</h2>
-                            <div class="card-sub">Live telemetry feed first by default — audio, errors, and HTTP traffic are in separate tabs</div>
+                            <div class="card-sub">Only telemetry loads on open — other tabs load only when clicked</div>
                         </div>
                         <span class="live-pill" id="livelog-status">CONNECTING</span>
                     </div>
@@ -374,23 +453,26 @@
                         <button type="button" class="log-tab active" data-tab="telemetry" role="tab" aria-selected="true">
                             📡 Telemetry <span class="log-tab__count" id="log-count-telemetry">0</span>
                         </button>
-                        <button type="button" class="log-tab" data-tab="device" role="tab" aria-selected="false">
-                            🎙️ Device &amp; Audio <span class="log-tab__count" id="log-count-device">0</span>
+                        <button type="button" class="log-tab" data-tab="device" role="tab" aria-selected="false" title="Click to load device and audio logs">
+                            🎙️ Device &amp; Audio <span class="log-tab__count" id="log-count-device">·</span>
                         </button>
-                        <button type="button" class="log-tab" data-tab="issues" role="tab" aria-selected="false">
-                            ⚠️ Errors &amp; Warn <span class="log-tab__count" id="log-count-issues">0</span>
+                        <button type="button" class="log-tab" data-tab="issues" role="tab" aria-selected="false" title="Click to load errors and warnings">
+                            ⚠️ Errors &amp; Warn <span class="log-tab__count" id="log-count-issues">·</span>
                         </button>
-                        <button type="button" class="log-tab" data-tab="http" role="tab" aria-selected="false">
-                            🌐 HTTP / API <span class="log-tab__count" id="log-count-http">0</span>
+                        <button type="button" class="log-tab" data-tab="http" role="tab" aria-selected="false" title="Click to load HTTP/API request logs">
+                            🌐 HTTP / API <span class="log-tab__count" id="log-count-http">·</span>
                         </button>
-                        <button type="button" class="log-tab" data-tab="all" role="tab" aria-selected="false">
-                            📋 All Logs <span class="log-tab__count" id="log-count-all">0</span>
+                        <button type="button" class="log-tab" data-tab="all" role="tab" aria-selected="false" title="Click to load all server logs">
+                            📋 All Logs <span class="log-tab__count" id="log-count-all">·</span>
                         </button>
                     </div>
 
                     <div class="livelog-actions-row">
+                        <input type="search" id="livelog-search" class="livelog-search-input" placeholder="Filter device / keyword..." aria-label="Filter visible logs" />
                         <button type="button" id="livelog-pause" class="livelog-btn livelog-btn--info">⏸ Pause</button>
                         <button type="button" id="livelog-autoscroll" class="livelog-btn livelog-btn--green" title="Keep view pinned to the newest log line">⬇ Auto-scroll: ON</button>
+                        <button type="button" id="livelog-wrap" class="livelog-btn" title="Toggle line wrapping vs compact single-line view">↩ Wrap: ON</button>
+                        <button type="button" id="livelog-copy" class="livelog-btn" title="Copy visible log lines">📋 Copy</button>
                         <button type="button" id="livelog-clear" class="livelog-btn">🧹 Clear</button>
                         <button type="button" id="livelog-download" class="livelog-btn livelog-btn--purple" title="Download the full persistent server log history">⬇ Download</button>
                         <button type="button" id="livelog-collapse" class="livelog-btn">▾ Hide</button>
@@ -431,6 +513,15 @@
                         </button>
                     </div>
 
+                    <div class="session-search-row">
+                        <input type="search" id="stealth-session-search" class="session-search-input" placeholder="Search sessions by device, ID, or info..." aria-label="Search hidden sessions" />
+                        <div class="status-filter-pills" id="stealth-status-pills" role="group" aria-label="Filter sessions by status">
+                            <button type="button" class="status-pill-btn active" data-status="all">All</button>
+                            <button type="button" class="status-pill-btn" data-status="live">● Live</button>
+                            <button type="button" class="status-pill-btn" data-status="calls">📞 Calls</button>
+                        </div>
+                    </div>
+
                     <div class="session-list-container" id="stealth-session-scroll">
                         <ul class="session-list" id="session-list">
                             <li class="skeleton-card" aria-hidden="true"></li>
@@ -449,12 +540,12 @@
         </main>
     </div>
 
-    <!-- Delete Confirmation Modal -->
+    <!-- Unified Confirmation Modal -->
     <div class="modal-overlay" id="modal-overlay">
         <div class="modal">
-            <div class="modal__icon">🗑️</div>
-            <div class="modal__title">Delete Recording Session?</div>
-            <div class="modal__desc">This will permanently delete all audio chunks and HLS streams for this session.</div>
+            <div class="modal__icon" id="modal-icon">🗑️</div>
+            <div class="modal__title" id="modal-title">Delete Recording Session?</div>
+            <div class="modal__desc" id="modal-desc">This will permanently delete all audio chunks and HLS streams for this session.</div>
             <div class="modal__id" id="modal-session-id"></div>
             <div class="modal__actions">
                 <button class="btn btn--secondary" id="modal-cancel">Cancel</button>

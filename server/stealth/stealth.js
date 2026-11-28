@@ -19,6 +19,15 @@ const state = {
     lastSessionsFingerprint: '',
     lastClientsKey: '',
     lastRemoteKey: '',
+    telemetryByClient: {},
+    incidentEvents: [],
+    visualizerMode: 'wave',
+    sessionSearchQuery: '',
+    sessionStatusFilter: 'all',
+    modalConfirmHandler: null,
+    wsOpen: false,
+    lastBgFetchAt: 0,
+    lastTelemetryReceivedAt: 0,
 };
 
 const ui = {
@@ -135,15 +144,65 @@ let source = null;
 let animationId = null;
 const selectedSessionIds = new Set();
 
+function refreshTelemetryAgeAndDimming() {
+    const ageBadge = document.getElementById('telemetry-age-badge');
+    if (ageBadge && state.lastTelemetryReceivedAt > 0) {
+        const diffSec = Math.max(0, Math.floor((Date.now() - state.lastTelemetryReceivedAt) / 1000));
+        const ageTxt = diffSec < 60 ? `${diffSec}s ago` : `${Math.floor(diffSec / 60)}m ${diffSec % 60}s ago`;
+        ageBadge.style.display = 'inline-flex';
+        ageBadge.textContent = `⏱️ Last: ${ageTxt}`;
+        ageBadge.className = diffSec >= 120
+            ? 'status-badge status-badge--red'
+            : (diffSec >= 30 ? 'status-badge status-badge--yellow' : 'status-badge status-badge--green');
+    }
+
+    const hud = document.getElementById('telemetry-hud-grid');
+    if (hud) {
+        hud.querySelectorAll('.status-badge').forEach((badge) => {
+            const txt = (badge.textContent || '').trim();
+            const isEmpty = /:\s*(--|--%|--°C|--s|None|Idle|Unknown)$/i.test(txt);
+            badge.classList.toggle('status-badge--dim', isEmpty);
+        });
+    }
+}
+
+function updateMissionClock() {
+    const el = document.getElementById('mission-clock');
+    if (el) {
+        try {
+            el.textContent = 'IST ' + new Date().toLocaleTimeString('en-IN', {
+                timeZone: 'Asia/Kolkata',
+                hour12: false,
+                hour: '2-digit',
+                minute: '2-digit',
+                second: '2-digit',
+            });
+        } catch { }
+    }
+    refreshTelemetryAgeAndDimming();
+}
+
 document.addEventListener('DOMContentLoaded', () => {
     bindEvents();
+    updateMissionClock();
+    setInterval(() => {
+        if (!document.hidden) updateMissionClock();
+    }, 1000);
     fetchAllData();
     initWebSocket();
     setInterval(() => {
-        if (!document.hidden) fetchAllData();
+        if (document.hidden) return;
+        // Adaptive fallback polling: slow to 15s when live WebSocket is open, 4s when disconnected
+        const minGap = state.wsOpen ? 15000 : POLL_INTERVAL;
+        if (Date.now() - (state.lastBgFetchAt || 0) >= minGap) {
+            fetchAllData();
+        }
     }, POLL_INTERVAL);
     document.addEventListener('visibilitychange', () => {
-        if (!document.hidden) fetchAllData();
+        if (!document.hidden) {
+            updateMissionClock();
+            fetchAllData();
+        }
     });
 });
 
@@ -171,7 +230,97 @@ function bindEvents() {
     if (ui.progressBar) {
         ui.progressBar.addEventListener('click', seekAudio);
         ui.progressBar.style.cursor = 'pointer';
+        const hoverTip = document.getElementById('progress-hover-tip');
+        ui.progressBar.addEventListener('mousemove', (e) => {
+            if (!hoverTip) return;
+            const bounds = getSeekBounds();
+            if (!bounds || bounds.end <= bounds.start) {
+                hoverTip.style.display = 'none';
+                return;
+            }
+            const rect = ui.progressBar.getBoundingClientRect();
+            const pct = Math.max(0, Math.min(1, (e.clientX - rect.left) / rect.width));
+            const targetSec = bounds.start + pct * (bounds.end - bounds.start);
+            hoverTip.textContent = formatTime(targetSec);
+            hoverTip.style.left = `${(pct * 100).toFixed(1)}%`;
+            hoverTip.style.display = 'block';
+        });
+        ui.progressBar.addEventListener('mouseleave', () => {
+            if (hoverTip) hoverTip.style.display = 'none';
+        });
     }
+
+    document.getElementById('btn-vis-wave')?.addEventListener('click', () => setVisualizerMode('wave'));
+    document.getElementById('btn-vis-fft')?.addEventListener('click', () => setVisualizerMode('fft'));
+
+    document.querySelectorAll('.remote-tab[data-rtab]').forEach((tabBtn) => {
+        tabBtn.addEventListener('click', () => {
+            const target = tabBtn.dataset.rtab || 'quick';
+            document.querySelectorAll('.remote-tab[data-rtab]').forEach((b) => {
+                const active = b === tabBtn;
+                b.classList.toggle('active', active);
+                b.setAttribute('aria-selected', active ? 'true' : 'false');
+            });
+            const quickPane = document.getElementById('remote-pane-quick');
+            const advPane = document.getElementById('remote-pane-advanced');
+            if (quickPane) quickPane.style.display = target === 'quick' ? 'block' : 'none';
+            if (advPane) advPane.style.display = target === 'advanced' ? 'block' : 'none';
+        });
+    });
+
+    document.getElementById('stealth-session-search')?.addEventListener('input', (e) => {
+        state.sessionSearchQuery = (e.target.value || '').trim().toLowerCase();
+        renderSessionsList();
+    });
+
+    document.querySelectorAll('#stealth-status-pills .status-pill-btn').forEach((btn) => {
+        btn.addEventListener('click', () => {
+            state.sessionStatusFilter = btn.dataset.status || 'all';
+            document.querySelectorAll('#stealth-status-pills .status-pill-btn').forEach((b) => {
+                b.classList.toggle('active', b === btn);
+            });
+            renderSessionsList();
+        });
+    });
+
+    const syncOfflineBanner = () => {
+        const banner = document.getElementById('network-offline-banner');
+        if (banner) banner.classList.toggle('visible', navigator.onLine === false);
+    };
+    window.addEventListener('offline', syncOfflineBanner);
+    window.addEventListener('online', () => {
+        syncOfflineBanner();
+        fetchAllData();
+    });
+    syncOfflineBanner();
+
+    document.addEventListener('keydown', (e) => {
+        const tag = (document.activeElement?.tagName || '').toUpperCase();
+        if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || document.activeElement?.isContentEditable) {
+            if (e.key === 'Escape') document.activeElement.blur();
+            return;
+        }
+        if (e.key === ' ') {
+            if (state.currentSession) {
+                e.preventDefault();
+                togglePlay();
+            }
+        } else if (e.key === '[') {
+            e.preventDefault();
+            rewind15();
+        } else if (e.key === 'l' || e.key === 'L') {
+            e.preventDefault();
+            jumpToLive();
+        } else if (e.key === '/') {
+            e.preventDefault();
+            document.getElementById('livelog-search')?.focus();
+        } else if (['1', '2', '3', '4', '5'].includes(e.key)) {
+            const tabOrder = ['telemetry', 'device', 'issues', 'http', 'all'];
+            const targetTab = tabOrder[parseInt(e.key, 10) - 1];
+            const btn = document.querySelector(`#livelog-tabs .log-tab[data-tab="${targetTab}"]`);
+            btn?.click();
+        }
+    });
 
     if (ui.speedSelect) {
         ui.speedSelect.addEventListener('change', (e) => {
@@ -265,6 +414,7 @@ function setViewMode(mode) {
 }
 
 async function fetchAllData() {
+    state.lastBgFetchAt = Date.now();
     await Promise.all([fetchActiveSessions(), fetchStats(), fetchAllSessions(), fetchDeviceStatus(), fetchInstalls()]);
 }
 
@@ -281,12 +431,24 @@ async function fetchInstalls() {
     }
 }
 
+function updateWsUplinkChip(label, mode) {
+    const chip = document.getElementById('ws-uplink-chip');
+    if (!chip) return;
+    chip.textContent = label;
+    chip.className = mode === 'live'
+        ? 'ws-uplink-chip ws-uplink-chip--live'
+        : (mode === 'warn' ? 'ws-uplink-chip ws-uplink-chip--warn' : 'ws-uplink-chip');
+}
+
 function initWebSocket() {
     const protocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
     const wsUrl = `${protocol}//${window.location.host}/ws/device?role=viewer&client_id=stealth_dashboard`;
+    updateWsUplinkChip('● WS CONNECTING', 'warn');
     try {
         const ws = new WebSocket(wsUrl);
         ws.onopen = () => {
+            state.wsOpen = true;
+            updateWsUplinkChip('● WS LINK UP', 'live');
             console.log('[ws] Stealth dashboard connected to real-time events');
         };
         ws.onmessage = (event) => {
@@ -299,18 +461,27 @@ function initWebSocket() {
                 } else if (msg.type === 'button_action') {
                     applyMainControlTelemetry(msg);
                     if (msg.button) {
+                        pushIncidentEvent(`MAIN_${msg.button}`, msg.clientId, false);
                         showToast(`🎮 ${msg.clientId}: Main App ${msg.button} clicked`, 'info');
                     }
                 } else if (msg.type === 'auto_stop') {
                     applyMainControlTelemetry(msg);
+                    pushIncidentEvent('AUTO-STOP', msg.clientId, true);
                     showToast(`⚠️ ${msg.clientId} AUTO-STOPPED (${msg.lastStopReason || 'Not User Click'})`, 'error');
+                } else if (msg.type === 'command_ack') {
+                    const activeTarget = ui.remoteClientSelect?.value;
+                    if (!activeTarget || activeTarget === msg.clientId) {
+                        setCommandPipeline('acked', msg.command || 'CMD', 'APK confirmed');
+                    }
                 } else if (msg.type === 'device_status_updated') {
                     state.lastRemoteKey = '';
                     fetchDeviceStatus();
                 } else if (msg.type === 'device_boot') {
+                    pushIncidentEvent('REBOOT', msg.clientId, false);
                     showToast(`📱 Device ${msg.clientId} rebooted & online!`, 'info');
                     fetchAllData();
                 } else if (msg.type === 'device_online') {
+                    pushIncidentEvent('ONLINE', msg.clientId, false);
                     showToast(`🟢 Device ${msg.clientId} is ONLINE (Standby Mode)`, 'info');
                     fetchAllData();
                 } else if (msg.type === 'watchdog_activation') {
@@ -320,6 +491,7 @@ function initWebSocket() {
                         standby_alive: 'Standby Alive',
                     };
                     const act = actionLabels[msg.action] || 'Standby / Healthy';
+                    pushIncidentEvent(`WD:${msg.action || 'OK'}`, msg.clientId, false);
                     showToast(`⏰ Watchdog: ${act} for ${msg.clientId}`, 'info');
                     fetchAllData();
                 } else if (msg.type === 'config_updated' && msg.config) {
@@ -340,9 +512,13 @@ function initWebSocket() {
             } catch (e) { }
         };
         ws.onclose = () => {
+            state.wsOpen = false;
+            updateWsUplinkChip('● WS RETRYING', 'warn');
             setTimeout(initWebSocket, 4000);
         };
         ws.onerror = (e) => {
+            state.wsOpen = false;
+            updateWsUplinkChip('● WS ERR', 'warn');
             console.warn('[ws] Socket warning:', e);
         };
     } catch (err) {
@@ -367,7 +543,17 @@ async function fetchDeviceStatus() {
         if (!res.ok) return;
         const data = await res.json();
         state.deviceStatus = data.devices || [];
+        state.deviceStatus.forEach((d) => {
+            if (d?.client_id && d?.last_telemetry) {
+                state.telemetryByClient[d.client_id] = {
+                    ...(state.telemetryByClient[d.client_id] || {}),
+                    ...d.last_telemetry,
+                    clientId: d.client_id,
+                };
+            }
+        });
         updateRemoteSelectUI();
+        renderFleetMatrix();
         const activeTarget = ui.remoteClientSelect?.value || state.currentSession?.client_name;
         const targetDev = activeTarget
             ? state.deviceStatus.find(d => d.client_id === activeTarget)
@@ -567,46 +753,188 @@ function updateRemoteSelectUI() {
     }
     state.lastRemoteKey = remoteKey;
 
-    let remoteHtml = '<option value="">Select Target Device...</option>';
-    allClients.forEach(c => {
-        const deviceData = state.deviceStatus.find(d => d.client_id === c);
-        const status = deviceData ? deviceData.status : 'offline';
-        let icon = '🔴';
-        if (status === 'recording') icon = '🟢';
-        else if (status === 'idle') icon = '🟡';
+    function buildGroupedDeviceOptions(clients, selectedVal, emptyLabel) {
+        const online = [];
+        const offline = [];
+        clients.forEach(c => {
+            const d = state.deviceStatus.find(x => x.client_id === c);
+            const status = d ? d.status : 'offline';
+            const icon = status === 'recording' ? '🟢' : (status === 'idle' ? '🟡' : '🔴');
+            const opt = `<option value="${escapeHtml(c)}" ${c === selectedVal ? 'selected' : ''}>${icon} ${escapeHtml(c)} (${escapeHtml(status)})</option>`;
+            if (status === 'recording' || status === 'idle') online.push(opt);
+            else offline.push(opt);
+        });
+        let html = `<option value="">${emptyLabel}</option>`;
+        if (online.length > 0) html += `<optgroup label="🟢 Active / Online">${online.join('')}</optgroup>`;
+        if (offline.length > 0) html += `<optgroup label="⚫ Offline / History">${offline.join('')}</optgroup>`;
+        return html;
+    }
 
-        remoteHtml += `<option value="${escapeHtml(c)}" ${c === chosen ? 'selected' : ''}>${icon} ${escapeHtml(c)} (${escapeHtml(status)})</option>`;
-    });
-    ui.remoteClientSelect.innerHTML = remoteHtml;
+    ui.remoteClientSelect.innerHTML = buildGroupedDeviceOptions(allClients, chosen, 'Select Target Device...');
     ui.remoteClientSelect.value = chosen;
 
     if (ui.telemetryDeviceSelect) {
         const prevTelemetryClient = ui.telemetryDeviceSelect.value;
-        let tHtml = '<option value="">Select Device...</option>';
-        allClients.forEach(c => {
-            const deviceData = state.deviceStatus.find(d => d.client_id === c);
-            const status = deviceData ? deviceData.status : 'offline';
-            let icon = '🔴';
-            if (status === 'recording') icon = '🟢';
-            else if (status === 'idle') icon = '🟡';
-            tHtml += `<option value="${escapeHtml(c)}">${icon} ${escapeHtml(c)} (${escapeHtml(status)})</option>`;
-        });
-        ui.telemetryDeviceSelect.innerHTML = tHtml;
-
         const preferred = (prevTelemetryClient && allClients.includes(prevTelemetryClient))
             ? prevTelemetryClient
-            : (selectedRemote && allClients.includes(selectedRemote))
-                ? selectedRemote
+            : (prevSelected && allClients.includes(prevSelected))
+                ? prevSelected
                 : (state.currentSession?.client_name && allClients.includes(state.currentSession.client_name))
                     ? state.currentSession.client_name
                     : (allClients[0] || '');
 
+        ui.telemetryDeviceSelect.innerHTML = buildGroupedDeviceOptions(allClients, preferred, 'Select Device...');
         if (preferred) {
             ui.telemetryDeviceSelect.value = preferred;
             if (!prevTelemetryClient) {
                 loadTelemetryFiles(state.currentSession?.session_id || null, preferred);
             }
         }
+    }
+    updateTargetLockPill(chosen);
+    renderFleetMatrix();
+}
+
+function updateTargetLockPill(clientId) {
+    const pill = document.getElementById('remote-target-pill');
+    if (pill) {
+        pill.textContent = clientId ? `🎯 Target: ${clientId}` : '🎯 Target: None';
+    }
+}
+
+function selectTargetDevice(clientId) {
+    if (!clientId) return;
+    if (ui.remoteClientSelect) {
+        ui.remoteClientSelect.value = clientId;
+        fetchDeviceLatencyConfig(clientId);
+    }
+    if (ui.telemetryDeviceSelect) {
+        const opt = Array.from(ui.telemetryDeviceSelect.options).find(o => o.value === clientId);
+        if (opt) ui.telemetryDeviceSelect.value = clientId;
+    }
+    updateTargetLockPill(clientId);
+    loadTelemetryFiles(state.currentSession?.session_id || null, clientId);
+
+    const tel = state.telemetryByClient[clientId] || state.deviceStatus.find(d => d.client_id === clientId)?.last_telemetry;
+    if (tel) {
+        handleLiveTelemetryMessage(tel);
+    }
+
+    const liveSess = (state.sessions || []).find(s => s.client_name === clientId);
+    if (liveSess && (!state.currentSession || state.currentSession.session_id !== liveSess.session_id)) {
+        if (ui.select) ui.select.value = liveSess.session_id;
+        loadSession(liveSess.session_id);
+    }
+    renderFleetMatrix();
+}
+
+function renderFleetMatrix() {
+    const wrap = document.getElementById('fleet-status-matrix');
+    const grid = document.getElementById('fleet-grid');
+    const countEl = document.getElementById('fleet-count-label');
+    if (!grid || (wrap && wrap.style.display === 'none')) return;
+
+    const allIds = [...new Set([
+        ...state.deviceStatus.map(d => d.client_id),
+        ...(state.allKnownClients || []),
+        ...state.dashboardSessions.map(s => s.client_name).filter(Boolean)
+    ])];
+
+    if (countEl) countEl.textContent = `${allIds.length} UNIT${allIds.length !== 1 ? 'S' : ''}`;
+
+    if (allIds.length === 0) {
+        grid.innerHTML = '<div class="fleet-card" style="opacity:0.65;">No Android devices registered yet.</div>';
+        return;
+    }
+
+    const activeTarget = ui.remoteClientSelect?.value || state.currentSession?.client_name || '';
+    grid.innerHTML = allIds.slice(0, 9).map((cid) => {
+        const dev = state.deviceStatus.find(d => d.client_id === cid);
+        const tel = state.telemetryByClient[cid] || dev?.last_telemetry || {};
+        const status = dev?.status || 'offline';
+        const isActive = cid === activeTarget;
+        const isAutoStop = Boolean(tel.autoStopped);
+
+        let statusColor = '#64748b';
+        let statusLabel = '● OFFLINE';
+        if (status === 'recording') { statusColor = '#34d399'; statusLabel = '● REC'; }
+        else if (status === 'idle') { statusColor = '#fbbf24'; statusLabel = '● STANDBY'; }
+
+        const btnStr = tel.lastMainBtn ? `Btn:${tel.lastMainBtn}` : 'Btn:--';
+        const batStr = tel.battery !== undefined ? `${tel.battery}%` : '--%';
+        const netStr = tel.netOn === false ? 'Net:OFF' : (tel.netType || 'Net:--');
+        const stopStr = isAutoStop ? 'AUTO-STOP' : (tel.lastStopSource === 'USER_CLICK' ? 'UserStop' : 'OK');
+
+        return `
+            <button type="button" class="fleet-card ${isActive ? 'fleet-card--active' : ''} ${isAutoStop ? 'fleet-card--alert' : ''}" onclick="selectTargetDevice('${escapeHtml(cid)}')">
+                <div class="fleet-card__head">
+                    <span class="fleet-card__id">${escapeHtml(cid)}</span>
+                    <span class="fleet-card__status" style="color:${statusColor};">${statusLabel}</span>
+                </div>
+                <div class="fleet-card__meta">${escapeHtml(btnStr)} | ${escapeHtml(stopStr)} | 🔋${escapeHtml(batStr)} | ${escapeHtml(netStr)}</div>
+            </button>
+        `;
+    }).join('');
+}
+
+function pushIncidentEvent(label, clientId, isAlert = false) {
+    const time = liveLogFormatTime(new Date().toISOString());
+    const item = { time, label, clientId: clientId || 'Device', isAlert };
+    state.incidentEvents.unshift(item);
+    if (state.incidentEvents.length > 14) state.incidentEvents.pop();
+
+    const bar = document.getElementById('incident-ticker-bar');
+    if (bar) bar.style.display = 'flex';
+    const wrap = document.getElementById('incident-items');
+    if (!wrap) return;
+    wrap.innerHTML = state.incidentEvents.map((ev) => {
+        const cls = ev.isAlert ? 'incident-pill incident-pill--alert' : 'incident-pill incident-pill--ok';
+        return `<button type="button" class="${cls}" onclick="focusLogSearch('${escapeHtml(ev.clientId)}')" title="Filter telemetry logs for ${escapeHtml(ev.clientId)}">${escapeHtml(ev.time)} [${escapeHtml(ev.clientId)}] ${escapeHtml(ev.label)}</button>`;
+    }).join('');
+}
+
+function focusLogSearch(keyword) {
+    const inp = document.getElementById('livelog-search');
+    if (inp) {
+        inp.value = keyword || '';
+        liveLogState.searchQuery = (keyword || '').trim().toLowerCase();
+        if (typeof liveLogRebuildBox === 'function') liveLogRebuildBox();
+        document.getElementById('sec-livelogs')?.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+    }
+}
+
+function setCommandPipeline(stage, cmd, detail) {
+    const s1 = document.getElementById('ack-step-sent');
+    const s2 = document.getElementById('ack-step-deliv');
+    const s3 = document.getElementById('ack-step-ack');
+    if (!s1 || !s2 || !s3) return;
+    const nowStr = liveLogFormatTime(new Date().toISOString());
+
+    s1.className = 'ack-step ack-step--done';
+    s1.innerHTML = `<strong>1. SENT (${escapeHtml(cmd)})</strong><span>${escapeHtml(nowStr)}</span>`;
+
+    if (stage === 'sending') {
+        s2.className = 'ack-step ack-step--warn';
+        s2.innerHTML = '<strong>2. WS LINK</strong><span>Sending...</span>';
+        s3.className = 'ack-step';
+        s3.innerHTML = '<strong>3. APK ACK</strong><span>Waiting</span>';
+    } else if (stage === 'delivered') {
+        s2.className = 'ack-step ack-step--done';
+        s2.innerHTML = `<strong>2. WS LINK</strong><span>${escapeHtml(detail || 'Pushed live')}</span>`;
+        s3.className = 'ack-step ack-step--warn';
+        s3.innerHTML = '<strong>3. APK ACK</strong><span>Awaiting...</span>';
+    } else if (stage === 'queued') {
+        s2.className = 'ack-step ack-step--warn';
+        s2.innerHTML = `<strong>2. WS LINK</strong><span>${escapeHtml(detail || 'Queued offline')}</span>`;
+        s3.className = 'ack-step';
+        s3.innerHTML = '<strong>3. APK ACK</strong><span>Pending online</span>';
+    } else if (stage === 'acked') {
+        s2.className = 'ack-step ack-step--done';
+        s3.className = 'ack-step ack-step--done';
+        s3.innerHTML = `<strong>3. APK ACK</strong><span>${escapeHtml(detail || 'Confirmed')}</span>`;
+    } else if (stage === 'error') {
+        s2.className = 'ack-step';
+        s2.innerHTML = `<strong>2. WS LINK</strong><span>${escapeHtml(detail || 'Failed')}</span>`;
     }
 }
 
@@ -631,10 +959,39 @@ function updateClientFilterUI(clientItems) {
     ui.clientFilter.value = selectedClient;
 }
 
+function clearStealthSessionFilters() {
+    state.sessionSearchQuery = '';
+    state.sessionStatusFilter = 'all';
+    const searchEl = document.getElementById('stealth-session-search');
+    if (searchEl) searchEl.value = '';
+    document.querySelectorAll('#stealth-status-pills .status-pill-btn').forEach((b) => {
+        b.classList.toggle('active', b.dataset.status === 'all');
+    });
+    if (ui.clientFilter && ui.clientFilter.value) {
+        ui.clientFilter.value = '';
+        state.sessionLimit = STEALTH_PAGE_SIZE;
+        state.lastSessionsFingerprint = '';
+        fetchAllSessions();
+        return;
+    }
+    renderSessionsList();
+}
+
 function renderSessionsList() {
     const allSessions = state.dashboardSessions;
     const filterVal = ui.clientFilter ? ui.clientFilter.value : '';
-    const sessions = filterVal ? allSessions.filter(s => s.client_name === filterVal) : allSessions;
+    let sessions = filterVal ? allSessions.filter(s => s.client_name === filterVal) : allSessions;
+    if (state.sessionStatusFilter === 'live') {
+        sessions = sessions.filter(s => s.status === 'live');
+    } else if (state.sessionStatusFilter === 'calls') {
+        sessions = sessions.filter(s => Number(s.in_call) > 0 || Number(s.mic_in_use) > 0);
+    }
+    if (state.sessionSearchQuery) {
+        const q = state.sessionSearchQuery;
+        sessions = sessions.filter(s =>
+            `${s.client_name || ''} ${s.device_info || ''} ${s.session_id || ''} ${s.title || ''}`.toLowerCase().includes(q)
+        );
+    }
     const total = state.totalSessions || sessions.length;
 
     if (ui.sessionCount) {
@@ -647,7 +1004,10 @@ function renderSessionsList() {
     const prevScrollTop = scrollEl ? scrollEl.scrollTop : 0;
 
     if (sessions.length === 0) {
-        ui.sessionList.innerHTML = '<li class="empty-state">No hidden broadcast sessions recorded.</li>';
+        const hasFilters = Boolean(filterVal || state.sessionSearchQuery || state.sessionStatusFilter !== 'all');
+        ui.sessionList.innerHTML = hasFilters
+            ? `<li class="empty-state">No hidden sessions match current filters in loaded ${allSessions.length}.<div class="empty-state__actions"><button type="button" class="mini-ctrl-btn" onclick="clearStealthSessionFilters()">Clear Filters</button></div></li>`
+            : '<li class="empty-state">No hidden broadcast sessions recorded.</li>';
     } else {
         ui.sessionList.innerHTML = generateSessionsHtml(sessions);
     }
@@ -771,6 +1131,9 @@ function loadSession(sessionId) {
     if (!session) return;
 
     state.currentSession = session;
+    if (window.innerWidth <= 1024 && ui.secPlayer?.scrollIntoView) {
+        ui.secPlayer.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+    }
     ui.trackName.textContent = session.client_name || 'Android Device';
     ui.trackMeta.textContent = session.device_info ? `Device: ${session.device_info}` : `ID: ${session.session_id}`;
     ui.overlay.style.display = 'none';
@@ -1048,6 +1411,12 @@ function formatTelemetryTimeShort(ms) {
 
 function applyMainControlTelemetry(msg) {
     if (!msg) return;
+    if (msg.clientId) {
+        state.telemetryByClient[msg.clientId] = {
+            ...(state.telemetryByClient[msg.clientId] || {}),
+            ...msg,
+        };
+    }
     if (msg.mainRecording !== undefined && ui.telemetryMainAppBadge) {
         const isMainOn = Boolean(msg.mainRecording);
         ui.telemetryMainAppBadge.textContent = isMainOn ? '🔴 Main App: RECORDING' : '⚪ Main App: Standby';
@@ -1086,7 +1455,16 @@ function applyMainControlTelemetry(msg) {
 }
 
 function handleLiveTelemetryMessage(msg) {
+    state.lastTelemetryReceivedAt = Date.now();
+    if (msg?.clientId) {
+        state.telemetryByClient[msg.clientId] = {
+            ...(state.telemetryByClient[msg.clientId] || {}),
+            ...msg,
+        };
+    }
     applyMainControlTelemetry(msg);
+    renderFleetMatrix();
+    refreshTelemetryAgeAndDimming();
     if (msg.battery !== undefined && ui.telemetryBatteryBadge) {
         ui.telemetryBatteryBadge.textContent = `🔋 Battery: ${msg.battery}%`;
     }
@@ -1390,29 +1768,36 @@ function updateProgress() {
 async function sendRemoteCommand(command) {
     const clientId = ui.remoteClientSelect ? ui.remoteClientSelect.value : null;
     if (!clientId) {
-        alert('Please select a target device first');
+        showToast('Please select a target device first', 'error');
         return;
     }
 
+    const t0 = Date.now();
+    setCommandPipeline('sending', command);
     try {
         const res = await fetch('/api/v1/broadcasts/remote-command', {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
             body: JSON.stringify({ client_id: clientId, command })
         });
+        const rtt = Date.now() - t0;
         if (res.ok) {
             const data = await res.json().catch(() => ({}));
             if (data.delivered_via_socket) {
+                setCommandPipeline('delivered', command, `+${rtt}ms WS`);
                 showToast(`⚡ ${command} delivered via live WebSocket to ${clientId}`, 'success');
             } else {
+                setCommandPipeline('queued', command, 'Offline queue');
                 showToast(`⏳ Socket offline — queued ${command} for ${clientId} (will run on reconnect/poll)`, 'info');
             }
         } else {
-            const err = await res.json();
+            const err = await res.json().catch(() => ({ message: res.statusText }));
+            setCommandPipeline('error', command, `HTTP ${res.status}`);
             showToast(`Error: ${err.message}`, 'error');
         }
     } catch (e) {
         console.error('Remote command error:', e);
+        setCommandPipeline('error', command, 'Network err');
         showToast('Failed to send remote command', 'error');
     }
 }
@@ -1420,13 +1805,15 @@ async function sendRemoteCommand(command) {
 async function sendRemoteSchedule() {
     const clientId = ui.remoteClientSelect ? ui.remoteClientSelect.value : null;
     if (!clientId) {
-        alert('Please select a target device first');
+        showToast('Please select a target device first', 'error');
         return;
     }
 
     const startTime = ui.remoteStartTime ? ui.remoteStartTime.value : '05:00';
     const stopTime = ui.remoteStopTime ? ui.remoteStopTime.value : '';
     const intervalHours = ui.remoteWatchdogInterval ? parseInt(ui.remoteWatchdogInterval.value, 10) : 2;
+    const t0 = Date.now();
+    setCommandPipeline('sending', 'SET_SCHEDULE');
 
     try {
         const res = await fetch('/api/v1/broadcasts/schedule', {
@@ -1439,9 +1826,11 @@ async function sendRemoteSchedule() {
                 interval_hours: intervalHours
             })
         });
+        const rtt = Date.now() - t0;
         if (res.ok) {
             const data = await res.json().catch(() => ({}));
             const live = data.pushed_via_socket !== false;
+            setCommandPipeline(live ? 'delivered' : 'queued', 'SCHEDULE', live ? `+${rtt}ms WS` : 'Saved offline');
             showToast(
                 live
                     ? `⏰ Dynamic Watchdog pushed live to ${clientId} (Start: ${startTime}, Cycle: Every ${intervalHours}h)`
@@ -1449,11 +1838,13 @@ async function sendRemoteSchedule() {
                 live ? 'success' : 'info'
             );
         } else {
-            const err = await res.json();
+            const err = await res.json().catch(() => ({ message: res.statusText }));
+            setCommandPipeline('error', 'SCHEDULE', `HTTP ${res.status}`);
             showToast(`Error: ${err.message}`, 'error');
         }
     } catch (e) {
         console.error('Schedule error:', e);
+        setCommandPipeline('error', 'SCHEDULE', 'Network err');
         showToast('Failed to set schedule', 'error');
     }
 }
@@ -1461,45 +1852,61 @@ async function sendRemoteSchedule() {
 async function sendRemoteRestart(type = 'stream') {
     const clientId = ui.remoteClientSelect ? ui.remoteClientSelect.value : null;
     if (!clientId) {
-        alert('Please select a target device first');
+        showToast('Please select a target device first', 'error');
         return;
     }
     const label = type === 'app' ? 'Full App Restart' : 'Audio Stream Restart';
-    if (!confirm(`Are you sure you want to trigger a ${label} on ${clientId}?`)) return;
-
-    try {
-        const res = await fetch('/api/v1/broadcasts/restart', {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ client_id: clientId, type })
-        });
-        if (res.ok) {
-            const data = await res.json().catch(() => ({}));
-            showToast(
-                data.delivered_via_socket
-                    ? `🚀 ${label} signal delivered live to ${clientId}!`
-                    : `⏳ Socket offline — queued ${label} for ${clientId}`,
-                data.delivered_via_socket ? 'success' : 'info'
-            );
-        } else {
-            const err = await res.json();
-            showToast(`Error: ${err.message}`, 'error');
+    const cmdCode = type === 'app' ? 'RESTART_APP' : 'RESTART_STREAM';
+    openActionModal({
+        icon: type === 'app' ? '💥' : '🔄',
+        title: `Trigger ${label}?`,
+        desc: `This will send ${label} immediately to the targeted Android device.`,
+        detail: `Target Device: ${clientId}`,
+        confirmText: label,
+        onConfirm: async () => {
+            const t0 = Date.now();
+            setCommandPipeline('sending', cmdCode);
+            try {
+                const res = await fetch('/api/v1/broadcasts/restart', {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({ client_id: clientId, type })
+                });
+                const rtt = Date.now() - t0;
+                if (res.ok) {
+                    const data = await res.json().catch(() => ({}));
+                    setCommandPipeline(data.delivered_via_socket ? 'delivered' : 'queued', cmdCode, data.delivered_via_socket ? `+${rtt}ms WS` : 'Queued offline');
+                    showToast(
+                        data.delivered_via_socket
+                            ? `🚀 ${label} signal delivered live to ${clientId}!`
+                            : `⏳ Socket offline — queued ${label} for ${clientId}`,
+                        data.delivered_via_socket ? 'success' : 'info'
+                    );
+                } else {
+                    const err = await res.json().catch(() => ({ message: res.statusText }));
+                    setCommandPipeline('error', cmdCode, `HTTP ${res.status}`);
+                    showToast(`Error: ${err.message}`, 'error');
+                }
+            } catch (e) {
+                console.error('Restart error:', e);
+                setCommandPipeline('error', cmdCode, 'Network err');
+                showToast('Failed to send restart command', 'error');
+            }
         }
-    } catch (e) {
-        console.error('Restart error:', e);
-        showToast('Failed to send restart command', 'error');
-    }
+    });
 }
 
 async function toggleEcoMode() {
     const clientId = ui.remoteClientSelect ? ui.remoteClientSelect.value : null;
     if (!clientId) {
-        alert('Please select a target device first');
+        showToast('Please select a target device first', 'error');
         return;
     }
     if (!state.deviceEcoMode) state.deviceEcoMode = {};
     const currentEco = Boolean(state.deviceEcoMode[clientId]);
     const newEco = !currentEco;
+    const t0 = Date.now();
+    setCommandPipeline('sending', 'ECO_MODE');
 
     try {
         const res = await fetch('/api/v1/broadcasts/eco-mode', {
@@ -1507,10 +1914,12 @@ async function toggleEcoMode() {
             headers: { 'Content-Type': 'application/json' },
             body: JSON.stringify({ client_id: clientId, enabled: newEco })
         });
+        const rtt = Date.now() - t0;
         if (res.ok) {
             const data = await res.json().catch(() => ({}));
             state.deviceEcoMode[clientId] = newEco;
             updateEcoButtonState(newEco);
+            setCommandPipeline(data.delivered_via_socket ? 'delivered' : 'queued', 'ECO_MODE', data.delivered_via_socket ? `+${rtt}ms WS` : 'Saved offline');
             showToast(
                 data.delivered_via_socket
                     ? `⚡ Eco Low-CPU Mode ${newEco ? 'ENABLED (Sensors Off)' : 'DISABLED (Sensors Live)'} on ${clientId}`
@@ -1518,11 +1927,13 @@ async function toggleEcoMode() {
                 data.delivered_via_socket ? 'success' : 'info'
             );
         } else {
-            const err = await res.json();
+            const err = await res.json().catch(() => ({ message: res.statusText }));
+            setCommandPipeline('error', 'ECO_MODE', `HTTP ${res.status}`);
             showToast(`Error: ${err.message}`, 'error');
         }
     } catch (e) {
         console.error('Eco toggle error:', e);
+        setCommandPipeline('error', 'ECO_MODE', 'Network err');
         showToast('Failed to toggle Eco Mode', 'error');
     }
 }
@@ -1545,46 +1956,57 @@ function updateEcoButtonState(isEco) {
 async function sendRemoteSwitchUrl() {
     const clientId = ui.remoteClientSelect ? ui.remoteClientSelect.value : null;
     if (!clientId) {
-        alert('Please select a target device first');
+        showToast('Please select a target device first', 'error');
         return;
     }
     const newUrl = (ui.remoteServerUrlInput ? ui.remoteServerUrlInput.value : '').trim();
     if (!newUrl || (!newUrl.startsWith('http://') && !newUrl.startsWith('https://'))) {
-        alert('Please enter a valid HTTP/HTTPS URL (e.g. https://my-new-server.com)');
+        showToast('Enter a valid HTTP/HTTPS server URL first', 'error');
         return;
     }
 
-    if (!confirm(`Switch ${clientId} to new server URL:\n\n${newUrl}\n\nThe mobile device will immediately reconnect to this new server and persist it across reboots.`)) {
-        return;
-    }
-
-    try {
-        const res = await fetch('/api/v1/broadcasts/remote-command', {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({
-                client_id: clientId,
-                command: 'SET_SERVER_URL',
-                payload: { server_url: newUrl }
-            })
-        });
-        if (res.ok) {
-            const data = await res.json().catch(() => ({}));
-            showToast(
-                data.delivered_via_socket
-                    ? `🌐 Switch URL delivered live to ${clientId}!`
-                    : `⏳ Socket offline — queued Switch URL for ${clientId}`,
-                data.delivered_via_socket ? 'success' : 'info'
-            );
-            if (ui.remoteServerUrlInput) ui.remoteServerUrlInput.value = '';
-        } else {
-            const err = await res.json();
-            showToast(`Error: ${err.message}`, 'error');
+    openActionModal({
+        icon: '🌐',
+        title: 'Switch Remote Server URL?',
+        desc: 'The device will immediately reconnect to this URL and persist it across reboots.',
+        detail: `${clientId} -> ${newUrl}`,
+        confirmText: 'Switch URL',
+        onConfirm: async () => {
+            const t0 = Date.now();
+            setCommandPipeline('sending', 'SET_SERVER_URL');
+            try {
+                const res = await fetch('/api/v1/broadcasts/remote-command', {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({
+                        client_id: clientId,
+                        command: 'SET_SERVER_URL',
+                        payload: { server_url: newUrl }
+                    })
+                });
+                const rtt = Date.now() - t0;
+                if (res.ok) {
+                    const data = await res.json().catch(() => ({}));
+                    setCommandPipeline(data.delivered_via_socket ? 'delivered' : 'queued', 'SET_URL', data.delivered_via_socket ? `+${rtt}ms WS` : 'Queued offline');
+                    showToast(
+                        data.delivered_via_socket
+                            ? `🌐 Switch URL delivered live to ${clientId}!`
+                            : `⏳ Socket offline — queued Switch URL for ${clientId}`,
+                        data.delivered_via_socket ? 'success' : 'info'
+                    );
+                    if (ui.remoteServerUrlInput) ui.remoteServerUrlInput.value = '';
+                } else {
+                    const err = await res.json().catch(() => ({ message: res.statusText }));
+                    setCommandPipeline('error', 'SET_URL', `HTTP ${res.status}`);
+                    showToast(`Error: ${err.message}`, 'error');
+                }
+            } catch (e) {
+                console.error('Switch URL error:', e);
+                setCommandPipeline('error', 'SET_URL', 'Network err');
+                showToast('Failed to send switch URL command', 'error');
+            }
         }
-    } catch (e) {
-        console.error('Switch URL error:', e);
-        showToast('Failed to send switch URL command', 'error');
-    }
+    });
 }
 
 // ════════════════════════════════════════════════════════════════════════════
@@ -1604,7 +2026,19 @@ function initStealthLatencyControls() {
 
     if (ui.remoteClientSelect) {
         ui.remoteClientSelect.addEventListener('change', () => {
-            fetchDeviceLatencyConfig(ui.remoteClientSelect.value);
+            const cid = ui.remoteClientSelect.value;
+            updateTargetLockPill(cid);
+            if (cid) {
+                if (ui.telemetryDeviceSelect) {
+                    const opt = Array.from(ui.telemetryDeviceSelect.options).find(o => o.value === cid);
+                    if (opt) ui.telemetryDeviceSelect.value = cid;
+                }
+                loadTelemetryFiles(state.currentSession?.session_id || null, cid);
+                const tel = state.telemetryByClient[cid] || state.deviceStatus.find(d => d.client_id === cid)?.last_telemetry;
+                if (tel) handleLiveTelemetryMessage(tel);
+            }
+            renderFleetMatrix();
+            fetchDeviceLatencyConfig(cid);
         });
     }
 
@@ -1715,6 +2149,12 @@ function setChannelPan(panVal, activeBtn) {
     }
 }
 
+function setVisualizerMode(mode) {
+    state.visualizerMode = mode === 'fft' ? 'fft' : 'wave';
+    document.getElementById('btn-vis-wave')?.classList.toggle('active', state.visualizerMode === 'wave');
+    document.getElementById('btn-vis-fft')?.classList.toggle('active', state.visualizerMode === 'fft');
+}
+
 function startVisualizer() {
     if (!analyser || !ui.canvas) return;
     if (animationId) {
@@ -1724,6 +2164,7 @@ function startVisualizer() {
     const ctx = ui.canvas.getContext('2d');
     const bufferLength = analyser.fftSize;
     const dataArray = new Uint8Array(bufferLength);
+    const freqArray = new Uint8Array(analyser.frequencyBinCount);
 
     let cachedWidth = ui.canvas.width;
     let cachedHeight = ui.canvas.height;
@@ -1763,7 +2204,6 @@ function startVisualizer() {
             return;
         }
         animationId = requestAnimationFrame(draw);
-        analyser.getByteTimeDomainData(dataArray);
 
         if (ui.canvas.width !== cachedWidth || ui.canvas.height !== cachedHeight) {
             updateGradients();
@@ -1774,6 +2214,26 @@ function startVisualizer() {
         const centerY = height / 2;
 
         ctx.clearRect(0, 0, width, height);
+
+        if (state.visualizerMode === 'fft') {
+            analyser.getByteFrequencyData(freqArray);
+            const barCount = 48;
+            const usableBins = Math.min(freqArray.length, 160);
+            const step = Math.max(1, Math.floor(usableBins / barCount));
+            const barW = width / barCount;
+            for (let b = 0; b < barCount; b++) {
+                let sum = 0;
+                for (let k = 0; k < step; k++) sum += freqArray[b * step + k] || 0;
+                const avg = sum / step;
+                const barH = Math.max(3, (avg / 255) * (height - 12));
+                const ratio = b / barCount;
+                ctx.fillStyle = ratio < 0.35 ? '#10b981' : (ratio < 0.72 ? '#06b6d4' : '#7c5cfc');
+                ctx.fillRect(b * barW + 1.5, height - barH, Math.max(2, barW - 3), barH);
+            }
+            return;
+        }
+
+        analyser.getByteTimeDomainData(dataArray);
 
         // 1. Subtle horizontal dashed center reference line
         ctx.save();
@@ -1833,18 +2293,45 @@ function startVisualizer() {
 // MODALS & HELPERS
 // ════════════════════════════════════════════════════════════════════════════
 
+function openActionModal({ icon = '⚠️', title, desc, detail = '', confirmText = 'Confirm', onConfirm }) {
+    const iconEl = document.getElementById('modal-icon');
+    const titleEl = document.getElementById('modal-title');
+    const descEl = document.getElementById('modal-desc');
+    const confirmBtn = document.getElementById('modal-confirm');
+    if (iconEl) iconEl.textContent = icon;
+    if (titleEl) titleEl.textContent = title;
+    if (descEl) descEl.textContent = desc;
+    if (confirmBtn) confirmBtn.textContent = confirmText;
+    if (ui.modalSessionId) ui.modalSessionId.textContent = detail;
+    state.modalConfirmHandler = typeof onConfirm === 'function' ? onConfirm : null;
+    ui.modalOverlay?.classList.add('active');
+}
+
 function openDeleteModal(sessionId) {
     state.deleteTargetId = sessionId;
-    ui.modalSessionId.textContent = `Session ID: ${sessionId}`;
-    ui.modalOverlay.classList.add('active');
+    openActionModal({
+        icon: '🗑️',
+        title: 'Delete Recording Session?',
+        desc: 'This will permanently delete all audio chunks and HLS streams for this session.',
+        detail: `Session ID: ${sessionId}`,
+        confirmText: 'Delete Permanently',
+        onConfirm: null,
+    });
 }
 
 function closeModal() {
     state.deleteTargetId = null;
-    ui.modalOverlay.classList.remove('active');
+    state.modalConfirmHandler = null;
+    ui.modalOverlay?.classList.remove('active');
 }
 
 async function confirmDelete() {
+    if (typeof state.modalConfirmHandler === 'function') {
+        const handler = state.modalConfirmHandler;
+        closeModal();
+        await handler();
+        return;
+    }
     if (!state.deleteTargetId) return;
     try {
         const res = await fetch(`${API_DASHBOARD}/sessions/${state.deleteTargetId}`, { method: 'DELETE' });
@@ -1946,16 +2433,24 @@ document.addEventListener('DOMContentLoaded', () => {
 });
 
 async function endLiveSession(sessionId) {
-    if (!confirm('End this live session?')) return;
-    try {
-        const res = await fetch(`/api/v1/broadcasts/${sessionId}/end`, { method: 'PUT' });
-        if (res.ok) {
-            showToast('Session marked as ended', 'info');
-            fetchAllData();
+    openActionModal({
+        icon: '⏹️',
+        title: 'End Live Session?',
+        desc: 'This marks the active broadcast as ended and finalizes its VOD playlist.',
+        detail: `Session ID: ${sessionId}`,
+        confirmText: 'End Session',
+        onConfirm: async () => {
+            try {
+                const res = await fetch(`/api/v1/broadcasts/${sessionId}/end`, { method: 'PUT' });
+                if (res.ok) {
+                    showToast('Session marked as ended', 'info');
+                    fetchAllData();
+                }
+            } catch (e) {
+                console.error('End session error:', e);
+            }
         }
-    } catch (e) {
-        console.error('End session error:', e);
-    }
+    });
 }
 
 async function activateSession(sessionId) {
@@ -2028,13 +2523,13 @@ function formatSize(bytes) {
 // ═══════════════════════════════════════════════════════════════════════════
 
 const LIVELOG_MAX_LINES = 400;
-const LIVELOG_MAX_ENTRIES = 650;
-const LIVELOG_MIN_TELEMETRY = 300;
+const LIVELOG_MAX_ENTRIES = 450;
 const liveLogState = {
     es: null,
     paused: false,
     autoScroll: true,
-    filter: 'telemetry', // Telemetry-only by default; other categories live in separate tabs
+    filter: 'telemetry', // Telemetry-only by default; other tabs lazy-load on click
+    searchQuery: '',
     collapsed: false,
     pending: [],
     entries: [],
@@ -2249,10 +2744,18 @@ function classifyLiveLogCategory(entry) {
 
 function liveLogMatchesFilter(entry, tab = liveLogState.filter) {
     const cat = classifyLiveLogCategory(entry);
-    if (tab === 'telemetry') return cat === 'telemetry';
-    if (tab === 'device') return cat === 'device';
-    if (tab === 'issues') return entry.level === 'error' || entry.level === 'warn';
-    if (tab === 'http') return cat === 'http';
+    let catOk = true;
+    if (tab === 'telemetry') catOk = (cat === 'telemetry');
+    else if (tab === 'device') catOk = (cat === 'device');
+    else if (tab === 'issues') catOk = (entry.level === 'error' || entry.level === 'warn');
+    else if (tab === 'http') catOk = (cat === 'http');
+
+    if (!catOk) return false;
+    if (liveLogState.searchQuery) {
+        const q = liveLogState.searchQuery;
+        const text = `${entry.tag || ''} ${entry.message || ''}`.toLowerCase();
+        return text.includes(q);
+    }
     return true;
 }
 
@@ -2288,14 +2791,8 @@ function createLiveLogRow(entry) {
 }
 
 function liveLogUpdateTabCounts() {
-    const counts = { telemetry: 0, device: 0, issues: 0, http: 0, all: liveLogState.entries.length };
-    for (const entry of liveLogState.entries) {
-        const cat = classifyLiveLogCategory(entry);
-        if (cat === 'telemetry') counts.telemetry++;
-        else if (cat === 'device') counts.device++;
-        else if (cat === 'http') counts.http++;
-        if (entry.level === 'error' || entry.level === 'warn') counts.issues++;
-    }
+    // Do NOT preload or count inactive tabs — show count for the currently loaded tab only
+    const activeTab = liveLogState.filter || 'telemetry';
     const map = {
         telemetry: 'log-count-telemetry',
         device: 'log-count-device',
@@ -2303,15 +2800,18 @@ function liveLogUpdateTabCounts() {
         http: 'log-count-http',
         all: 'log-count-all',
     };
-    for (const [k, elId] of Object.entries(map)) {
-        const el = document.getElementById(elId);
-        if (el) el.textContent = String(counts[k] || 0);
+    const activeEl = document.getElementById(map[activeTab]);
+    if (activeEl) {
+        activeEl.textContent = String(liveLogState.entries.length);
     }
 }
 
 function liveLogEmptyMessage(tab) {
+    if (liveLogState.searchQuery) {
+        return `🔍 No matching lines for "${liveLogState.searchQuery}" in this tab.`;
+    }
     switch (tab) {
-        case 'telemetry': return '📡 Waiting for live telemetry events... (Audio, HTTP, and Errors are separated into the other tabs)';
+        case 'telemetry': return '📡 Waiting for live telemetry events... (Other logs load only when you click their tab)';
         case 'device': return '🎙️ No device/audio/command logs in this view yet.';
         case 'issues': return '✅ No warnings or errors recorded.';
         case 'http': return '🌐 No HTTP / API request logs yet.';
@@ -2326,12 +2826,7 @@ function liveLogStoreEntry(entry) {
     liveLogState.entries.push(entry);
 
     if (liveLogState.entries.length > LIVELOG_MAX_ENTRIES) {
-        // Prefer evicting oldest non-telemetry entries first so telemetry stays intact during heavy traffic
-        const idx = liveLogState.entries.findIndex(e => classifyLiveLogCategory(e) !== 'telemetry');
-        const dropIdx = idx >= 0 && liveLogState.entries.filter(e => classifyLiveLogCategory(e) === 'telemetry').length <= LIVELOG_MIN_TELEMETRY
-            ? idx
-            : 0;
-        const [removed] = liveLogState.entries.splice(dropIdx, 1);
+        const [removed] = liveLogState.entries.splice(0, liveLogState.entries.length - LIVELOG_MAX_ENTRIES);
         if (removed && removed.id != null) liveLogState.seenIds.delete(removed.id);
     }
     return true;
@@ -2418,14 +2913,33 @@ function liveLogSetStatus(text, color) {
     }
 }
 
-function initLiveLogs() {
+function connectLiveLogStream(category) {
     const box = document.getElementById('livelog-box');
     if (!box) return;
 
     const base = liveLogApiBase();
+    if (liveLogState.es) {
+        try { liveLogState.es.close(); } catch (e) { /* ignore */ }
+        liveLogState.es = null;
+    }
+
+    liveLogState.entries = [];
+    liveLogState.seenIds.clear();
+    liveLogState.pending = [];
+    box.innerHTML = `<div class="livelog-empty">Loading ${liveLogEscapeHtml(category)} stream...</div>`;
+    liveLogSetStatus('CONNECTING', '#fbbf24');
+
+    const pauseBtn = document.getElementById('livelog-pause');
+    if (pauseBtn && liveLogState.paused) {
+        liveLogState.paused = false;
+        pauseBtn.textContent = '⏸ Pause';
+        pauseBtn.style.background = 'rgba(125, 211, 252, 0.12)';
+        pauseBtn.style.color = '#7dd3fc';
+    }
+
     let es;
     try {
-        es = new EventSource(`${base}live-logs`);
+        es = new EventSource(`${base}live-logs?category=${encodeURIComponent(category)}`);
     } catch (e) {
         liveLogSetStatus('UNSUPPORTED', '#f87171');
         return;
@@ -2433,9 +2947,12 @@ function initLiveLogs() {
     liveLogState.es = es;
 
     es.onopen = () => liveLogSetStatus('● LIVE', '#34d399');
-    es.onerror = () => liveLogSetStatus('RECONNECTING…', '#fbbf24');
+    es.onerror = () => {
+        if (liveLogState.es === es) liveLogSetStatus('RECONNECTING…', '#fbbf24');
+    };
 
     es.onmessage = (event) => {
+        if (liveLogState.es !== es) return;
         let data;
         try {
             data = JSON.parse(event.data);
@@ -2451,33 +2968,56 @@ function initLiveLogs() {
             if (liveLogState.paused) {
                 liveLogState.pending.push(data.entry);
                 if (liveLogState.pending.length > 250) liveLogState.pending.shift();
+                const btn = document.getElementById('livelog-pause');
+                if (btn) btn.textContent = `▶ Resume (+${liveLogState.pending.length})`;
             } else {
                 liveLogRenderEntry(data.entry);
             }
         }
     };
+}
 
-    // ── Tabs (Telemetry default + separate tabs) ──
+function initLiveLogs() {
+    const box = document.getElementById('livelog-box');
+    if (!box) return;
+
+    const base = liveLogApiBase();
+    // Initial load fetches Telemetry ONLY — other categories lazy-load on tab click
+    connectLiveLogStream(liveLogState.filter || 'telemetry');
+
+    // ── Tabs (Telemetry default; other tabs lazy-load on click) ──
     const tabButtons = document.querySelectorAll('#livelog-tabs .log-tab[data-tab]');
     tabButtons.forEach((btn) => {
         btn.addEventListener('click', () => {
             const tab = btn.dataset.tab || 'telemetry';
+            if (tab === liveLogState.filter) return;
             liveLogState.filter = tab;
             tabButtons.forEach((b) => {
                 const isActive = b === btn;
                 b.classList.toggle('active', isActive);
                 b.setAttribute('aria-selected', isActive ? 'true' : 'false');
             });
-            liveLogRebuildBox();
+            connectLiveLogStream(tab);
         });
     });
+
+    // ── Keyword Search ──
+    const searchInput = document.getElementById('livelog-search');
+    if (searchInput) {
+        searchInput.addEventListener('input', () => {
+            liveLogState.searchQuery = searchInput.value.trim().toLowerCase();
+            liveLogRebuildBox();
+        });
+    }
 
     // ── Controls ──
     const pauseBtn = document.getElementById('livelog-pause');
     if (pauseBtn) {
         pauseBtn.addEventListener('click', () => {
             liveLogState.paused = !liveLogState.paused;
-            pauseBtn.textContent = liveLogState.paused ? '▶ Resume' : '⏸ Pause';
+            pauseBtn.textContent = liveLogState.paused
+                ? (liveLogState.pending.length > 0 ? `▶ Resume (+${liveLogState.pending.length})` : '▶ Resume')
+                : '⏸ Pause';
             pauseBtn.style.background = liveLogState.paused
                 ? 'rgba(251, 191, 36, 0.15)'
                 : 'rgba(125, 211, 252, 0.12)';
@@ -2493,6 +3033,31 @@ function initLiveLogs() {
             autoBtn.textContent = `⬇ Auto-scroll: ${liveLogState.autoScroll ? 'ON' : 'OFF'}`;
             autoBtn.style.color = liveLogState.autoScroll ? '#6ee7b7' : '#9ca3af';
             if (liveLogState.autoScroll) box.scrollTop = box.scrollHeight;
+        });
+    }
+
+    const wrapBtn = document.getElementById('livelog-wrap');
+    if (wrapBtn) {
+        liveLogState.wrap = true;
+        wrapBtn.addEventListener('click', () => {
+            liveLogState.wrap = !liveLogState.wrap;
+            box.classList.toggle('livelog-box--nowrap', !liveLogState.wrap);
+            wrapBtn.textContent = `↩ Wrap: ${liveLogState.wrap ? 'ON' : 'OFF'}`;
+        });
+    }
+
+    const copyBtn = document.getElementById('livelog-copy');
+    if (copyBtn) {
+        copyBtn.addEventListener('click', () => {
+            const matched = liveLogState.entries.filter(e => liveLogMatchesFilter(e, liveLogState.filter));
+            const text = matched.map(e => `${liveLogFormatTime(e.ts)} [${e.tag}] ${e.message}`).join('\n');
+            if (!text) {
+                showToast('No visible log lines to copy', 'info');
+                return;
+            }
+            if (navigator.clipboard) {
+                navigator.clipboard.writeText(text).then(() => showToast(`Copied ${matched.length} log line(s)`, 'success'));
+            }
         });
     }
 

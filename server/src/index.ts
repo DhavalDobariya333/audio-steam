@@ -32,7 +32,7 @@ import broadcastRoutes from './routes/broadcast';
 import dashboardRoutes from './routes/dashboard';
 import listenRoutes from './routes/listen';
 import { initWebSocketServer } from './websocket';
-import { initLiveLogCapture, handleLiveLogSse, getRecentEntries, logApi, handleLiveLogDownload } from './livelog';
+import { initLiveLogCapture, handleLiveLogSse, getRecentEntries, logApi, handleLiveLogDownload, parseLogFilter } from './livelog';
 import { requestInspector } from './requestdebug';
 
 // Start capturing ALL console output into the live log ring buffer FIRST,
@@ -248,7 +248,8 @@ app.get(`${STEALTH_ROUTE}/live-logs/recent`, (req, res) => {
     if (req.userRole !== 'stealth') {
         return res.status(404).json({ status: 'error', entries: [] });
     }
-    res.json({ status: 'ok', entries: getRecentEntries() });
+    const category = parseLogFilter(req.query.category);
+    res.json({ status: 'ok', category, entries: getRecentEntries(undefined, category) });
 });
 
 // Download the FULL persistent log history (rotated files, oldest -> newest)

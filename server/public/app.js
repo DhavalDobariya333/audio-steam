@@ -19,6 +19,8 @@ const state = {
     hasMoreSessions: false,
     allKnownClients: [],
     isLoadingMore: false,
+    searchQuery: '',
+    statusFilter: 'all',
 };
 
 let mainHls = null;
@@ -79,6 +81,61 @@ function bindEvents() {
         fetchMainSessions();
     });
     document.getElementById('btn-main-load-more')?.addEventListener('click', loadMoreMainSessions);
+
+    document.getElementById('main-session-search')?.addEventListener('input', (e) => {
+        state.searchQuery = (e.target.value || '').trim().toLowerCase();
+        renderSessionsList();
+    });
+
+    document.querySelectorAll('#main-status-pills .status-pill-btn').forEach((btn) => {
+        btn.addEventListener('click', () => {
+            state.statusFilter = btn.dataset.status || 'all';
+            document.querySelectorAll('#main-status-pills .status-pill-btn').forEach((b) => {
+                b.classList.toggle('active', b === btn);
+            });
+            renderSessionsList();
+        });
+    });
+
+    document.getElementById('btn-main-select-all')?.addEventListener('click', () => {
+        const checkboxes = Array.from(document.querySelectorAll('.session-select-check'));
+        if (checkboxes.length === 0) return;
+        const allChecked = checkboxes.every(cb => cb.checked);
+        checkboxes.forEach(cb => {
+            const id = cb.dataset.id;
+            if (!id) return;
+            cb.checked = !allChecked;
+            if (!allChecked) selectedMainSessionIds.add(id);
+            else selectedMainSessionIds.delete(id);
+        });
+        updateMainBulkToolbar();
+    });
+
+    document.getElementById('btn-main-rw15')?.addEventListener('click', () => {
+        if (ui.audioPlayer && Number.isFinite(ui.audioPlayer.currentTime)) {
+            ui.audioPlayer.currentTime = Math.max(0, ui.audioPlayer.currentTime - 15);
+        }
+    });
+    document.getElementById('btn-main-fw15')?.addEventListener('click', () => {
+        if (ui.audioPlayer && Number.isFinite(ui.audioPlayer.currentTime)) {
+            const dur = Number.isFinite(ui.audioPlayer.duration) ? ui.audioPlayer.duration : ui.audioPlayer.currentTime + 15;
+            ui.audioPlayer.currentTime = Math.min(dur, ui.audioPlayer.currentTime + 15);
+        }
+    });
+    document.getElementById('main-speed-select')?.addEventListener('change', (e) => {
+        if (ui.audioPlayer) ui.audioPlayer.playbackRate = parseFloat(e.target.value) || 1.0;
+    });
+
+    const syncOfflineBanner = () => {
+        const banner = document.getElementById('network-offline-banner');
+        if (banner) banner.classList.toggle('visible', navigator.onLine === false);
+    };
+    window.addEventListener('offline', syncOfflineBanner);
+    window.addEventListener('online', () => {
+        syncOfflineBanner();
+        fetchMainData();
+    });
+    syncOfflineBanner();
 
     ui.btnLogout?.addEventListener('click', async () => {
         try {
@@ -280,10 +337,37 @@ function updateClientFilterUI(clientItems) {
     ui.clientFilter.value = selectedClient;
 }
 
+function clearMainSessionFilters() {
+    state.searchQuery = '';
+    state.statusFilter = 'all';
+    const searchEl = document.getElementById('main-session-search');
+    if (searchEl) searchEl.value = '';
+    document.querySelectorAll('#main-status-pills .status-pill-btn').forEach((b) => {
+        b.classList.toggle('active', b.dataset.status === 'all');
+    });
+    if (ui.clientFilter && ui.clientFilter.value) {
+        ui.clientFilter.value = '';
+        state.sessionLimit = MAIN_PAGE_SIZE;
+        state.lastSessionsFingerprint = '';
+        fetchMainSessions();
+        return;
+    }
+    renderSessionsList();
+}
+
 function renderSessionsList() {
     const allSessions = state.dashboardSessions;
     const filterVal = ui.clientFilter ? ui.clientFilter.value : '';
-    const sessions = filterVal ? allSessions.filter(s => s.client_name === filterVal) : allSessions;
+    let sessions = filterVal ? allSessions.filter(s => s.client_name === filterVal) : allSessions;
+    if (state.statusFilter === 'live') {
+        sessions = sessions.filter(s => s.status === 'live');
+    }
+    if (state.searchQuery) {
+        const q = state.searchQuery;
+        sessions = sessions.filter(s =>
+            `${s.client_name || ''} ${s.device_info || ''} ${s.session_id || ''} ${s.title || ''}`.toLowerCase().includes(q)
+        );
+    }
     const total = state.totalSessions || sessions.length;
 
     if (ui.sessionCount) {
@@ -296,7 +380,10 @@ function renderSessionsList() {
     const prevScrollTop = scrollEl ? scrollEl.scrollTop : 0;
 
     if (sessions.length === 0) {
-        ui.sessionList.innerHTML = '<li class="empty-state">No audio recordings found.</li>';
+        const hasFilters = Boolean(filterVal || state.searchQuery || state.statusFilter !== 'all');
+        ui.sessionList.innerHTML = hasFilters
+            ? `<li class="empty-state">No recordings match current filters in loaded ${allSessions.length}.<div class="empty-state__actions"><button type="button" class="mini-ctrl-btn" onclick="clearMainSessionFilters()">Clear Filters</button></div></li>`
+            : '<li class="empty-state">No audio recordings found.</li>';
     } else {
         ui.sessionList.innerHTML = generateSessionsHtml(sessions);
     }
@@ -446,6 +533,13 @@ function playSessionAudio(sessionId, clientName, dateStr) {
     }
 
     ui.playerBox.style.display = 'block';
+    const speedSel = document.getElementById('main-speed-select');
+    if (speedSel && ui.audioPlayer) {
+        ui.audioPlayer.playbackRate = parseFloat(speedSel.value) || 1.0;
+    }
+    if (ui.playerBox.scrollIntoView) {
+        ui.playerBox.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+    }
 }
 
 function openMainProDownloader(sessionId) {

@@ -24,6 +24,7 @@ import { LOG_DIR, LOG_FILE_MAX_MB, LOG_MAX_FILES } from './config';
 
 export type LogLevel = 'log' | 'info' | 'warn' | 'error';
 export type LogCategory = 'telemetry' | 'device' | 'http' | 'system';
+export type LogFilterMode = LogCategory | 'issues' | 'all';
 
 export interface LogEntry {
     id: number;
@@ -42,7 +43,24 @@ const MAX_SUBSCRIBERS = 8;    // generous cap for dashboards
 const buffer: LogEntry[] = [];
 const telemetryBuffer: LogEntry[] = [];
 let nextId = 1;
-const subscribers = new Set<Response>();
+const subscribers = new Map<Response, LogFilterMode>();
+
+export function parseLogFilter(raw: unknown): LogFilterMode {
+    const val = typeof raw === 'string' ? raw.trim().toLowerCase() : '';
+    if (val === 'telemetry' || val === 'device' || val === 'http' || val === 'system' || val === 'issues') {
+        return val;
+    }
+    return 'all';
+}
+
+function matchesLogFilter(entry: LogEntry, filter: LogFilterMode): boolean {
+    if (filter === 'telemetry') return entry.category === 'telemetry';
+    if (filter === 'device') return entry.category === 'device';
+    if (filter === 'http') return entry.category === 'http';
+    if (filter === 'system') return entry.category === 'system';
+    if (filter === 'issues') return entry.level === 'error' || entry.level === 'warn';
+    return true;
+}
 let captureInstalled = false;
 let inInternalCall = false;
 
@@ -256,10 +274,14 @@ export function pushLog(level: LogLevel, tagOrMessage: string, ...rest: unknown[
     if (subscribers.size > 0 && !inInternalCall) {
         inInternalCall = true;
         try {
-            const payload = `data: ${JSON.stringify({ type: 'log', entry })}\n\n`;
-            for (const res of Array.from(subscribers)) {
+            let serializedPayload: string | null = null;
+            for (const [res, subFilter] of Array.from(subscribers.entries())) {
+                if (!matchesLogFilter(entry, subFilter)) continue;
                 try {
-                    res.write(payload);
+                    if (!serializedPayload) {
+                        serializedPayload = `data: ${JSON.stringify({ type: 'log', entry })}\n\n`;
+                    }
+                    res.write(serializedPayload);
                 } catch {
                     subscribers.delete(res);
                 }
@@ -364,8 +386,19 @@ export async function handleLiveLogDownload(_req: Request, res: Response): Promi
     res.end();
 }
 
-/** Get the most recent entries (including dedicated telemetry history so HTTP traffic never drops telemetry on replay). */
-export function getRecentEntries(count: number = SSE_REPLAY_COUNT): LogEntry[] {
+/** Get the most recent entries scoped to the requested category filter (no unnecessary cross-category preload). */
+export function getRecentEntries(count: number = SSE_REPLAY_COUNT, filter: LogFilterMode = 'all'): LogEntry[] {
+    if (filter === 'telemetry') {
+        return telemetryBuffer.length <= count
+            ? telemetryBuffer.slice()
+            : telemetryBuffer.slice(telemetryBuffer.length - count);
+    }
+
+    if (filter !== 'all') {
+        const filtered = buffer.filter((e) => matchesLogFilter(e, filter));
+        return filtered.length <= count ? filtered : filtered.slice(filtered.length - count);
+    }
+
     const recentGeneral = buffer.length <= count ? buffer.slice() : buffer.slice(buffer.length - count);
     if (telemetryBuffer.length === 0) return recentGeneral;
 
@@ -384,8 +417,8 @@ export function getRecentEntries(count: number = SSE_REPLAY_COUNT): LogEntry[] {
 /**
  * SSE endpoint handler. Sends:
  *   1. retry hint
- *   2. { type: 'buffer', entries: [...] }   — recent history replay
- *   3. { type: 'log', entry: {...} }        — live entries as they occur
+ *   2. { type: 'buffer', category, entries: [...] }   — category-scoped history replay
+ *   3. { type: 'log', entry: {...} }                  — live entries matching active category
  *   4. ": keepalive" comments every 25s to survive proxies
  */
 export function handleLiveLogSse(req: Request, res: Response): void {
@@ -393,6 +426,8 @@ export function handleLiveLogSse(req: Request, res: Response): void {
         res.status(503).json({ status: 'error', message: 'Too many live log viewers.' });
         return;
     }
+
+    const filter = parseLogFilter(req.query.category);
 
     res.writeHead(200, {
         'Content-Type': 'text/event-stream; charset=utf-8',
@@ -403,12 +438,12 @@ export function handleLiveLogSse(req: Request, res: Response): void {
 
     try {
         res.write('retry: 3000\n\n');
-        res.write(`data: ${JSON.stringify({ type: 'buffer', entries: getRecentEntries() })}\n\n`);
+        res.write(`data: ${JSON.stringify({ type: 'buffer', category: filter, entries: getRecentEntries(SSE_REPLAY_COUNT, filter) })}\n\n`);
     } catch {
         return;
     }
 
-    subscribers.add(res);
+    subscribers.set(res, filter);
 
     const keepAlive = setInterval(() => {
         try {

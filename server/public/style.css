@@ -585,6 +585,19 @@ body {
     color: #fb923c;
 }
 
+.status-badge--blue {
+    background: rgba(59, 130, 246, 0.16);
+    border-color: rgba(59, 130, 246, 0.42);
+    color: #60a5fa;
+}
+
+.status-badge--red {
+    background: rgba(239, 68, 68, 0.18);
+    border-color: rgba(239, 68, 68, 0.5);
+    color: #fca5a5;
+    box-shadow: 0 0 10px rgba(239, 68, 68, 0.18);
+}
+
 /* ── Remote Device Controller ── */
 .section-card--remote {
     border-top: 2px solid rgba(124, 92, 252, 0.4);
@@ -1668,5 +1681,601 @@ body {
     .livelog-box {
         height: 200px;
     }
+}
+
+/* ── Tactical Command Center Polish (Bloomberg / Aerospace HUD) ── */
+.app--command {
+    max-width: 1460px;
+}
+
+.app--command .section-card {
+    background: rgba(9, 12, 22, 0.88);
+    border: 1px solid rgba(56, 189, 248, 0.14);
+    border-radius: 12px;
+    box-shadow: 0 8px 30px rgba(0, 0, 0, 0.45), inset 0 1px 0 rgba(255, 255, 255, 0.04);
+}
+
+.app--command .header {
+    border-radius: 12px;
+    background: linear-gradient(180deg, rgba(13, 18, 32, 0.94), rgba(9, 12, 22, 0.92));
+    border-color: rgba(56, 189, 248, 0.2);
+}
+
+.app--command .stats-bar {
+    border-radius: 10px;
+    background: rgba(9, 12, 22, 0.8);
+    border-color: rgba(56, 189, 248, 0.16);
+    font-variant-numeric: tabular-nums;
+}
+
+.app--command .stat-card__val {
+    font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+}
+
+.mission-clock {
+    font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+    font-size: 11px;
+    font-weight: 600;
+    color: #f59e0b;
+    background: rgba(245, 158, 11, 0.12);
+    border: 1px solid rgba(245, 158, 11, 0.35);
+    padding: 2px 7px;
+    border-radius: 5px;
+    letter-spacing: 0.04em;
+    font-variant-numeric: tabular-nums;
+}
+
+.ws-uplink-chip {
+    font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+    font-size: 10.5px;
+    font-weight: 700;
+    color: #94a3b8;
+    background: rgba(255, 255, 255, 0.05);
+    border: 1px solid rgba(255, 255, 255, 0.12);
+    padding: 2px 7px;
+    border-radius: 5px;
+    letter-spacing: 0.04em;
+}
+
+.ws-uplink-chip--live {
+    color: #34d399;
+    background: rgba(16, 185, 129, 0.14);
+    border-color: rgba(16, 185, 129, 0.42);
+}
+
+.ws-uplink-chip--warn {
+    color: #fbbf24;
+    background: rgba(245, 158, 11, 0.14);
+    border-color: rgba(245, 158, 11, 0.42);
+}
+
+/* Live Chunk Decoder directly under Visualizer */
+.chunk-inspector-bar {
+    margin: -6px 0 14px;
+    background: rgba(5, 8, 16, 0.92);
+    border: 1px solid rgba(56, 189, 248, 0.28);
+    border-left: 3px solid #38bdf8;
+    border-radius: 8px;
+    padding: 8px 12px;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+}
+
+.chunk-inspector-bar__meta {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    overflow: hidden;
+    min-width: 0;
+}
+
+.chunk-inspector-bar__label {
+    font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+    font-size: 10.5px;
+    color: #38bdf8;
+    font-weight: 700;
+    text-transform: uppercase;
+    letter-spacing: 0.06em;
+    white-space: nowrap;
+}
+
+.chunk-inspector-bar__code {
+    font-family: 'SF Mono', 'Cascadia Mono', Consolas, monospace;
+    font-size: 12px;
+    color: #34d399;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+}
+
+.chunk-inspector-bar__copy {
+    background: rgba(56, 189, 248, 0.1);
+    border: 1px solid rgba(56, 189, 248, 0.28);
+    color: #bae6fd;
+    border-radius: 6px;
+    padding: 4px 10px;
+    font-size: 11px;
+    font-weight: 600;
+    cursor: pointer;
+    white-space: nowrap;
+    flex-shrink: 0;
+    transition: background 0.15s ease;
+}
+
+.chunk-inspector-bar__copy:hover {
+    background: rgba(56, 189, 248, 0.22);
+    color: #ffffff;
+}
+
+/* Grouped Tactical Telemetry Matrix */
+.telemetry-hud-matrix {
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+    margin-top: 4px;
+}
+
+.hud-group {
+    background: rgba(5, 8, 16, 0.65);
+    border: 1px solid rgba(255, 255, 255, 0.07);
+    border-radius: 8px;
+    padding: 8px 10px;
+}
+
+.hud-group__title {
+    font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+    font-size: 10px;
+    font-weight: 700;
+    letter-spacing: 0.09em;
+    color: #64748b;
+    text-transform: uppercase;
+    margin-bottom: 6px;
+}
+
+.hud-group .player-status-row {
+    gap: 5px;
+}
+
+.livelog-search-input {
+    background: rgba(5, 8, 16, 0.9);
+    border: 1px solid rgba(56, 189, 248, 0.24);
+    border-radius: 7px;
+    color: #e2e8f0;
+    font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+    font-size: 11.5px;
+    padding: 5px 10px;
+    min-width: 155px;
+    flex: 1;
+    max-width: 240px;
+    outline: none;
+}
+
+.livelog-search-input:focus {
+    border-color: #38bdf8;
+    box-shadow: 0 0 0 2px rgba(56, 189, 248, 0.16);
+}
+
+/* ── Offline Network Banner ── */
+.offline-banner {
+    display: none;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    padding: 9px 14px;
+    margin-bottom: 14px;
+    border-radius: 10px;
+    background: rgba(239, 68, 68, 0.14);
+    border: 1px solid rgba(239, 68, 68, 0.45);
+    color: #fca5a5;
+    font-size: 12.5px;
+    font-weight: 600;
+}
+
+.offline-banner.visible {
+    display: flex;
+}
+
+/* ── Multi-Device Fleet Status Matrix (Bloomberg Quote Strip) ── */
+.fleet-matrix-wrap {
+    margin-bottom: 12px;
+}
+
+.fleet-matrix-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    margin-bottom: 6px;
+    font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+    font-size: 10.5px;
+    color: #94a3b8;
+    letter-spacing: 0.06em;
+    text-transform: uppercase;
+}
+
+.fleet-matrix-grid {
+    display: grid;
+    grid-template-columns: repeat(auto-fill, minmax(220px, 1fr));
+    gap: 8px;
+}
+
+.fleet-card {
+    text-align: left;
+    background: rgba(9, 12, 22, 0.88);
+    border: 1px solid rgba(255, 255, 255, 0.09);
+    border-radius: 10px;
+    padding: 9px 11px;
+    cursor: pointer;
+    font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+    color: var(--text-main);
+    transition: border-color 0.16s ease, background 0.16s ease, transform 0.12s ease;
+    font-variant-numeric: tabular-nums;
+}
+
+.fleet-card:hover {
+    border-color: rgba(56, 189, 248, 0.45);
+    background: rgba(15, 21, 38, 0.95);
+    transform: translateY(-1px);
+}
+
+.fleet-card--active {
+    border-color: #38bdf8;
+    box-shadow: 0 0 0 1px rgba(56, 189, 248, 0.5), 0 4px 16px rgba(56, 189, 248, 0.15);
+    background: rgba(12, 20, 38, 0.96);
+}
+
+.fleet-card--alert {
+    border-left: 3px solid #ef4444;
+}
+
+.fleet-card__head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 6px;
+    font-size: 12px;
+    font-weight: 700;
+}
+
+.fleet-card__id {
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+}
+
+.fleet-card__status {
+    font-size: 10.5px;
+    font-weight: 700;
+    white-space: nowrap;
+}
+
+.fleet-card__meta {
+    margin-top: 4px;
+    font-size: 11px;
+    color: #9ca3af;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+}
+
+/* ── Incident / Transition Ticker ── */
+.incident-ticker {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    padding: 6px 12px;
+    margin-bottom: 16px;
+    border-radius: 9px;
+    background: rgba(9, 12, 22, 0.85);
+    border: 1px solid rgba(245, 158, 11, 0.25);
+    overflow: hidden;
+}
+
+.incident-ticker__tag {
+    font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+    font-size: 10px;
+    font-weight: 800;
+    letter-spacing: 0.06em;
+    color: #fbbf24;
+    background: rgba(245, 158, 11, 0.14);
+    border: 1px solid rgba(245, 158, 11, 0.35);
+    padding: 2px 7px;
+    border-radius: 5px;
+    white-space: nowrap;
+    flex-shrink: 0;
+}
+
+.incident-ticker__items {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    overflow-x: auto;
+    white-space: nowrap;
+    scrollbar-width: none;
+}
+
+.incident-ticker__items::-webkit-scrollbar {
+    display: none;
+}
+
+.incident-pill {
+    background: rgba(255, 255, 255, 0.04);
+    border: 1px solid rgba(255, 255, 255, 0.1);
+    color: #cbd5e1;
+    font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+    font-size: 11px;
+    padding: 2px 8px;
+    border-radius: 5px;
+    cursor: pointer;
+    transition: background 0.15s ease;
+}
+
+.incident-pill:hover {
+    background: rgba(56, 189, 248, 0.16);
+    border-color: rgba(56, 189, 248, 0.4);
+    color: #ffffff;
+}
+
+.incident-pill--alert {
+    background: rgba(239, 68, 68, 0.14);
+    border-color: rgba(239, 68, 68, 0.4);
+    color: #fca5a5;
+}
+
+.incident-pill--ok {
+    background: rgba(16, 185, 129, 0.12);
+    border-color: rgba(16, 185, 129, 0.35);
+    color: #6ee7b7;
+}
+
+/* ── Visualizer Header Mode Toggle & Progress Hover Tooltip ── */
+.vis-header-bar {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    margin-bottom: 6px;
+}
+
+.vis-mode-group {
+    display: inline-flex;
+    background: rgba(0, 0, 0, 0.35);
+    border: 1px solid rgba(255, 255, 255, 0.1);
+    border-radius: 7px;
+    padding: 2px;
+    gap: 2px;
+}
+
+.vis-mode-btn {
+    background: transparent;
+    border: none;
+    color: #94a3b8;
+    font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+    font-size: 10.5px;
+    font-weight: 700;
+    padding: 3px 9px;
+    border-radius: 5px;
+    cursor: pointer;
+}
+
+.vis-mode-btn.active {
+    background: rgba(56, 189, 248, 0.2);
+    color: #7dd3fc;
+}
+
+.progress-hover-tip {
+    position: absolute;
+    bottom: 14px;
+    transform: translateX(-50%);
+    background: rgba(7, 10, 18, 0.95);
+    border: 1px solid rgba(56, 189, 248, 0.45);
+    color: #e0f2fe;
+    font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+    font-size: 10.5px;
+    padding: 2px 6px;
+    border-radius: 4px;
+    pointer-events: none;
+    display: none;
+    white-space: nowrap;
+    z-index: 5;
+}
+
+.hotkey-strip {
+    margin-top: 10px;
+    padding-top: 8px;
+    border-top: 1px solid rgba(255, 255, 255, 0.06);
+    font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+    font-size: 10.5px;
+    color: #64748b;
+    display: flex;
+    flex-wrap: wrap;
+    gap: 10px;
+}
+
+.hotkey-strip kbd {
+    background: rgba(255, 255, 255, 0.07);
+    border: 1px solid rgba(255, 255, 255, 0.14);
+    border-radius: 4px;
+    padding: 1px 5px;
+    color: #cbd5e1;
+    font-family: inherit;
+}
+
+/* ── Remote Panel Target Lock, Tabs & ACK Strip ── */
+.remote-target-pill {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+    font-size: 11px;
+    font-weight: 600;
+    color: #bae6fd;
+    background: rgba(56, 189, 248, 0.12);
+    border: 1px solid rgba(56, 189, 248, 0.32);
+    padding: 4px 10px;
+    border-radius: 999px;
+}
+
+.remote-ack-strip {
+    display: grid;
+    grid-template-columns: repeat(3, 1fr);
+    gap: 6px;
+    margin-top: 4px;
+}
+
+.ack-step {
+    background: rgba(5, 8, 16, 0.72);
+    border: 1px solid rgba(255, 255, 255, 0.08);
+    border-radius: 7px;
+    padding: 5px 7px;
+    text-align: center;
+    font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+    font-size: 10px;
+    color: #64748b;
+    font-variant-numeric: tabular-nums;
+}
+
+.ack-step strong {
+    display: block;
+    font-size: 10.5px;
+    margin-bottom: 1px;
+}
+
+.ack-step--done {
+    border-color: rgba(16, 185, 129, 0.45);
+    background: rgba(16, 185, 129, 0.1);
+    color: #6ee7b7;
+}
+
+.ack-step--warn {
+    border-color: rgba(245, 158, 11, 0.45);
+    background: rgba(245, 158, 11, 0.1);
+    color: #fcd34d;
+}
+
+.remote-tabs-bar {
+    display: flex;
+    gap: 6px;
+    padding: 4px;
+    background: rgba(5, 8, 16, 0.65);
+    border: 1px solid rgba(255, 255, 255, 0.08);
+    border-radius: 9px;
+    margin: 4px 0;
+}
+
+.remote-tab {
+    flex: 1;
+    background: transparent;
+    border: 1px solid transparent;
+    color: #94a3b8;
+    padding: 6px 10px;
+    border-radius: 6px;
+    font-size: 12px;
+    font-weight: 600;
+    font-family: var(--font-body);
+    cursor: pointer;
+    transition: all 0.15s ease;
+}
+
+.remote-tab.active {
+    background: rgba(124, 92, 252, 0.22);
+    border-color: rgba(124, 92, 252, 0.45);
+    color: #ffffff;
+}
+
+/* ── Sessions Search & Status Chips + Main Mini Player Controls ── */
+.session-search-row {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    flex-wrap: wrap;
+    margin-bottom: 12px;
+}
+
+.session-search-input {
+    flex: 1;
+    min-width: 170px;
+    background: rgba(5, 8, 16, 0.72);
+    border: 1px solid var(--border-color);
+    border-radius: 8px;
+    color: var(--text-main);
+    padding: 7px 11px;
+    font-size: 12px;
+    outline: none;
+}
+
+.session-search-input:focus {
+    border-color: var(--accent);
+}
+
+.status-filter-pills {
+    display: inline-flex;
+    background: rgba(255, 255, 255, 0.04);
+    border: 1px solid var(--border-color);
+    border-radius: 8px;
+    padding: 2px;
+    gap: 2px;
+}
+
+.status-pill-btn {
+    background: transparent;
+    border: none;
+    color: #9ca3af;
+    font-size: 11.5px;
+    font-weight: 600;
+    padding: 5px 10px;
+    border-radius: 6px;
+    cursor: pointer;
+    font-family: var(--font-body);
+}
+
+.status-pill-btn.active {
+    background: rgba(124, 92, 252, 0.28);
+    color: #ffffff;
+}
+
+.player-mini-controls {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    flex-wrap: wrap;
+    margin-top: 10px;
+}
+
+.mini-ctrl-btn {
+    background: rgba(255, 255, 255, 0.06);
+    border: 1px solid var(--border-color);
+    color: var(--text-main);
+    border-radius: 7px;
+    padding: 5px 11px;
+    font-size: 12px;
+    font-weight: 600;
+    cursor: pointer;
+}
+
+.mini-ctrl-btn:hover {
+    background: rgba(124, 92, 252, 0.22);
+    border-color: rgba(124, 92, 252, 0.45);
+}
+
+.status-badge--dim {
+    opacity: 0.48;
+    border-color: rgba(255, 255, 255, 0.05);
+}
+
+.livelog-box--nowrap {
+    white-space: pre;
+    word-break: normal;
+    overflow-x: auto;
+}
+
+.empty-state__actions {
+    margin-top: 10px;
+    display: flex;
+    justify-content: center;
+    gap: 8px;
+    flex-wrap: wrap;
 }
 

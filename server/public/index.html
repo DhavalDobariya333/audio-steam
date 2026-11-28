@@ -3,7 +3,7 @@
 
 <head>
     <meta charset="UTF-8">
-    <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
     <title>Audio Stream — Recording Archive</title>
     <meta name="description" content="Innocent and secure audio recordings archive and storage portal.">
     <meta name="theme-color" content="#090912">
@@ -51,6 +51,11 @@
             </div>
         </header>
 
+        <!-- Offline Connection Banner -->
+        <div id="network-offline-banner" class="offline-banner" role="alert">
+            <span>⚠️ Connection lost — waiting for network to reconnect...</span>
+        </div>
+
         <!-- Stats Chips Bar -->
         <div class="stats-bar" id="stats-bar">
             <div class="stat-card stat-card--accent">
@@ -81,10 +86,16 @@
                     </div>
                 </div>
 
-                <div class="filter-box" style="margin-bottom: 16px; display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 12px;">
-                    <select id="client-filter" class="select-field select-field--sm">
-                        <option value="">All Devices / Clients</option>
-                    </select>
+                <div class="filter-box" style="margin-bottom: 12px; display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 10px;">
+                    <div style="display: flex; align-items: center; gap: 8px; flex-wrap: wrap; flex: 1;">
+                        <select id="client-filter" class="select-field select-field--sm" style="width: auto; min-width: 170px;">
+                            <option value="">All Devices / Clients</option>
+                        </select>
+                        <button type="button" class="btn-select-all" id="btn-main-select-all" title="Select / Deselect all visible recordings">
+                            <span>☑️</span>
+                            <span>Select All</span>
+                        </button>
+                    </div>
 
                     <!-- Dynamic Latency Controller -->
                     <div id="main-latency-control" style="display: flex; align-items: center; gap: 8px;">
@@ -96,6 +107,14 @@
                             <button class="main-latency-pill" data-seconds="10" title="Battery Saver: 10s (80% less battery & network)">10s</button>
                             <button class="main-latency-pill" data-seconds="30" title="Archive: 30s">30s</button>
                         </div>
+                    </div>
+                </div>
+
+                <div class="session-search-row">
+                    <input type="search" id="main-session-search" class="session-search-input" placeholder="Search recordings by device, info, or ID..." aria-label="Search recordings" />
+                    <div class="status-filter-pills" id="main-status-pills" role="group" aria-label="Filter recordings by status">
+                        <button type="button" class="status-pill-btn active" data-status="all">All</button>
+                        <button type="button" class="status-pill-btn" data-status="live">● Live Only</button>
                     </div>
                 </div>
 
@@ -116,6 +135,20 @@
                     </div>
                     <audio id="main-audio-player" controls
                         style="width: 100%; border-radius: 8px; outline: none;"></audio>
+                    <div class="player-mini-controls">
+                        <button type="button" class="mini-ctrl-btn" id="btn-main-rw15">⏮ -15s</button>
+                        <button type="button" class="mini-ctrl-btn" id="btn-main-fw15">+15s ⏭</button>
+                        <div class="speed-box" style="padding: 4px 10px; margin-left: auto;">
+                            <label for="main-speed-select" class="speed-label">Speed</label>
+                            <select id="main-speed-select" class="speed-select">
+                                <option value="0.75">0.75x</option>
+                                <option value="1.0" selected>1.0x</option>
+                                <option value="1.25">1.25x</option>
+                                <option value="1.5">1.5x</option>
+                                <option value="2.0">2.0x</option>
+                            </select>
+                        </div>
+                    </div>
                 </div>
 
                 <div class="session-list-container" id="main-session-scroll">
