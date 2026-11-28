@@ -122,8 +122,14 @@ function bindEvents() {
             ui.audioPlayer.currentTime = Math.min(dur, ui.audioPlayer.currentTime + 15);
         }
     });
+    document.getElementById('main-speed-select')?.addEventListener('input', (e) => {
+        applyMainPlaybackSpeed(e.target.value);
+    });
     document.getElementById('main-speed-select')?.addEventListener('change', (e) => {
-        if (ui.audioPlayer) ui.audioPlayer.playbackRate = parseFloat(e.target.value) || 1.0;
+        applyMainPlaybackSpeed(e.target.value);
+    });
+    document.getElementById('main-speed-value')?.addEventListener('click', () => {
+        applyMainPlaybackSpeed(1.0);
     });
 
     const syncOfflineBanner = () => {
@@ -534,12 +540,19 @@ function playSessionAudio(sessionId, clientName, dateStr) {
 
     ui.playerBox.style.display = 'block';
     const speedSel = document.getElementById('main-speed-select');
-    if (speedSel && ui.audioPlayer) {
-        ui.audioPlayer.playbackRate = parseFloat(speedSel.value) || 1.0;
-    }
+    applyMainPlaybackSpeed(speedSel ? speedSel.value : 1.0);
     if (ui.playerBox.scrollIntoView) {
         ui.playerBox.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
     }
+}
+
+function applyMainPlaybackSpeed(rate) {
+    const parsed = Number.isFinite(parseFloat(rate)) ? Math.min(2.0, Math.max(0.5, parseFloat(rate))) : 1.0;
+    if (ui.audioPlayer) ui.audioPlayer.playbackRate = parsed;
+    const slider = document.getElementById('main-speed-select');
+    const readout = document.getElementById('main-speed-value');
+    if (slider) slider.value = parsed.toFixed(1);
+    if (readout) readout.textContent = `${parsed.toFixed(1)}x`;
 }
 
 function openMainProDownloader(sessionId) {

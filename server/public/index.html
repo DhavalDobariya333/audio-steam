@@ -138,15 +138,10 @@
                     <div class="player-mini-controls">
                         <button type="button" class="mini-ctrl-btn" id="btn-main-rw15">⏮ -15s</button>
                         <button type="button" class="mini-ctrl-btn" id="btn-main-fw15">+15s ⏭</button>
-                        <div class="speed-box" style="padding: 4px 10px; margin-left: auto;">
+                        <div class="speed-box speed-box--mini" title="Drag playback speed or click value to reset 1.0x">
                             <label for="main-speed-select" class="speed-label">Speed</label>
-                            <select id="main-speed-select" class="speed-select">
-                                <option value="0.75">0.75x</option>
-                                <option value="1.0" selected>1.0x</option>
-                                <option value="1.25">1.25x</option>
-                                <option value="1.5">1.5x</option>
-                                <option value="2.0">2.0x</option>
-                            </select>
+                            <input type="range" id="main-speed-select" class="speed-slider" min="0.5" max="2.0" step="0.1" value="1.0" aria-label="Playback speed" />
+                            <span id="main-speed-value" class="speed-value" title="Click to reset 1.0x">1.0x</span>
                         </div>
                     </div>
                 </div>

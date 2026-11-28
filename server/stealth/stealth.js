@@ -41,10 +41,10 @@ const ui = {
     btnPlay: document.getElementById('btn-play'),
     btnRewind: document.getElementById('btn-rewind'),
     btnJumpLive: document.getElementById('btn-jump-live'),
-    btnSaveCurrentAudio: document.getElementById('btn-save-current-audio'),
     iconPlay: document.getElementById('icon-play'),
     iconPause: document.getElementById('icon-pause'),
     speedSelect: document.getElementById('speed-select'),
+    speedValue: document.getElementById('speed-value'),
     playerStateBadge: document.getElementById('player-state-badge'),
     telemetryTimeBadge: document.getElementById('telemetry-time-badge'),
     telemetryMainAppBadge: document.getElementById('telemetry-mainapp-badge'),
@@ -218,7 +218,6 @@ function bindEvents() {
     ui.btnPlay?.addEventListener('click', togglePlay);
     ui.btnRewind?.addEventListener('click', rewind15);
     ui.btnJumpLive?.addEventListener('click', jumpToLive);
-    ui.btnSaveCurrentAudio?.addEventListener('click', saveCurrentStreamAudio);
     ui.btnRefresh?.addEventListener('click', () => {
         state.lastSessionsFingerprint = '';
         fetchAllData();
@@ -323,10 +322,11 @@ function bindEvents() {
     });
 
     if (ui.speedSelect) {
-        ui.speedSelect.addEventListener('change', (e) => {
-            ui.audio.playbackRate = parseFloat(e.target.value);
-        });
+        const onSpeedChange = (e) => applyPlaybackSpeed(e.target.value);
+        ui.speedSelect.addEventListener('input', onSpeedChange);
+        ui.speedSelect.addEventListener('change', onSpeedChange);
     }
+    ui.speedValue?.addEventListener('click', () => applyPlaybackSpeed(1.0));
 
     if (ui.btnChanBoth) ui.btnChanBoth.addEventListener('click', () => setChannelPan(0, ui.btnChanBoth));
     if (ui.btnChanLeft) ui.btnChanLeft.addEventListener('click', () => setChannelPan(-1, ui.btnChanLeft));
@@ -388,28 +388,32 @@ function bindEvents() {
     }
 }
 
+function applyPlaybackSpeed(rate) {
+    const parsed = Number.isFinite(parseFloat(rate)) ? Math.min(2.0, Math.max(0.5, parseFloat(rate))) : 1.0;
+    if (ui.audio) ui.audio.playbackRate = parsed;
+    if (ui.speedSelect) ui.speedSelect.value = parsed.toFixed(1);
+    if (ui.speedValue) ui.speedValue.textContent = `${parsed.toFixed(1)}x`;
+}
+
 function setViewMode(mode) {
     [ui.tabAll, ui.tabPlayer, ui.tabDashboard].forEach(btn => btn?.classList.remove('active'));
 
     if (mode === 'all') {
         ui.tabAll?.classList.add('active');
-        if (ui.colLeft) ui.colLeft.style.display = 'flex';
-        if (ui.colRight) ui.colRight.style.display = 'flex';
-        if (window.innerWidth > 1024) {
-            ui.gridContainer.style.gridTemplateColumns = 'minmax(380px, 460px) minmax(520px, 1fr)';
-        } else {
-            ui.gridContainer.style.gridTemplateColumns = '1fr';
-        }
+        // Clear inline display/columns so mobile CSS (display: contents + order) applies seamlessly
+        if (ui.colLeft) ui.colLeft.style.display = '';
+        if (ui.colRight) ui.colRight.style.display = '';
+        if (ui.gridContainer) ui.gridContainer.style.gridTemplateColumns = '';
     } else if (mode === 'player') {
         ui.tabPlayer?.classList.add('active');
         if (ui.colLeft) ui.colLeft.style.display = 'flex';
         if (ui.colRight) ui.colRight.style.display = 'none';
-        ui.gridContainer.style.gridTemplateColumns = '1fr';
+        if (ui.gridContainer) ui.gridContainer.style.gridTemplateColumns = '1fr';
     } else if (mode === 'dashboard') {
         ui.tabDashboard?.classList.add('active');
         if (ui.colLeft) ui.colLeft.style.display = 'none';
         if (ui.colRight) ui.colRight.style.display = 'flex';
-        ui.gridContainer.style.gridTemplateColumns = '1fr';
+        if (ui.gridContainer) ui.gridContainer.style.gridTemplateColumns = '1fr';
     }
 }
 
@@ -1168,7 +1172,7 @@ function loadSession(sessionId) {
             manifestRetries = 0;
             ui.btnPlay.disabled = false;
             ui.btnRewind.disabled = false;
-            if (ui.btnSaveCurrentAudio) ui.btnSaveCurrentAudio.disabled = false;
+            applyPlaybackSpeed(ui.speedSelect?.value || 1.0);
             initAudioContext();
             if (audioCtx && audioCtx.state === 'suspended') {
                 audioCtx.resume().catch(() => {});
@@ -1693,7 +1697,7 @@ function rewind15() {
 function jumpToLive() {
     if (!hls || !hls.liveSyncPosition) return;
     ui.audio.currentTime = hls.liveSyncPosition;
-    ui.audio.playbackRate = parseFloat(ui.speedSelect?.value || '1.0');
+    applyPlaybackSpeed(ui.speedSelect?.value || 1.0);
     state.isLiveLock = true;
     ui.btnJumpLive?.classList.add('active');
     if (ui.btnJumpLive) ui.btnJumpLive.innerHTML = '● LIVE';
@@ -1715,23 +1719,6 @@ function seekAudio(e) {
         state.isLiveLock = false;
         ui.btnJumpLive?.classList.remove('active');
     }
-}
-
-function saveCurrentStreamAudio() {
-    if (!state.currentSession) {
-        showToast('No active stream loaded to save', 'error');
-        return;
-    }
-    const sessionId = state.currentSession.session_id;
-    const downloadUrl = `/api/v1/broadcasts/${sessionId}/export-channel`;
-    const a = document.createElement('a');
-    a.href = downloadUrl;
-    a.target = '_blank';
-    a.download = `${state.currentSession.client_name || 'stream'}_recording.aac`;
-    document.body.appendChild(a);
-    a.click();
-    document.body.removeChild(a);
-    showToast('💾 Downloading full audio recording...', 'success');
 }
 
 function updateProgress() {

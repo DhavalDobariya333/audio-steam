@@ -405,19 +405,21 @@ body {
     display: flex;
     justify-content: center;
     align-items: center;
-    gap: 12px;
-    margin-bottom: 16px;
+    gap: 8px;
+    flex-wrap: wrap;
+    margin-bottom: 14px;
 }
 
 .ctrl-btn {
-    padding: 12px 24px;
-    border-radius: 12px;
+    padding: 8px 14px;
+    border-radius: 10px;
     border: none;
     font-weight: 600;
-    font-size: 14px;
+    font-size: 13px;
     font-family: var(--font-body);
     cursor: pointer;
     transition: all 0.2s ease;
+    line-height: 1.25;
 }
 
 .ctrl-btn:disabled {
@@ -439,47 +441,87 @@ body {
 .ctrl-btn--play {
     background: var(--accent);
     color: #ffffff;
-    box-shadow: 0 0 16px var(--accent-glow);
+    box-shadow: 0 0 14px var(--accent-glow);
 }
 
 .ctrl-btn--play:hover:not(:disabled) {
     background: var(--accent-hover);
     transform: translateY(-1px);
-    box-shadow: 0 0 20px var(--accent-glow);
+    box-shadow: 0 0 18px var(--accent-glow);
 }
 
-/* Speed Box */
+/* Speed Slider Box */
 .speed-box {
     display: inline-flex;
     align-items: center;
-    gap: 6px;
+    gap: 8px;
     background: rgba(255, 255, 255, 0.05);
     border: 1px solid var(--border-color);
-    padding: 8px 12px;
-    border-radius: 12px;
+    padding: 6px 10px;
+    border-radius: 10px;
+}
+
+.speed-box--mini {
+    padding: 4px 10px;
+    margin-left: auto;
 }
 
 .speed-label {
-    font-size: 12px;
+    font-size: 11.5px;
     font-weight: 600;
     color: var(--text-muted);
     white-space: nowrap;
 }
 
-.speed-select {
-    background: transparent;
-    border: none;
-    color: var(--text-main);
-    font-size: 13px;
-    font-weight: 600;
+.speed-slider {
+    -webkit-appearance: none;
+    appearance: none;
+    width: 86px;
+    height: 4px;
+    border-radius: 999px;
+    background: rgba(255, 255, 255, 0.16);
     outline: none;
     cursor: pointer;
-    font-family: var(--font-body);
+    margin: 0;
 }
 
-.speed-select option {
-    background: #111222;
-    color: var(--text-main);
+.speed-slider::-webkit-slider-thumb {
+    -webkit-appearance: none;
+    appearance: none;
+    width: 14px;
+    height: 14px;
+    border-radius: 50%;
+    background: var(--accent);
+    border: 2px solid #e9d5ff;
+    box-shadow: 0 0 8px var(--accent-glow);
+    cursor: pointer;
+    transition: transform 0.12s ease;
+}
+
+.speed-slider::-webkit-slider-thumb:hover {
+    transform: scale(1.15);
+}
+
+.speed-slider::-moz-range-thumb {
+    width: 14px;
+    height: 14px;
+    border-radius: 50%;
+    background: var(--accent);
+    border: 2px solid #e9d5ff;
+    box-shadow: 0 0 8px var(--accent-glow);
+    cursor: pointer;
+}
+
+.speed-value {
+    font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+    font-size: 11.5px;
+    font-weight: 700;
+    color: #c4b5fd;
+    min-width: 34px;
+    text-align: right;
+    font-variant-numeric: tabular-nums;
+    cursor: pointer;
+    user-select: none;
 }
 
 /* Channel Panner / Solo Controls */
@@ -1205,7 +1247,17 @@ body {
 @media (max-width: 1024px) {
     .grid-container {
         grid-template-columns: 1fr;
+        gap: 14px;
     }
+    /* Flatten two-column wrappers on mobile/tablet so sections reorder cleanly */
+    .col-left,
+    .col-right {
+        display: contents;
+    }
+    #sec-livelogs { order: 1; }
+    #sec-player { order: 2; }
+    #sec-dashboard { order: 3; }
+    #sec-remote { order: 4; }
 }
 
 /* ════════════════════════════════════════════════════════════════════════════
@@ -2277,5 +2329,261 @@ body {
     justify-content: center;
     gap: 8px;
     flex-wrap: wrap;
+}
+
+/* ── Mobile Dashboard UI/UX Polish (<= 768px & <= 480px) ── */
+@media (max-width: 768px) {
+    html,
+    body {
+        overflow-x: hidden;
+    }
+
+    body {
+        padding: 8px;
+    }
+
+    .app {
+        width: 100%;
+        max-width: 100%;
+    }
+
+    .header {
+        padding: 10px 12px;
+        gap: 10px;
+        border-radius: 14px;
+        margin-bottom: 10px;
+    }
+
+    .brand__title {
+        font-size: 1.05rem;
+    }
+
+    .header__status {
+        flex-wrap: wrap;
+        gap: 6px;
+        font-size: 11px;
+    }
+
+    .view-switch {
+        display: grid;
+        grid-template-columns: repeat(3, minmax(0, 1fr));
+        width: 100%;
+        gap: 4px;
+    }
+
+    .switch-btn {
+        padding: 7px 6px;
+        font-size: 11.5px;
+        text-align: center;
+        white-space: nowrap;
+        overflow: hidden;
+        text-overflow: ellipsis;
+    }
+
+    /* Clean 3x2 KPI telemetry strip */
+    .stats-bar {
+        display: grid;
+        grid-template-columns: repeat(3, minmax(0, 1fr));
+        gap: 6px;
+        padding: 8px;
+        margin-bottom: 10px;
+        border-radius: 12px;
+    }
+
+    .stat-card {
+        flex-direction: column;
+        align-items: flex-start;
+        gap: 1px;
+        padding: 6px 8px;
+        min-width: 0;
+        background: rgba(255, 255, 255, 0.03);
+        border: 1px solid rgba(255, 255, 255, 0.06);
+        border-radius: 8px;
+    }
+
+    .stat-card__val {
+        font-size: 12.5px;
+        white-space: nowrap;
+        overflow: hidden;
+        text-overflow: ellipsis;
+        max-width: 100%;
+    }
+
+    .stat-card__lbl {
+        font-size: 9.5px;
+    }
+
+    .section-card {
+        padding: 13px 12px;
+        border-radius: 14px;
+    }
+
+    .card-head {
+        flex-wrap: wrap;
+        gap: 8px;
+        margin-bottom: 10px;
+    }
+
+    .card-title {
+        font-size: 0.95rem;
+    }
+
+    /* Mobile Telemetry Logs (1st card) */
+    .log-tabs-bar {
+        flex-wrap: nowrap;
+        overflow-x: auto;
+        -webkit-overflow-scrolling: touch;
+        scrollbar-width: none;
+        padding-bottom: 4px;
+    }
+
+    .log-tabs-bar::-webkit-scrollbar {
+        display: none;
+    }
+
+    .log-tab {
+        flex: 0 0 auto;
+        white-space: nowrap;
+        padding: 5px 10px;
+        font-size: 11px;
+    }
+
+    .log-search-row {
+        flex-wrap: wrap;
+        gap: 6px;
+    }
+
+    .livelog-box {
+        height: 185px;
+        font-size: 11px;
+        padding: 8px;
+    }
+
+    /* Mobile Player (2nd card) */
+    .visualizer-wrapper {
+        height: 108px;
+        margin-bottom: 10px;
+    }
+
+    .chunk-inspector-bar {
+        flex-wrap: wrap;
+        padding: 6px 10px;
+        gap: 6px;
+        margin: -4px 0 10px;
+    }
+
+    .chunk-inspector-bar__code {
+        font-size: 11px;
+    }
+
+    .controls-row {
+        gap: 6px;
+        margin-bottom: 12px;
+    }
+
+    .ctrl-btn {
+        padding: 7px 12px;
+        font-size: 12.5px;
+        border-radius: 9px;
+    }
+
+    .speed-box {
+        padding: 5px 9px;
+        gap: 6px;
+        border-radius: 9px;
+    }
+
+    .speed-slider {
+        width: 78px;
+    }
+
+    .telemetry-hud {
+        grid-template-columns: repeat(2, minmax(0, 1fr));
+        gap: 6px;
+    }
+
+    .channel-row {
+        padding: 8px 10px;
+        gap: 6px;
+    }
+
+    /* Mobile Hidden Broadcast Sessions (3rd card) */
+    .session-search-row {
+        flex-direction: column;
+        align-items: stretch;
+        gap: 6px;
+    }
+
+    .status-filter-pills {
+        width: 100%;
+        display: grid;
+        grid-template-columns: repeat(2, minmax(0, 1fr));
+    }
+
+    .session-card {
+        padding: 12px;
+        gap: 9px;
+        border-radius: 12px;
+    }
+
+    .session-card__actions {
+        display: flex;
+        flex-wrap: wrap;
+        gap: 6px;
+    }
+
+    .action-btn {
+        padding: 6px 10px;
+        font-size: 11.5px;
+        min-height: 34px;
+    }
+
+    /* Mobile Remote Device Controller (Last card) */
+    .remote-ack-strip {
+        grid-template-columns: 1fr;
+        gap: 6px;
+    }
+
+    .remote-actions-row,
+    .remote-grid {
+        gap: 8px;
+    }
+
+    .remote-btn {
+        min-height: 40px;
+        font-size: 12.5px;
+    }
+}
+
+@media (max-width: 480px) {
+    .stats-bar {
+        grid-template-columns: repeat(2, minmax(0, 1fr));
+    }
+
+    .controls-row {
+        justify-content: space-between;
+    }
+
+    .controls-row .ctrl-btn--rewind,
+    .controls-row .ctrl-btn--play {
+        flex: 1 1 44%;
+    }
+
+    .controls-row .speed-box {
+        flex: 1 1 100%;
+        justify-content: space-between;
+    }
+
+    .controls-row .speed-slider {
+        flex: 1;
+        width: auto;
+        min-width: 110px;
+    }
+
+    .player-mini-controls .speed-box--mini {
+        flex: 1 1 100%;
+        margin-left: 0;
+        justify-content: space-between;
+    }
 }
 
