@@ -29,7 +29,7 @@
                     <h1 class="header__title">Stealth Command Hub</h1>
                     <div class="header__status" id="server-status" style="flex-wrap: wrap;">
                         <span class="status-dot status-dot--online"></span>
-                        <span id="status-text">Server Live (Hidden Pipeline)</span>
+                        <span id="status-text" style="display: none;">Server Live (Hidden Pipeline)</span>
                         <span class="mission-clock" id="mission-clock">IST --:--:--</span>
                         <span class="ws-uplink-chip" id="ws-uplink-chip">● WS CONNECTING</span>
                     </div>
@@ -117,15 +117,15 @@
                     <div class="card-head">
                         <div class="card-head__info">
                             <h2 class="card-title">🎧 Real-Time Live Player</h2>
-                            <div class="card-sub">0ms remote audio stream listener</div>
+                            <div class="card-sub" style="display: none;">0ms remote audio stream listener</div>
                         </div>
                         <span class="live-pill" id="live-indicator">OFFLINE</span>
                     </div>
 
                     <!-- Device Selector Dropdown -->
                     <div class="selector-box">
-                        <label for="session-select" class="field-label">SELECT LIVE STREAMING DEVICE</label>
-                        <select id="session-select" class="select-field">
+                        <label for="session-select" class="field-label" style="display: none;">SELECT LIVE STREAMING DEVICE</label>
+                        <select id="session-select" class="select-field" aria-label="Select live streaming device">
                             <option value="">Searching for live hidden streams...</option>
                         </select>
                     </div>
@@ -436,7 +436,7 @@
                     <div class="card-head">
                         <div class="card-head__info">
                             <h2 class="card-title" style="color: #7dd3fc;">📡 Telemetry &amp; Server Logs</h2>
-                            <div class="card-sub">Only telemetry loads on open — other tabs load only when clicked</div>
+                            <div class="card-sub" style="display: none;">Only telemetry loads on open — other tabs load only when clicked</div>
                         </div>
                         <span class="live-pill" id="livelog-status">CONNECTING</span>
                     </div>
@@ -463,7 +463,7 @@
                         <input type="search" id="livelog-search" class="livelog-search-input" placeholder="Filter device / keyword..." aria-label="Filter visible logs" />
                         <button type="button" id="livelog-pause" class="livelog-btn livelog-btn--info">⏸ Pause</button>
                         <button type="button" id="livelog-autoscroll" class="livelog-btn livelog-btn--green" title="Keep view pinned to the newest log line">⬇ Auto-scroll: ON</button>
-                        <button type="button" id="livelog-wrap" class="livelog-btn" title="Toggle line wrapping vs compact single-line view">↩ Wrap: ON</button>
+                        <button type="button" id="livelog-wrap" class="livelog-btn" title="Toggle line wrapping vs compact single-line view">↩ Wrap: OFF</button>
                         <button type="button" id="livelog-copy" class="livelog-btn" title="Copy visible log lines">📋 Copy</button>
                         <button type="button" id="livelog-clear" class="livelog-btn">🧹 Clear</button>
                         <button type="button" id="livelog-download" class="livelog-btn livelog-btn--purple" title="Download the full persistent server log history">⬇ Download</button>
@@ -471,7 +471,7 @@
                         <span id="livelog-count" class="livelog-count-label">0 lines</span>
                     </div>
 
-                    <div id="livelog-box" class="livelog-box">
+                    <div id="livelog-box" class="livelog-box livelog-box--nowrap">
                         <div class="livelog-empty">📡 Waiting for live telemetry events...</div>
                     </div>
 
@@ -508,8 +508,8 @@
                     <div class="session-search-row">
                         <input type="search" id="stealth-session-search" class="session-search-input" placeholder="Search sessions by device, ID, or info..." aria-label="Search hidden sessions" />
                         <div class="status-filter-pills" id="stealth-status-pills" role="group" aria-label="Filter sessions by status">
-                            <button type="button" class="status-pill-btn active" data-status="all">All</button>
-                            <button type="button" class="status-pill-btn" data-status="live">● Live</button>
+                            <button type="button" class="status-pill-btn active" data-status="live">● Live</button>
+                            <button type="button" class="status-pill-btn" data-status="all">All</button>
                             <button type="button" class="status-pill-btn" data-status="calls">📞 Calls</button>
                         </div>
                     </div>
@@ -523,8 +523,11 @@
                     </div>
 
                     <div class="pagination-bar" id="stealth-pagination" style="display: none;">
-                        <span class="pagination-bar__info" id="stealth-pagination-info">Showing 0 of 0</span>
-                        <button type="button" class="pagination-bar__btn" id="btn-stealth-load-more">Load 15 More</button>
+                        <span class="pagination-bar__info" id="stealth-pagination-info">Page 1 of 1</span>
+                        <div class="pagination-bar__actions">
+                            <button type="button" class="pagination-bar__btn" id="btn-stealth-prev-page" style="display: none;">◀ Prev</button>
+                            <button type="button" class="pagination-bar__btn" id="btn-stealth-load-more">Next 3 ▶</button>
+                        </div>
                     </div>
                 </section>
             </div>

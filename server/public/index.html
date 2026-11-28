@@ -113,8 +113,8 @@
                 <div class="session-search-row">
                     <input type="search" id="main-session-search" class="session-search-input" placeholder="Search recordings by device, info, or ID..." aria-label="Search recordings" />
                     <div class="status-filter-pills" id="main-status-pills" role="group" aria-label="Filter recordings by status">
-                        <button type="button" class="status-pill-btn active" data-status="all">All</button>
-                        <button type="button" class="status-pill-btn" data-status="live">● Live Only</button>
+                        <button type="button" class="status-pill-btn active" data-status="live">● Live Only</button>
+                        <button type="button" class="status-pill-btn" data-status="all">All</button>
                     </div>
                 </div>
 
@@ -155,8 +155,11 @@
                 </div>
 
                 <div class="pagination-bar" id="main-pagination" style="display: none;">
-                    <span class="pagination-bar__info" id="main-pagination-info">Showing 0 of 0</span>
-                    <button type="button" class="pagination-bar__btn" id="btn-main-load-more">Load 15 More</button>
+                    <span class="pagination-bar__info" id="main-pagination-info">Page 1 of 1</span>
+                    <div class="pagination-bar__actions">
+                        <button type="button" class="pagination-bar__btn" id="btn-main-prev-page" style="display: none;">◀ Prev</button>
+                        <button type="button" class="pagination-bar__btn" id="btn-main-load-more">Next 3 ▶</button>
+                    </div>
                 </div>
             </section>
         </main>

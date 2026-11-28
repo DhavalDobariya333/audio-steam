@@ -23,7 +23,8 @@ const state = {
     incidentEvents: [],
     visualizerMode: 'wave',
     sessionSearchQuery: '',
-    sessionStatusFilter: 'all',
+    sessionStatusFilter: 'live',
+    sessionOffset: 0,
     modalConfirmHandler: null,
     wsOpen: false,
     lastBgFetchAt: 0,
@@ -274,11 +275,14 @@ function bindEvents() {
 
     document.querySelectorAll('#stealth-status-pills .status-pill-btn').forEach((btn) => {
         btn.addEventListener('click', () => {
-            state.sessionStatusFilter = btn.dataset.status || 'all';
+            state.sessionStatusFilter = btn.dataset.status || 'live';
+            state.sessionOffset = 0;
+            state.sessionLimit = STEALTH_PAGE_SIZE;
+            state.lastSessionsFingerprint = '';
             document.querySelectorAll('#stealth-status-pills .status-pill-btn').forEach((b) => {
                 b.classList.toggle('active', b === btn);
             });
-            renderSessionsList();
+            fetchAllSessions();
         });
     });
 
@@ -335,11 +339,13 @@ function bindEvents() {
     if (ui.clientFilter) {
         ui.clientFilter.addEventListener('change', () => {
             state.sessionLimit = STEALTH_PAGE_SIZE;
+            state.sessionOffset = 0;
             state.lastSessionsFingerprint = '';
             fetchAllSessions();
         });
     }
 
+    document.getElementById('btn-stealth-prev-page')?.addEventListener('click', loadPrevStealthSessions);
     document.getElementById('btn-stealth-load-more')?.addEventListener('click', loadMoreStealthSessions);
 
     if (ui.btnRemoteStart) ui.btnRemoteStart.addEventListener('click', () => sendRemoteCommand('START'));
@@ -635,24 +641,29 @@ async function fetchStats() {
     }
 }
 
-const STEALTH_PAGE_SIZE = 15;
+const STEALTH_PAGE_SIZE = 3;
 
-function computeSessionsFingerprint(sessions, filterVal, totalCount, hasMore) {
-    if (!sessions || sessions.length === 0) return `empty:${filterVal}:${totalCount || 0}`;
-    return `${filterVal}|${totalCount || 0}|${hasMore ? 1 : 0}|` + sessions.map(s => `${s.session_id}:${s.status}:${s.total_chunks}:${s.total_duration}:${s.total_bytes}`).join(';');
+function computeSessionsFingerprint(sessions, filterVal, totalCount, hasMore, statusFilter, offset) {
+    if (!sessions || sessions.length === 0) return `empty:${filterVal}:${statusFilter}:${offset}:${totalCount || 0}`;
+    return `${filterVal}|${statusFilter}|${offset}|${totalCount || 0}|${hasMore ? 1 : 0}|` + sessions.map(s => `${s.session_id}:${s.status}:${s.total_chunks}:${s.total_duration}:${s.total_bytes}`).join(';');
 }
 
 async function fetchAllSessions() {
     try {
-        const limit = state.sessionLimit || STEALTH_PAGE_SIZE;
+        const limit = STEALTH_PAGE_SIZE;
+        const offset = Math.max(0, state.sessionOffset || 0);
         const filterVal = ui.clientFilter ? ui.clientFilter.value : '';
+        const statusFilter = state.sessionStatusFilter || 'live';
         const params = new URLSearchParams({
             type: 'hidden',
             limit: String(limit),
-            offset: '0',
+            offset: String(offset),
             include_storage: '0',
         });
         if (filterVal) params.set('client', filterVal);
+        if (statusFilter === 'live' || statusFilter === 'calls') {
+            params.set('status', statusFilter);
+        }
 
         const res = await fetch(`${API_DASHBOARD}/sessions?${params.toString()}`);
         if (!res.ok) return;
@@ -660,11 +671,15 @@ async function fetchAllSessions() {
         const newSessions = data.sessions || [];
         state.totalSessions = typeof data.total === 'number' ? data.total : newSessions.length;
         state.hasMoreSessions = Boolean(data.has_more);
+        if (newSessions.length === 0 && offset > 0 && state.totalSessions > 0) {
+            state.sessionOffset = Math.max(0, Math.floor((state.totalSessions - 1) / STEALTH_PAGE_SIZE) * STEALTH_PAGE_SIZE);
+            return fetchAllSessions();
+        }
         if (Array.isArray(data.clients)) {
             state.allKnownClients = data.clients;
         }
 
-        const fingerprint = computeSessionsFingerprint(newSessions, filterVal, state.totalSessions, state.hasMoreSessions);
+        const fingerprint = computeSessionsFingerprint(newSessions, filterVal, state.totalSessions, state.hasMoreSessions, statusFilter, offset);
 
         state.dashboardSessions = newSessions;
         updateClientFilterUI(state.allKnownClients && state.allKnownClients.length > 0 ? state.allKnownClients : newSessions.map(s => s.client_name));
@@ -682,7 +697,7 @@ async function fetchAllSessions() {
 }
 
 async function loadMoreStealthSessions() {
-    if (state.isLoadingMore) return;
+    if (state.isLoadingMore || !state.hasMoreSessions) return;
     state.isLoadingMore = true;
     const btn = document.getElementById('btn-stealth-load-more');
     if (btn) {
@@ -690,7 +705,7 @@ async function loadMoreStealthSessions() {
         btn.textContent = 'Loading...';
     }
     try {
-        state.sessionLimit = (state.sessionLimit || STEALTH_PAGE_SIZE) + STEALTH_PAGE_SIZE;
+        state.sessionOffset = (state.sessionOffset || 0) + STEALTH_PAGE_SIZE;
         state.lastSessionsFingerprint = '';
         await fetchAllSessions();
     } finally {
@@ -700,11 +715,25 @@ async function loadMoreStealthSessions() {
     }
 }
 
+async function loadPrevStealthSessions() {
+    if (state.isLoadingMore || (state.sessionOffset || 0) <= 0) return;
+    state.isLoadingMore = true;
+    try {
+        state.sessionOffset = Math.max(0, (state.sessionOffset || 0) - STEALTH_PAGE_SIZE);
+        state.lastSessionsFingerprint = '';
+        await fetchAllSessions();
+    } finally {
+        state.isLoadingMore = false;
+        updateStealthPaginationUI();
+    }
+}
+
 function updateStealthPaginationUI() {
     const bar = document.getElementById('stealth-pagination');
     const info = document.getElementById('stealth-pagination-info');
-    const btn = document.getElementById('btn-stealth-load-more');
-    if (!bar || !info || !btn) return;
+    const prevBtn = document.getElementById('btn-stealth-prev-page');
+    const nextBtn = document.getElementById('btn-stealth-load-more');
+    if (!bar || !info || !nextBtn) return;
 
     const shown = state.dashboardSessions.length;
     const total = state.totalSessions || shown;
@@ -713,16 +742,24 @@ function updateStealthPaginationUI() {
         return;
     }
 
+    const offset = state.sessionOffset || 0;
+    const page = Math.floor(offset / STEALTH_PAGE_SIZE) + 1;
+    const totalPages = Math.max(1, Math.ceil(total / STEALTH_PAGE_SIZE));
     bar.style.display = 'flex';
-    info.textContent = `Showing ${shown} of ${total} session${total !== 1 ? 's' : ''}`;
+    info.textContent = `Page ${page}/${totalPages} · Showing ${shown} of ${total}`;
+
+    if (prevBtn) {
+        prevBtn.style.display = offset > 0 ? 'inline-flex' : 'none';
+        prevBtn.disabled = Boolean(state.isLoadingMore);
+    }
     if (state.hasMoreSessions) {
-        const remaining = Math.max(0, total - shown);
+        const remaining = Math.max(0, total - (offset + shown));
         const nextBatch = Math.min(STEALTH_PAGE_SIZE, remaining);
-        btn.style.display = 'inline-flex';
-        btn.disabled = Boolean(state.isLoadingMore);
-        btn.textContent = state.isLoadingMore ? 'Loading...' : `Load ${nextBatch} More (${remaining} left)`;
+        nextBtn.style.display = 'inline-flex';
+        nextBtn.disabled = Boolean(state.isLoadingMore);
+        nextBtn.textContent = state.isLoadingMore ? 'Loading...' : `Next ${nextBatch} ▶`;
     } else {
-        btn.style.display = 'none';
+        nextBtn.style.display = 'none';
     }
 }
 
@@ -964,8 +1001,10 @@ function updateClientFilterUI(clientItems) {
 }
 
 function clearStealthSessionFilters() {
+    const needFetch = state.sessionStatusFilter !== 'all' || Boolean(ui.clientFilter && ui.clientFilter.value) || (state.sessionOffset || 0) > 0;
     state.sessionSearchQuery = '';
     state.sessionStatusFilter = 'all';
+    state.sessionOffset = 0;
     const searchEl = document.getElementById('stealth-session-search');
     if (searchEl) searchEl.value = '';
     document.querySelectorAll('#stealth-status-pills .status-pill-btn').forEach((b) => {
@@ -973,6 +1012,8 @@ function clearStealthSessionFilters() {
     });
     if (ui.clientFilter && ui.clientFilter.value) {
         ui.clientFilter.value = '';
+    }
+    if (needFetch) {
         state.sessionLimit = STEALTH_PAGE_SIZE;
         state.lastSessionsFingerprint = '';
         fetchAllSessions();
@@ -1009,8 +1050,14 @@ function renderSessionsList() {
 
     if (sessions.length === 0) {
         const hasFilters = Boolean(filterVal || state.sessionSearchQuery || state.sessionStatusFilter !== 'all');
+        const emptyLabel = state.sessionStatusFilter === 'live' && !filterVal && !state.sessionSearchQuery
+            ? 'No live hidden broadcasts right now.'
+            : `No hidden sessions match current filters in loaded ${allSessions.length}.`;
+        const btnLabel = state.sessionStatusFilter === 'live' && !filterVal && !state.sessionSearchQuery
+            ? 'Show All Past Sessions'
+            : 'Clear Filters';
         ui.sessionList.innerHTML = hasFilters
-            ? `<li class="empty-state">No hidden sessions match current filters in loaded ${allSessions.length}.<div class="empty-state__actions"><button type="button" class="mini-ctrl-btn" onclick="clearStealthSessionFilters()">Clear Filters</button></div></li>`
+            ? `<li class="empty-state">${emptyLabel}<div class="empty-state__actions"><button type="button" class="mini-ctrl-btn" onclick="clearStealthSessionFilters()">${btnLabel}</button></div></li>`
             : '<li class="empty-state">No hidden broadcast sessions recorded.</li>';
     } else {
         ui.sessionList.innerHTML = generateSessionsHtml(sessions);
@@ -3025,7 +3072,9 @@ function initLiveLogs() {
 
     const wrapBtn = document.getElementById('livelog-wrap');
     if (wrapBtn) {
-        liveLogState.wrap = true;
+        liveLogState.wrap = false;
+        box.classList.toggle('livelog-box--nowrap', true);
+        wrapBtn.textContent = '↩ Wrap: OFF';
         wrapBtn.addEventListener('click', () => {
             liveLogState.wrap = !liveLogState.wrap;
             box.classList.toggle('livelog-box--nowrap', !liveLogState.wrap);

@@ -6,7 +6,7 @@
 
 const API_DASHBOARD = '/api/v1/dashboard';
 const POLL_INTERVAL = 5000;
-const MAIN_PAGE_SIZE = 15;
+const MAIN_PAGE_SIZE = 3;
 
 const state = {
     dashboardSessions: [],
@@ -15,12 +15,13 @@ const state = {
     lastSessionsFingerprint: '',
     lastClientsKey: '',
     sessionLimit: MAIN_PAGE_SIZE,
+    sessionOffset: 0,
     totalSessions: 0,
     hasMoreSessions: false,
     allKnownClients: [],
     isLoadingMore: false,
     searchQuery: '',
-    statusFilter: 'all',
+    statusFilter: 'live',
 };
 
 let mainHls = null;
@@ -77,9 +78,11 @@ function bindEvents() {
     });
     ui.clientFilter?.addEventListener('change', () => {
         state.sessionLimit = MAIN_PAGE_SIZE;
+        state.sessionOffset = 0;
         state.lastSessionsFingerprint = '';
         fetchMainSessions();
     });
+    document.getElementById('btn-main-prev-page')?.addEventListener('click', loadPrevMainSessions);
     document.getElementById('btn-main-load-more')?.addEventListener('click', loadMoreMainSessions);
 
     document.getElementById('main-session-search')?.addEventListener('input', (e) => {
@@ -89,11 +92,14 @@ function bindEvents() {
 
     document.querySelectorAll('#main-status-pills .status-pill-btn').forEach((btn) => {
         btn.addEventListener('click', () => {
-            state.statusFilter = btn.dataset.status || 'all';
+            state.statusFilter = btn.dataset.status || 'live';
+            state.sessionOffset = 0;
+            state.sessionLimit = MAIN_PAGE_SIZE;
+            state.lastSessionsFingerprint = '';
             document.querySelectorAll('#main-status-pills .status-pill-btn').forEach((b) => {
                 b.classList.toggle('active', b === btn);
             });
-            renderSessionsList();
+            fetchMainSessions();
         });
     });
 
@@ -226,22 +232,24 @@ async function fetchMainStats() {
     }
 }
 
-function computeSessionsFingerprint(sessions, filterVal, totalCount, hasMore) {
-    if (!sessions || sessions.length === 0) return `empty:${filterVal}:${totalCount || 0}`;
-    return `${filterVal}|${totalCount || 0}|${hasMore ? 1 : 0}|` + sessions.map(s => `${s.session_id}:${s.status}:${s.total_chunks}:${s.total_duration}:${s.total_bytes}`).join(';');
+function computeSessionsFingerprint(sessions, filterVal, totalCount, hasMore, statusFilter, offset) {
+    if (!sessions || sessions.length === 0) return `empty:${filterVal}:${statusFilter}:${offset}:${totalCount || 0}`;
+    return `${filterVal}|${statusFilter}|${offset}|${totalCount || 0}|${hasMore ? 1 : 0}|` + sessions.map(s => `${s.session_id}:${s.status}:${s.total_chunks}:${s.total_duration}:${s.total_bytes}`).join(';');
 }
 
 async function fetchMainSessions() {
     try {
-        const limit = state.sessionLimit || MAIN_PAGE_SIZE;
+        const limit = MAIN_PAGE_SIZE;
+        const offset = Math.max(0, state.sessionOffset || 0);
         const filterVal = ui.clientFilter ? ui.clientFilter.value : '';
         const params = new URLSearchParams({
             type: 'main',
             limit: String(limit),
-            offset: '0',
+            offset: String(offset),
             include_storage: '0',
         });
         if (filterVal) params.set('client', filterVal);
+        if (state.statusFilter === 'live') params.set('status', 'live');
 
         const res = await fetch(`${API_DASHBOARD}/sessions?${params.toString()}`);
         if (!res.ok) return;
@@ -249,11 +257,15 @@ async function fetchMainSessions() {
         const newSessions = data.sessions || [];
         state.totalSessions = typeof data.total === 'number' ? data.total : newSessions.length;
         state.hasMoreSessions = Boolean(data.has_more);
+        if (newSessions.length === 0 && offset > 0 && state.totalSessions > 0) {
+            state.sessionOffset = Math.max(0, Math.floor((state.totalSessions - 1) / MAIN_PAGE_SIZE) * MAIN_PAGE_SIZE);
+            return fetchMainSessions();
+        }
         if (Array.isArray(data.clients)) {
             state.allKnownClients = data.clients;
         }
 
-        const fingerprint = computeSessionsFingerprint(newSessions, filterVal, state.totalSessions, state.hasMoreSessions);
+        const fingerprint = computeSessionsFingerprint(newSessions, filterVal, state.totalSessions, state.hasMoreSessions, state.statusFilter, offset);
 
         state.dashboardSessions = newSessions;
         updateClientFilterUI(state.allKnownClients && state.allKnownClients.length > 0 ? state.allKnownClients : newSessions.map(s => s.client_name));
@@ -270,7 +282,7 @@ async function fetchMainSessions() {
 }
 
 async function loadMoreMainSessions() {
-    if (state.isLoadingMore) return;
+    if (state.isLoadingMore || !state.hasMoreSessions) return;
     state.isLoadingMore = true;
     const btn = document.getElementById('btn-main-load-more');
     if (btn) {
@@ -278,7 +290,7 @@ async function loadMoreMainSessions() {
         btn.textContent = 'Loading...';
     }
     try {
-        state.sessionLimit = (state.sessionLimit || MAIN_PAGE_SIZE) + MAIN_PAGE_SIZE;
+        state.sessionOffset = (state.sessionOffset || 0) + MAIN_PAGE_SIZE;
         state.lastSessionsFingerprint = '';
         await fetchMainSessions();
     } finally {
@@ -288,11 +300,25 @@ async function loadMoreMainSessions() {
     }
 }
 
+async function loadPrevMainSessions() {
+    if (state.isLoadingMore || (state.sessionOffset || 0) <= 0) return;
+    state.isLoadingMore = true;
+    try {
+        state.sessionOffset = Math.max(0, (state.sessionOffset || 0) - MAIN_PAGE_SIZE);
+        state.lastSessionsFingerprint = '';
+        await fetchMainSessions();
+    } finally {
+        state.isLoadingMore = false;
+        updateMainPaginationUI();
+    }
+}
+
 function updateMainPaginationUI() {
     const bar = document.getElementById('main-pagination');
     const info = document.getElementById('main-pagination-info');
-    const btn = document.getElementById('btn-main-load-more');
-    if (!bar || !info || !btn) return;
+    const prevBtn = document.getElementById('btn-main-prev-page');
+    const nextBtn = document.getElementById('btn-main-load-more');
+    if (!bar || !info || !nextBtn) return;
 
     const shown = state.dashboardSessions.length;
     const total = state.totalSessions || shown;
@@ -301,16 +327,24 @@ function updateMainPaginationUI() {
         return;
     }
 
+    const offset = state.sessionOffset || 0;
+    const page = Math.floor(offset / MAIN_PAGE_SIZE) + 1;
+    const totalPages = Math.max(1, Math.ceil(total / MAIN_PAGE_SIZE));
     bar.style.display = 'flex';
-    info.textContent = `Showing ${shown} of ${total} recording${total !== 1 ? 's' : ''}`;
+    info.textContent = `Page ${page}/${totalPages} · Showing ${shown} of ${total}`;
+
+    if (prevBtn) {
+        prevBtn.style.display = offset > 0 ? 'inline-flex' : 'none';
+        prevBtn.disabled = Boolean(state.isLoadingMore);
+    }
     if (state.hasMoreSessions) {
-        const remaining = Math.max(0, total - shown);
+        const remaining = Math.max(0, total - (offset + shown));
         const nextBatch = Math.min(MAIN_PAGE_SIZE, remaining);
-        btn.style.display = 'inline-flex';
-        btn.disabled = Boolean(state.isLoadingMore);
-        btn.textContent = state.isLoadingMore ? 'Loading...' : `Load ${nextBatch} More (${remaining} left)`;
+        nextBtn.style.display = 'inline-flex';
+        nextBtn.disabled = Boolean(state.isLoadingMore);
+        nextBtn.textContent = state.isLoadingMore ? 'Loading...' : `Next ${nextBatch} ▶`;
     } else {
-        btn.style.display = 'none';
+        nextBtn.style.display = 'none';
     }
 }
 
@@ -344,8 +378,10 @@ function updateClientFilterUI(clientItems) {
 }
 
 function clearMainSessionFilters() {
+    const needFetch = state.statusFilter !== 'all' || Boolean(ui.clientFilter && ui.clientFilter.value) || (state.sessionOffset || 0) > 0;
     state.searchQuery = '';
     state.statusFilter = 'all';
+    state.sessionOffset = 0;
     const searchEl = document.getElementById('main-session-search');
     if (searchEl) searchEl.value = '';
     document.querySelectorAll('#main-status-pills .status-pill-btn').forEach((b) => {
@@ -353,6 +389,8 @@ function clearMainSessionFilters() {
     });
     if (ui.clientFilter && ui.clientFilter.value) {
         ui.clientFilter.value = '';
+    }
+    if (needFetch) {
         state.sessionLimit = MAIN_PAGE_SIZE;
         state.lastSessionsFingerprint = '';
         fetchMainSessions();
@@ -387,8 +425,14 @@ function renderSessionsList() {
 
     if (sessions.length === 0) {
         const hasFilters = Boolean(filterVal || state.searchQuery || state.statusFilter !== 'all');
+        const emptyLabel = state.statusFilter === 'live' && !filterVal && !state.searchQuery
+            ? 'No live audio broadcasts right now.'
+            : `No recordings match current filters in loaded ${allSessions.length}.`;
+        const btnLabel = state.statusFilter === 'live' && !filterVal && !state.searchQuery
+            ? 'Show All Past Recordings'
+            : 'Clear Filters';
         ui.sessionList.innerHTML = hasFilters
-            ? `<li class="empty-state">No recordings match current filters in loaded ${allSessions.length}.<div class="empty-state__actions"><button type="button" class="mini-ctrl-btn" onclick="clearMainSessionFilters()">Clear Filters</button></div></li>`
+            ? `<li class="empty-state">${emptyLabel}<div class="empty-state__actions"><button type="button" class="mini-ctrl-btn" onclick="clearMainSessionFilters()">${btnLabel}</button></div></li>`
             : '<li class="empty-state">No audio recordings found.</li>';
     } else {
         ui.sessionList.innerHTML = generateSessionsHtml(sessions);

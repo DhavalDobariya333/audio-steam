@@ -26,10 +26,13 @@ router.get('/sessions', (req: Request, res: Response) => {
         const offset = Math.max(Number.isFinite(rawOffset) ? rawOffset : 0, 0);
         const streamType = typeof req.query.type === 'string' && req.query.type.trim() ? req.query.type.trim() : undefined;
         const clientName = typeof req.query.client === 'string' && req.query.client.trim() ? req.query.client.trim() : undefined;
+        const statusFilter = typeof req.query.status === 'string' && ['live', 'ended', 'calls'].includes(req.query.status.trim())
+            ? req.query.status.trim()
+            : undefined;
         const includeStorage = req.query.include_storage !== '0';
 
-        const sessions = db.listSessions(limit, offset, streamType, clientName);
-        const totalCount = db.getSessionCount(streamType, clientName);
+        const sessions = db.listSessions(limit, offset, streamType, clientName, statusFilter);
+        const totalCount = db.getSessionCount(streamType, clientName, statusFilter);
         const clients = db.getDistinctSessionClients(streamType);
         const storageInfo = includeStorage ? storage.getStorageInfo() : undefined;
 

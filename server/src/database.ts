@@ -267,7 +267,7 @@ export function getSession(sessionId: string): Session | undefined {
     return queryOne<Session>('SELECT * FROM sessions WHERE session_id = ?', [sessionId]);
 }
 
-function buildSessionFilterClause(streamType?: string, clientName?: string): { clause: string; params: any[] } {
+function buildSessionFilterClause(streamType?: string, clientName?: string, status?: string): { clause: string; params: any[] } {
     const conditions: string[] = [];
     const params: any[] = [];
 
@@ -285,14 +285,22 @@ function buildSessionFilterClause(streamType?: string, clientName?: string): { c
         params.push(clientName);
     }
 
+    if (status === 'live') {
+        conditions.push("status = 'live'");
+    } else if (status === 'ended') {
+        conditions.push("status != 'live'");
+    } else if (status === 'calls') {
+        conditions.push('(in_call > 0 OR mic_in_use > 0)');
+    }
+
     return {
         clause: conditions.length > 0 ? ' WHERE ' + conditions.join(' AND ') : '',
         params,
     };
 }
 
-export function listSessions(limit: number = 100, offset: number = 0, streamType?: string, clientName?: string): Session[] {
-    const { clause, params } = buildSessionFilterClause(streamType, clientName);
+export function listSessions(limit: number = 100, offset: number = 0, streamType?: string, clientName?: string, status?: string): Session[] {
+    const { clause, params } = buildSessionFilterClause(streamType, clientName, status);
     const sql = `SELECT * FROM sessions${clause} ORDER BY created_at DESC LIMIT ? OFFSET ?`;
     params.push(limit, offset);
     return queryAll<Session>(sql, params);
@@ -359,8 +367,8 @@ export function deleteSession(sessionId: string): boolean {
     return true;
 }
 
-export function getSessionCount(streamType?: string, clientName?: string): number {
-    const { clause, params } = buildSessionFilterClause(streamType, clientName);
+export function getSessionCount(streamType?: string, clientName?: string, status?: string): number {
+    const { clause, params } = buildSessionFilterClause(streamType, clientName, status);
     const row = queryOne<{ cnt: number }>(`SELECT COUNT(*) as cnt FROM sessions${clause}`, params);
     return row?.cnt ?? 0;
 }
