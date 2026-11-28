@@ -17,8 +17,23 @@ import { getClientIp, isRequestDebugEnabled } from './requestdebug';
 interface DeviceSocketMeta {
     ws: WebSocket;
     clientId: string;
+    isViewer: boolean;
     connectedAt: Date;
     lastPingAt: Date;
+}
+
+const VIEWER_CLIENT_IDS = new Set([
+    'stealth_dashboard',
+    'android_monitor',
+    'telemetry_static_viewer',
+]);
+
+export function isViewerSocket(role: unknown, clientId: string): boolean {
+    const r = typeof role === 'string' ? role.trim().toLowerCase() : '';
+    if (r === 'viewer' || r === 'dashboard' || r === 'monitor') return true;
+    const id = clientId.trim().toLowerCase();
+    if (!id) return false;
+    return VIEWER_CLIENT_IDS.has(id) || id.startsWith('viewer_') || id.startsWith('dashboard_');
 }
 
 const activeDevices = new Map<string, DeviceSocketMeta>();
@@ -43,6 +58,7 @@ function startStaleSocketSweep(): void {
                 console.warn(`[ws] ⚠️ Stale socket detected for ${clientId} (no activity for ${Math.round(idleMs / 1000)}s) — terminating and marking OFFLINE`);
                 activeDevices.delete(clientId);
                 try { db.updateDeviceStatus(clientId, 'offline'); } catch { }
+                broadcastLiveEvent({ type: 'device_status_updated', clientId, status: 'offline' });
                 try { meta.ws.terminate(); } catch { }
             } else if (idleMs > PROBE_AFTER_MS) {
                 // Liveness probe: dead connections fail this within one RTT,
@@ -64,19 +80,21 @@ export function initWebSocketServer(server: http.Server): WebSocketServer {
     wss.on('connection', (ws: WebSocket, req: http.IncomingMessage) => {
         const parsedUrl = url.parse(req.url || '', true);
         let clientId = (parsedUrl.query.client_id as string) || '';
+        const isViewer = isViewerSocket(parsedUrl.query.role, clientId);
 
         const wsIp = getClientIp(req as any);
         const wsUa = String((req.headers && req.headers['user-agent']) || '-').slice(0, 48);
-        console.log(`[ws] New incoming WebSocket connection (query client_id: "${clientId}") · ip ${wsIp} · ua ${wsUa}`);
+        console.log(`[ws] New incoming WebSocket connection (query client_id: "${clientId}"${isViewer ? ', viewer' : ''}) · ip ${wsIp} · ua ${wsUa}`);
 
         const meta: DeviceSocketMeta = {
             ws,
             clientId,
+            isViewer,
             connectedAt: new Date(),
             lastPingAt: new Date(),
         };
 
-        if (clientId) {
+        if (clientId && !isViewer) {
             registerDevice(clientId, meta);
         }
 
@@ -118,12 +136,13 @@ export function initWebSocketServer(server: http.Server): WebSocketServer {
         });
 
         ws.on('close', () => {
-            if (meta.clientId && activeDevices.get(meta.clientId)?.ws === ws) {
+            if (!meta.isViewer && meta.clientId && activeDevices.get(meta.clientId)?.ws === ws) {
                 activeDevices.delete(meta.clientId);
                 console.log(`[ws] Device disconnected: ${meta.clientId}`);
                 try {
                     db.updateDeviceStatus(meta.clientId, 'offline');
                 } catch { }
+                broadcastLiveEvent({ type: 'device_status_updated', clientId: meta.clientId, status: 'offline' });
             }
         });
 
@@ -138,12 +157,17 @@ export function initWebSocketServer(server: http.Server): WebSocketServer {
 }
 
 function registerDevice(clientId: string, meta: DeviceSocketMeta) {
+    if (meta.isViewer || isViewerSocket(undefined, clientId)) {
+        meta.isViewer = true;
+        return;
+    }
     meta.clientId = clientId;
     activeDevices.set(clientId, meta);
     console.log(`[ws] Device registered on live socket: ${clientId}`);
     try {
         db.updateDeviceStatus(clientId, 'idle');
     } catch { }
+    broadcastLiveEvent({ type: 'device_status_updated', clientId, status: 'idle' });
 }
 
 function handleDeviceMessage(meta: DeviceSocketMeta, msg: any) {
@@ -151,6 +175,10 @@ function handleDeviceMessage(meta: DeviceSocketMeta, msg: any) {
 
     switch (msg.type) {
         case 'register': {
+            if (meta.isViewer || isViewerSocket(msg.role, String(msg.client_id || meta.clientId || ''))) {
+                meta.isViewer = true;
+                break;
+            }
             if (msg.client_id) {
                 registerDevice(msg.client_id, meta);
                 // Check if device has a saved remote configuration to sync
@@ -168,13 +196,32 @@ function handleDeviceMessage(meta: DeviceSocketMeta, msg: any) {
                 } catch (e) {
                     console.error('[ws] Failed syncing config to device:', e);
                 }
-                if (msg.device_info) {
-                    try {
-                        const existing = db.getDeviceCommand(msg.client_id);
-                        if (!existing) {
-                            db.setDeviceCommand(msg.client_id, 'NONE');
+                // Replay any pending command (e.g. START / STOP queued during brief disconnect)
+                try {
+                    const existing = db.getDeviceCommand(msg.client_id);
+                    if (existing && existing.command && existing.command !== 'NONE' && meta.ws.readyState === WebSocket.OPEN) {
+                        let extra: Record<string, any> = {};
+                        if (existing.command_payload) {
+                            try {
+                                const parsed = JSON.parse(existing.command_payload);
+                                if (parsed && typeof parsed === 'object') extra = parsed;
+                            } catch { }
                         }
-                    } catch { }
+                        meta.ws.send(JSON.stringify({
+                            type: 'command',
+                            command: existing.command,
+                            start_time: existing.start_time || '',
+                            stop_time: existing.stop_time || '',
+                            interval_hours: existing.interval_hours ?? 2,
+                            ...extra,
+                            timestamp: new Date().toISOString(),
+                        }));
+                        console.log(`[ws] 🔁 Replayed pending command to ${msg.client_id} on register: ${existing.command}`);
+                    } else if (msg.device_info && !existing) {
+                        db.setDeviceCommand(msg.client_id, 'NONE');
+                    }
+                } catch (e) {
+                    console.error('[ws] Failed replaying pending command on register:', e);
                 }
             }
             break;
@@ -191,6 +238,13 @@ function handleDeviceMessage(meta: DeviceSocketMeta, msg: any) {
         case 'telemetry': {
             const clientId = meta.clientId || msg.client_id;
             if (clientId) {
+                // Auto-heal activeDevices mapping if a live socket is actively sending telemetry
+                if (!meta.isViewer && !isViewerSocket(undefined, clientId) && activeDevices.get(clientId)?.ws !== meta.ws) {
+                    meta.clientId = clientId;
+                    activeDevices.set(clientId, meta);
+                    console.log(`[ws] Re-bound active socket for ${clientId} via live telemetry`);
+                }
+
                 const battery = msg.battery ?? '';
                 const storageMb = msg.storage_mb ?? '';
                 const route = msg.audio_route ?? '';
@@ -210,6 +264,22 @@ function handleDeviceMessage(meta: DeviceSocketMeta, msg: any) {
                 const dnd = msg.dnd === true || msg.dnd === 1;
                 const dndMode = msg.dnd_mode || 'OFF';
                 const isVibrating = msg.vibrator === true || msg.vibrator === 1;
+                const mainRecording = msg.main_recording === true || msg.main_recording === 1;
+                const hiddenRecording = msg.hidden_recording === true || msg.hidden_recording === 1;
+                const lastMainBtn = typeof msg.last_main_btn === 'string' ? msg.last_main_btn : undefined;
+                const lastMainBtnAt = typeof msg.last_main_btn_at === 'number' ? msg.last_main_btn_at : undefined;
+                const lastStopSource = typeof msg.last_stop_source === 'string' ? msg.last_stop_source : undefined;
+                const lastStopReason = typeof msg.last_stop_reason === 'string' ? msg.last_stop_reason : undefined;
+                const lastStopAt = typeof msg.last_stop_at === 'number' ? msg.last_stop_at : undefined;
+                const autoStopped = msg.auto_stopped !== undefined ? (msg.auto_stopped === true || msg.auto_stopped === 1) : undefined;
+                const controlComparison = typeof msg.control_comparison === 'string' ? msg.control_comparison : undefined;
+                const hasNetField = msg.net_on !== undefined || typeof msg.net_type === 'string';
+                const netOn = hasNetField
+                    ? (msg.net_on === true || msg.net_on === 1 || (msg.net_on === undefined && String(msg.net_type || '').toUpperCase() !== 'OFF'))
+                    : undefined;
+                const netType = typeof msg.net_type === 'string'
+                    ? msg.net_type.toUpperCase()
+                    : (netOn === false ? 'OFF' : (netOn === true ? 'ON' : undefined));
 
                 let routeStr = '';
                 if (route === 'JCK') routeStr = ' | 🎧 Jack';
@@ -243,12 +313,21 @@ function handleDeviceMessage(meta: DeviceSocketMeta, msg: any) {
                 let dndStr = dnd ? ` | 🔕 DND (${dndMode})` : '';
                 let vibStr = isVibrating ? ' | 📳 Vibrating' : '';
                 let ecoStr = ecoMode ? ' | ⚡ Eco Mode (Sensors Off)' : '';
+                let netStr = '';
+                if (netOn !== undefined || netType !== undefined) {
+                    if (netOn === false || netType === 'OFF') netStr = ' | 📵 Net: OFF';
+                    else if (netType === 'WIFI') netStr = ' | 📶 Net: WiFi';
+                    else if (netType === 'CELL') netStr = ' | 📱 Net: Mobile';
+                    else if (netType === 'ETH') netStr = ' | 🌐 Net: Ethernet';
+                    else if (netType === 'VPN') netStr = ' | 🔒 Net: VPN';
+                    else netStr = ' | 🌐 Net: ON';
+                }
 
-                const telemetrySummary = `🔋 ${battery}% | 💾 ${storageMb}MB free${routeStr}${screenStr}${powerStr}${ringerStr}${audioStr}${tempStr}${motionStr}${postureStr}${callStr}${activeStr}${dndStr}${vibStr}${ecoStr}`;
+                const ctrlStr = controlComparison ? ` | ${controlComparison}` : '';
+                const telemetrySummary = `🔋 ${battery}% | 💾 ${storageMb}MB free${routeStr}${screenStr}${powerStr}${ringerStr}${audioStr}${tempStr}${motionStr}${postureStr}${callStr}${activeStr}${dndStr}${vibStr}${netStr}${ecoStr}${ctrlStr}`;
                 console.log(`[ws] Telemetry from ${clientId}: ${telemetrySummary}`);
 
-                // Broadcast live telemetry to connected dashboards (e.g. hidden/stealth view)
-                broadcastLiveEvent({
+                const liveTelemetryPayload = {
                     type: 'live_telemetry',
                     clientId,
                     battery,
@@ -270,9 +349,27 @@ function handleDeviceMessage(meta: DeviceSocketMeta, msg: any) {
                     dnd,
                     dndMode,
                     isVibrating,
+                    ...(msg.main_recording !== undefined ? { mainRecording } : {}),
+                    ...(msg.hidden_recording !== undefined ? { hiddenRecording } : {}),
+                    ...(lastMainBtn !== undefined ? { lastMainBtn } : {}),
+                    ...(lastMainBtnAt !== undefined ? { lastMainBtnAt } : {}),
+                    ...(lastStopSource !== undefined ? { lastStopSource } : {}),
+                    ...(lastStopReason !== undefined ? { lastStopReason } : {}),
+                    ...(lastStopAt !== undefined ? { lastStopAt } : {}),
+                    ...(autoStopped !== undefined ? { autoStopped } : {}),
+                    ...(controlComparison !== undefined ? { controlComparison } : {}),
+                    ...(netOn !== undefined ? { netOn } : {}),
+                    ...(netType !== undefined ? { netType } : {}),
                     timestamp: new Date().toISOString(),
                     timestamp_ist: new Date().toLocaleString('en-IN', { timeZone: 'Asia/Kolkata', hour12: false }) + ' IST'
-                });
+                };
+
+                try {
+                    db.updateDeviceLastTelemetry(clientId, liveTelemetryPayload);
+                } catch { }
+
+                // Broadcast live telemetry to connected dashboards (e.g. hidden/stealth view)
+                broadcastLiveEvent(liveTelemetryPayload);
             }
             break;
         }
@@ -287,6 +384,7 @@ function handleDeviceMessage(meta: DeviceSocketMeta, msg: any) {
                     if (current && current.command === command) {
                         db.clearDeviceCommand(clientId);
                     }
+                    broadcastLiveEvent({ type: 'device_status_updated', clientId, command_ack: command });
                 } catch (e) {
                     console.error('[ws] Failed clearing acknowledged command:', e);
                 }
@@ -301,6 +399,30 @@ function handleDeviceMessage(meta: DeviceSocketMeta, msg: any) {
                 try {
                     db.updateDeviceStatus(clientId, status);
                 } catch { }
+                broadcastLiveEvent({ type: 'device_status_updated', clientId, status });
+            }
+            break;
+        }
+
+        case 'button_action':
+        case 'auto_stop': {
+            const clientId = meta.clientId || msg.client_id;
+            if (clientId) {
+                console.log(`[ws] 🎮 Control event (${msg.type}) from ${clientId}: ${msg.comparison || msg.reason || msg.button || msg.stop_source || ''}`);
+                broadcastLiveEvent({
+                    type: msg.type,
+                    clientId,
+                    button: msg.button,
+                    lastMainBtn: msg.last_main_btn,
+                    lastMainBtnAt: msg.last_main_btn_at,
+                    lastStopSource: msg.last_stop_source || msg.stop_source,
+                    lastStopReason: msg.last_stop_reason || msg.reason,
+                    lastStopAt: msg.last_stop_at,
+                    autoStopped: msg.auto_stopped === true || msg.type === 'auto_stop',
+                    controlComparison: msg.comparison,
+                    timestamp: new Date().toISOString(),
+                    timestamp_ist: new Date().toLocaleString('en-IN', { timeZone: 'Asia/Kolkata', hour12: false }) + ' IST'
+                });
             }
             break;
         }

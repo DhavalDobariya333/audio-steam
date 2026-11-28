@@ -131,6 +131,27 @@ export function hasActiveHlsListener(sessionId: string): boolean {
 
 // Track sequence numbers per session to detect silence/drops for #EXT-X-DISCONTINUITY
 const lastSequenceNums = new Map<string, number>();
+const pendingHlsSeqs = new Map<string, Set<number>>();
+
+function markSeqPending(sessionId: string, sequenceNum: number): void {
+    let set = pendingHlsSeqs.get(sessionId);
+    if (!set) {
+        set = new Set<number>();
+        pendingHlsSeqs.set(sessionId, set);
+    }
+    set.add(sequenceNum);
+}
+
+function clearSeqPending(sessionId: string, sequenceNum: number): void {
+    const set = pendingHlsSeqs.get(sessionId);
+    if (!set) return;
+    set.delete(sequenceNum);
+    if (set.size === 0) pendingHlsSeqs.delete(sessionId);
+}
+
+function isSeqPending(sessionId: string, sequenceNum: number): boolean {
+    return pendingHlsSeqs.get(sessionId)?.has(sequenceNum) ?? false;
+}
 
 function enqueueHlsTask(sessionId: string, task: Task) {
     if (!hlsQueues.has(sessionId)) {
@@ -177,11 +198,19 @@ export async function appendToHLS(
     durationMs?: number
 ): Promise<boolean> {
     if (!ffmpegAvailable) return false;
+    markSeqPending(sessionId, sequenceNum);
 
     return new Promise((resolve) => {
         enqueueHlsTask(sessionId, async () => {
-            const success = await _processHlsChunk(sessionId, chunkPath, sequenceNum, clientTimestamp, durationMs);
-            resolve(success);
+            try {
+                const success = await _processHlsChunk(sessionId, chunkPath, sequenceNum, clientTimestamp, durationMs);
+                resolve(success);
+            } catch (err) {
+                console.error(`[hls] appendToHLS error for seq ${sequenceNum}:`, err);
+                resolve(false);
+            } finally {
+                clearSeqPending(sessionId, sequenceNum);
+            }
         });
     });
 }
@@ -197,7 +226,7 @@ async function _processHlsChunk(
     fs.mkdirSync(hlsDir, { recursive: true });
 
     const rawDate = clientTimestamp || new Date().toISOString();
-    const safeDate = rawDate.replace(/[^A-Za-z0-9_-]/g, '-').slice(0, 40);
+    const safeDate = rawDate.replace(/[^A-Za-z0-9_-]/g, '-').slice(0, 150);
     const segmentFilename = `seg_${sequenceNum.toString().padStart(6, '0')}_${safeDate}.ts`;
     const segmentPath = path.join(hlsDir, segmentFilename);
 
@@ -305,6 +334,18 @@ async function updateLivePlaylist(
         // File doesn't exist yet
     }
 
+    if (segments.some(s => s.filename === segmentFilename || segmentSeqFromFilename(s.filename) === sequenceNum)) {
+        return;
+    }
+
+    if (segments.length >= HLS_LIST_SIZE) {
+        const earliestSeq = segmentSeqFromFilename(segments[0].filename);
+        if (sequenceNum < earliestSeq) {
+            // Backfilled historical segment predates the active live sliding window; leave live.m3u8 undisturbed.
+            return;
+        }
+    }
+
     segments.push({
         filename: segmentFilename,
         duration,
@@ -345,6 +386,7 @@ async function updateLivePlaylist(
 // In-memory trackers to enable O(1) append writes for strictly monotonic segments
 const lastVodSequences = new Map<string, number>();
 const vodTargetDurations = new Map<string, number>();
+const vodHasEndlist = new Set<string>();
 
 async function updateVodPlaylist(
     hlsDir: string,
@@ -359,9 +401,10 @@ async function updateVodPlaylist(
     const knownLastSeq = lastVodSequences.get(hlsDir);
     const knownTargetDuration = vodTargetDurations.get(hlsDir) ?? HLS_SEGMENT_DURATION;
 
-    // Fast-path: strictly monotonic sequence, target duration not exceeded, file exists on disk
+    // Fast-path: strictly monotonic sequence, target duration not exceeded, file exists on disk without ENDLIST
     if (
         knownLastSeq !== undefined &&
+        !vodHasEndlist.has(hlsDir) &&
         seq > knownLastSeq &&
         duration <= knownTargetDuration &&
         fs.existsSync(playlistPath)
@@ -406,7 +449,7 @@ async function updateVodPlaylist(
         // File doesn't exist yet
     }
 
-    if (!segments.some(s => s.filename === segmentFilename)) {
+    if (!segments.some(s => s.filename === segmentFilename || segmentSeqFromFilename(s.filename) === seq)) {
         segments.push({
             filename: segmentFilename,
             duration,
@@ -444,6 +487,7 @@ async function updateVodPlaylist(
     const maxSeq = segments.length > 0 ? segmentSeqFromFilename(segments[segments.length - 1].filename) : seq;
     lastVodSequences.set(hlsDir, maxSeq);
     vodTargetDurations.set(hlsDir, targetDuration);
+    vodHasEndlist.delete(hlsDir);
 }
 
 /** Extract the chunk sequence number from a segment filename, e.g. "seg_000042_....ts" -> 42 */
@@ -453,7 +497,6 @@ function segmentSeqFromFilename(filename: string): number {
 }
 
 // ── BACKFILL: sessions that had NO live listener never got HLS segments ──
-const backfilledSessions = new Set<string>();
 
 /** List of chunk sequence numbers that already have a .ts segment on disk. */
 function listExistingSegmentSeqs(hlsDir: string): Set<number> {
@@ -469,7 +512,15 @@ function listExistingSegmentSeqs(hlsDir: string): Set<number> {
     return have;
 }
 
-/** Stored chunks (from DB) that still lack an HLS segment, in sequence order. */
+/** Extract client timestamp + telemetry suffix from stored raw filename when available. */
+function extractClientTimestampFromChunk(chunk: db.Chunk): string {
+    const base = (chunk.filename || '').replace(/\.[^.]+$/, '');
+    const withoutSeq = base.replace(/^\d+_/, '');
+    const cleaned = withoutSeq.replace(/^chunk_/, '');
+    return cleaned && /\d/.test(cleaned) ? cleaned : chunk.received_at;
+}
+
+/** Stored chunks (from DB) that still lack an HLS segment and are not currently queued. */
 function findMissingChunks(sessionId: string): db.Chunk[] {
     let chunks: db.Chunk[];
     try {
@@ -479,64 +530,115 @@ function findMissingChunks(sessionId: string): db.Chunk[] {
     }
     if (!Array.isArray(chunks) || chunks.length === 0) return [];
     const have = listExistingSegmentSeqs(getHlsDir(sessionId));
-    return chunks.filter(c => !have.has(c.sequence_num) && c.filepath && fs.existsSync(c.filepath));
+    return chunks.filter(
+        c => !have.has(c.sequence_num) && !isSeqPending(sessionId, c.sequence_num) && c.filepath && fs.existsSync(c.filepath)
+    );
+}
+
+function enqueueChunkTranscode(sessionId: string, c: db.Chunk): Promise<boolean> {
+    markSeqPending(sessionId, c.sequence_num);
+    const clientTs = extractClientTimestampFromChunk(c);
+    return new Promise((resolve) => {
+        enqueueHlsTask(sessionId, async () => {
+            try {
+                const ok = await _processHlsChunk(sessionId, c.filepath, c.sequence_num, clientTs, c.duration_ms);
+                resolve(ok);
+            } catch (err) {
+                console.error(`[hls] Conversion failed for seq ${c.sequence_num}:`, err);
+                resolve(false);
+            } finally {
+                clearSeqPending(sessionId, c.sequence_num);
+            }
+        });
+    });
 }
 
 /**
  * BACKFILL — convert every stored chunk that is missing an HLS segment.
- *
- * Fixes the "listener connected late" problem: previously segments were only
- * generated while someone was actively watching, so audio recorded BEFORE the
- * first listener never appeared in live.m3u8/vod.m3u8 (and if nobody ever
- * listened, the playlists were never created at all).
- *
- * Runs at most once per session while live (cheap no-op afterwards) and is
- * always re-run by finalizeHLS so sessions that had zero listeners still get
- * a complete vod.m3u8.
  */
 export function backfillHLS(sessionId: string): void {
     if (!ffmpegAvailable) return;
-    if (backfilledSessions.has(sessionId)) return;
 
     const missing = findMissingChunks(sessionId);
     if (missing.length === 0) {
-        backfilledSessions.add(sessionId);
         return;
     }
 
-    console.log(`[hls] Backfilling ${missing.length} missing segment(s) for session ${sessionId} (audio recorded before first listener)`);
-    // NOTE: this loop runs synchronously -> enqueued in ascending seq order.
+    console.log(`[hls] Backfilling ${missing.length} missing segment(s) for session ${sessionId}`);
     for (const c of missing) {
-        enqueueHlsTask(sessionId, async () => {
-            try {
-                await _processHlsChunk(sessionId, c.filepath, c.sequence_num, c.received_at, c.duration_ms);
-            } catch (err) {
-                console.error(`[hls] Backfill failed for seq ${c.sequence_num}:`, err);
-            }
-        });
+        void enqueueChunkTranscode(sessionId, c);
     }
-    backfilledSessions.add(sessionId);
+}
+
+/**
+ * Ensure the requested HLS playlist exists on disk before serving it, converting
+ * missing segments (live tail or VOD chunks) and waiting up to a bounded timeout.
+ */
+export async function ensureHlsPlaylistReady(sessionId: string, playlistType: 'live' | 'vod'): Promise<void> {
+    if (!ffmpegAvailable) return;
+
+    const hlsDir = getHlsDir(sessionId);
+    const playlistPath = path.join(hlsDir, `${playlistType}.m3u8`);
+    const missing = findMissingChunks(sessionId);
+
+    if (fs.existsSync(playlistPath)) {
+        if (missing.length > 0) {
+            backfillHLS(sessionId);
+        }
+        return;
+    }
+
+    const awaited: Promise<any>[] = [];
+
+    if (missing.length > 0) {
+        console.log(`[hls] Preparing initial ${playlistType}.m3u8 for session ${sessionId} (${missing.length} missing chunk(s))`);
+        if (playlistType === 'live' && missing.length > HLS_LIST_SIZE) {
+            const splitIdx = missing.length - HLS_LIST_SIZE;
+            for (const c of missing.slice(splitIdx)) {
+                awaited.push(enqueueChunkTranscode(sessionId, c));
+            }
+            for (const c of missing.slice(0, splitIdx)) {
+                void enqueueChunkTranscode(sessionId, c);
+            }
+        } else {
+            const syncLimit = playlistType === 'live' ? missing.length : Math.min(missing.length, 30);
+            missing.forEach((c, idx) => {
+                const p = enqueueChunkTranscode(sessionId, c);
+                if (idx < syncLimit) awaited.push(p);
+            });
+        }
+    } else if (pendingHlsSeqs.has(sessionId) || isProcessing.has(sessionId)) {
+        // Wait for any already-queued conversion tasks to flush playlist writes
+        awaited.push(new Promise<void>(resolve => enqueueHlsTask(sessionId, async () => resolve())));
+    }
+
+    if (awaited.length > 0) {
+        await Promise.race([
+            Promise.all(awaited),
+            new Promise<void>(resolve => setTimeout(resolve, 15000)),
+        ]);
+    }
+
+    if (playlistType === 'vod' && db.getSession(sessionId)?.status === 'ended' && fs.existsSync(playlistPath)) {
+        const vodContent = await fsPromises.readFile(playlistPath, 'utf-8').catch(() => '');
+        if (vodContent && !vodContent.includes('#EXT-X-ENDLIST')) {
+            await new Promise<void>(resolve => {
+                finalizeHLS(sessionId);
+                enqueueHlsTask(sessionId, async () => resolve());
+            });
+        }
+    }
 }
 
 export function finalizeHLS(sessionId: string): void {
     lastSequenceNums.delete(sessionId);
 
-    // Safety net: convert any chunks still missing segments (e.g. the session ran
-    // its entire life with no listener -> vod.m3u8 would otherwise never exist).
-    let pending = 0;
     try {
         const missing = findMissingChunks(sessionId);
-        pending = missing.length;
-        if (pending > 0 && ffmpegAvailable) {
-            console.log(`[hls] Finalizing: converting ${pending} remaining chunk(s) for session ${sessionId}`);
+        if (missing.length > 0 && ffmpegAvailable) {
+            console.log(`[hls] Finalizing: converting ${missing.length} remaining chunk(s) for session ${sessionId}`);
             for (const c of missing) {
-                enqueueHlsTask(sessionId, async () => {
-                    try {
-                        await _processHlsChunk(sessionId, c.filepath, c.sequence_num, c.received_at, c.duration_ms);
-                    } catch (err) {
-                        console.error(`[hls] Finalize conversion failed for seq ${c.sequence_num}:`, err);
-                    }
-                });
+                void enqueueChunkTranscode(sessionId, c);
             }
         }
     } catch (e) {
@@ -554,6 +656,8 @@ export function finalizeHLS(sessionId: string): void {
             content = content.replace('#EXT-X-PLAYLIST-TYPE:EVENT', '#EXT-X-PLAYLIST-TYPE:VOD');
             content += '#EXT-X-ENDLIST\n';
             await fsPromises.writeFile(vodPath, content);
+            vodHasEndlist.add(hlsDir);
+            lastVodSequences.delete(hlsDir);
             console.log(`[hls] Finalized VOD playlist for session ${sessionId}`);
         }
     });

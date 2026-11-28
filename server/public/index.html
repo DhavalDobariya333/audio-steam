@@ -11,10 +11,11 @@
     <!-- Google Fonts -->
     <link rel="preconnect" href="https://fonts.googleapis.com">
     <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+    <link rel="preconnect" href="https://cdn.jsdelivr.net" crossorigin>
     <link
         href="https://fonts.googleapis.com/css2?family=Outfit:wght@300;400;500;600;700&family=Inter:wght@400;500;600&display=swap"
         rel="stylesheet">
-    <script src="https://cdn.jsdelivr.net/npm/hls.js@latest"></script>
+    <script defer src="https://cdn.jsdelivr.net/npm/hls.js@latest"></script>
     <link rel="stylesheet" href="/style.css">
     <link rel="stylesheet" href="/pro-downloader.css">
     <link rel="icon"
@@ -117,10 +118,17 @@
                         style="width: 100%; border-radius: 8px; outline: none;"></audio>
                 </div>
 
-                <div class="session-list-container">
+                <div class="session-list-container" id="main-session-scroll">
                     <ul class="session-list" id="session-list">
-                        <li class="empty-state">Loading recordings...</li>
+                        <li class="skeleton-card" aria-hidden="true"></li>
+                        <li class="skeleton-card" aria-hidden="true"></li>
+                        <li class="skeleton-card" aria-hidden="true"></li>
                     </ul>
+                </div>
+
+                <div class="pagination-bar" id="main-pagination" style="display: none;">
+                    <span class="pagination-bar__info" id="main-pagination-info">Showing 0 of 0</span>
+                    <button type="button" class="pagination-bar__btn" id="btn-main-load-more">Load 15 More</button>
                 </div>
             </section>
         </main>
@@ -161,8 +169,8 @@
 
     <div class="toast-container" id="toast-container"></div>
 
-    <script src="/pro-downloader.js"></script>
-    <script src="/app.js"></script>
+    <script defer src="/pro-downloader.js"></script>
+    <script defer src="/app.js"></script>
 </body>
 
 </html>

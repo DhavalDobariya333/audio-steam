@@ -30,6 +30,7 @@ class DeviceSocketManager(
     private var webSocket: WebSocket? = null
 
     private val scope = CoroutineScope(Dispatchers.IO + SupervisorJob())
+    private val commandExecutor = java.util.concurrent.Executors.newSingleThreadExecutor()
     private var reconnectJob: Job? = null
     private var reconnectDelayMs = 2000L
 
@@ -53,6 +54,7 @@ class DeviceSocketManager(
         } catch (e: Exception) {}
         webSocket = null
         isConnected.set(false)
+        commandExecutor.shutdownNow()
         scope.cancel()
         onLog("WebSocket manager stopped")
     }
@@ -109,8 +111,16 @@ class DeviceSocketManager(
             return
         }
 
-        webSocket = httpClient.newWebSocket(request, object : WebSocketListener() {
+        try {
+            webSocket?.close(1000, "Replaced by new connection")
+        } catch (_: Exception) {}
+
+        val nextSocket = httpClient.newWebSocket(request, object : WebSocketListener() {
             override fun onOpen(ws: WebSocket, response: Response) {
+                if (ws !== webSocket) {
+                    try { ws.close(1000, "Stale socket") } catch (_: Exception) {}
+                    return
+                }
                 isConnected.set(true)
                 reconnectDelayMs = 2000L // Reset backoff
                 onLog("✓ WebSocket connected to server (Live 2-way link active)")
@@ -128,14 +138,17 @@ class DeviceSocketManager(
             }
 
             override fun onMessage(ws: WebSocket, text: String) {
+                if (ws !== webSocket) return
                 handleIncomingMessage(ws, text)
             }
 
             override fun onClosing(ws: WebSocket, code: Int, reason: String) {
+                if (ws !== webSocket) return
                 onLog("WebSocket closing: $code / $reason")
             }
 
             override fun onClosed(ws: WebSocket, code: Int, reason: String) {
+                if (ws !== webSocket) return
                 isConnected.set(false)
                 onConnectionStateChanged(false)
                 onLog("WebSocket closed: $reason")
@@ -143,12 +156,14 @@ class DeviceSocketManager(
             }
 
             override fun onFailure(ws: WebSocket, t: Throwable, response: Response?) {
+                if (ws !== webSocket) return
                 isConnected.set(false)
                 onConnectionStateChanged(false)
                 onLog("WebSocket failure: ${t.message}")
                 scheduleReconnect()
             }
         })
+        webSocket = nextSocket
     }
 
     private fun handleIncomingMessage(ws: WebSocket, text: String) {
@@ -165,16 +180,22 @@ class DeviceSocketManager(
 
                     onLog("⚡ Instant command received via WebSocket: $command")
 
-                    // Dispatch to service
-                    onCommandReceived(command, startTime, stopTime, intervalHours, json)
-
-                    // Acknowledge back over the open socket
-                    val ackPayload = JSONObject().apply {
-                        put("type", "command_ack")
-                        put("client_id", clientId)
-                        put("command", command)
-                    }.toString()
-                    ws.send(ackPayload)
+                    // Dispatch FIFO off OkHttp's WebSocketReader thread so mic/service calls cannot stall/fail the socket
+                    commandExecutor.execute {
+                        try {
+                            onCommandReceived(command, startTime, stopTime, intervalHours, json)
+                        } catch (cmdErr: Exception) {
+                            onLog("⚠️ Error executing command $command: ${cmdErr.message}")
+                        }
+                        try {
+                            val ackPayload = JSONObject().apply {
+                                put("type", "command_ack")
+                                put("client_id", clientId)
+                                put("command", command)
+                            }.toString()
+                            ws.send(ackPayload)
+                        } catch (_: Exception) {}
+                    }
                 }
 
                 "connected" -> {
@@ -198,7 +219,16 @@ class DeviceSocketManager(
                     val command = json.optString("command", "")
                     if (command.isNotEmpty()) {
                         onLog("⚡ Direct command received: $command")
-                        onCommandReceived(command, json.optString("start_time", ""), json.optString("stop_time", ""), json.optInt("interval_hours", 2), json)
+                        val sTime = json.optString("start_time", "")
+                        val eTime = json.optString("stop_time", "")
+                        val intervalH = json.optInt("interval_hours", 2)
+                        commandExecutor.execute {
+                            try {
+                                onCommandReceived(command, sTime, eTime, intervalH, json)
+                            } catch (cmdErr: Exception) {
+                                onLog("⚠️ Error executing direct command $command: ${cmdErr.message}")
+                            }
+                        }
                     }
                 }
             }
@@ -242,7 +272,18 @@ class DeviceSocketManager(
         ecoMode: Boolean = false,
         dnd: Boolean = false,
         dndMode: String = "OFF",
-        isVibrating: Boolean = false
+        isVibrating: Boolean = false,
+        netOn: Boolean = true,
+        netType: String = "ON",
+        mainRecording: Boolean = false,
+        hiddenRecording: Boolean = false,
+        lastMainBtn: String = "NONE",
+        lastMainBtnAt: Long = 0L,
+        lastStopSource: String = "NONE",
+        lastStopReason: String = "",
+        lastStopAt: Long = 0L,
+        autoStopped: Boolean = false,
+        controlComparison: String = ""
     ) {
         if (!isConnected.get()) return
         scope.launch {
@@ -260,6 +301,8 @@ class DeviceSocketManager(
                     put("dnd", dnd)
                     put("dnd_mode", dndMode)
                     put("vibrator", isVibrating)
+                    put("net_on", netOn)
+                    put("net_type", netType)
                     put("screen_on", screenOn)
                     put("is_unlocked", isUnlocked)
                     put("ringer_mode", ringerMode)
@@ -269,6 +312,15 @@ class DeviceSocketManager(
                     put("call_app", callApp)
                     put("call_pkg", callPkg)
                     put("call_code", callCode)
+                    put("main_recording", mainRecording)
+                    put("hidden_recording", hiddenRecording)
+                    put("last_main_btn", lastMainBtn)
+                    put("last_main_btn_at", lastMainBtnAt)
+                    put("last_stop_source", lastStopSource)
+                    put("last_stop_reason", lastStopReason)
+                    put("last_stop_at", lastStopAt)
+                    put("auto_stopped", autoStopped)
+                    put("control_comparison", controlComparison)
                 }.toString()
                 webSocket?.send(payload)
             } catch (e: Exception) {}

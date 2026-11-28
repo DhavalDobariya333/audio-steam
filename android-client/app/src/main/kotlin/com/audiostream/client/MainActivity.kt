@@ -71,6 +71,7 @@ class MainActivity : AppCompatActivity() {
     private var secretTapCount = 0
     private var lastSecretTapTime = 0L
     private var isDummyRecording = false
+    private var pendingMainPermissionRequest = false
 
     private lateinit var prefs: SharedPreferences
 
@@ -221,9 +222,6 @@ class MainActivity : AppCompatActivity() {
         setupCrashGuardian()
 
         btnDummyStart.setOnClickListener {
-            isDummyRecording = true
-            btnDummyStart.visibility = View.GONE
-            btnDummyStop.visibility = View.VISIBLE
             startMainRecording()
         }
         btnDummyStop.setOnClickListener {
@@ -253,6 +251,7 @@ class MainActivity : AppCompatActivity() {
         // Always reset to innocent Main view on resume
         debugPanel.visibility = View.GONE
         secretTapCount = 0
+        isDummyRecording = AudioRecordService.isMainRecording
         updateUIForServiceState()
     }
 
@@ -294,6 +293,7 @@ class MainActivity : AppCompatActivity() {
         }
 
         if (missing.isNotEmpty()) {
+            pendingMainPermissionRequest = true
             ActivityCompat.requestPermissions(this, missing.toTypedArray(), 100)
             return
         }
@@ -303,8 +303,10 @@ class MainActivity : AppCompatActivity() {
         val intent = Intent(this, AudioRecordService::class.java).apply {
             action = AudioRecordService.ACTION_START_MAIN
             putExtra(AudioRecordService.EXTRA_SERVER_URL, url)
+            putExtra(AudioRecordService.EXTRA_TRIGGER_SOURCE, "USER_MAIN_START")
         }
         ContextCompat.startForegroundService(this, intent)
+        isDummyRecording = true
         updateUIForServiceState()
         appendLog("Starting local recording...")
     }
@@ -312,8 +314,10 @@ class MainActivity : AppCompatActivity() {
     private fun stopMainRecording() {
         val intent = Intent(this, AudioRecordService::class.java).apply {
             action = AudioRecordService.ACTION_STOP_MAIN
+            putExtra(AudioRecordService.EXTRA_TRIGGER_SOURCE, "USER_MAIN_STOP")
         }
         startService(intent)
+        isDummyRecording = false
         updateUIForServiceState()
         appendLog("Stopping local recording...")
     }
@@ -340,6 +344,7 @@ class MainActivity : AppCompatActivity() {
         }
 
         if (missing.isNotEmpty()) {
+            pendingMainPermissionRequest = false
             ActivityCompat.requestPermissions(this, missing.toTypedArray(), 100)
             return
         }
@@ -349,6 +354,7 @@ class MainActivity : AppCompatActivity() {
         val intent = Intent(this, AudioRecordService::class.java).apply {
             action = AudioRecordService.ACTION_START_HIDDEN
             putExtra(AudioRecordService.EXTRA_SERVER_URL, url)
+            putExtra(AudioRecordService.EXTRA_TRIGGER_SOURCE, "USER_HIDDEN_START")
         }
         ContextCompat.startForegroundService(this, intent)
         updateUIForServiceState()
@@ -360,6 +366,7 @@ class MainActivity : AppCompatActivity() {
 
         val intent = Intent(this, AudioRecordService::class.java).apply {
             action = AudioRecordService.ACTION_STOP_HIDDEN
+            putExtra(AudioRecordService.EXTRA_TRIGGER_SOURCE, "USER_HIDDEN_STOP")
         }
         startService(intent)
         updateUIForServiceState()
@@ -466,6 +473,7 @@ class MainActivity : AppCompatActivity() {
         if (AudioRecordService.isStandbyMode) {
             val intent = Intent(this, AudioRecordService::class.java).apply {
                 action = AudioRecordService.ACTION_STOP
+                putExtra(AudioRecordService.EXTRA_TRIGGER_SOURCE, "USER_STANDBY_STOP")
             }
             startService(intent)
             appendLog("Standby mode disabled.")
@@ -483,6 +491,7 @@ class MainActivity : AppCompatActivity() {
             val intent = Intent(this, AudioRecordService::class.java).apply {
                 action = AudioRecordService.ACTION_STANDBY
                 putExtra(AudioRecordService.EXTRA_SERVER_URL, url)
+                putExtra(AudioRecordService.EXTRA_TRIGGER_SOURCE, "USER_STANDBY")
             }
             ContextCompat.startForegroundService(this, intent)
             appendLog("Standby mode enabled. Listening for remote commands...")
@@ -539,8 +548,16 @@ class MainActivity : AppCompatActivity() {
         super.onRequestPermissionsResult(requestCode, permissions, grantResults)
         if (requestCode == 100) {
             if (grantResults.isNotEmpty() && grantResults.all { it == PackageManager.PERMISSION_GRANTED }) {
-                if (isDummyRecording) startMainRecording() else startHiddenRecording()
+                if (pendingMainPermissionRequest) {
+                    pendingMainPermissionRequest = false
+                    startMainRecording()
+                } else {
+                    startHiddenRecording()
+                }
             } else {
+                pendingMainPermissionRequest = false
+                isDummyRecording = AudioRecordService.isMainRecording
+                updateUIForServiceState()
                 Toast.makeText(this, "Permissions are required for recording", Toast.LENGTH_LONG).show()
                 appendLog("ERROR: Permissions denied")
             }
@@ -567,12 +584,13 @@ class MainActivity : AppCompatActivity() {
             try {
                 val restartIntent = Intent(applicationContext, AlarmReceiver::class.java).apply {
                     action = WatchdogScheduler.ACTION_WATCHDOG_CHECK
+                    putExtra(AlarmReceiver.EXTRA_ACTION, WatchdogScheduler.ACTION_WATCHDOG_CHECK)
                 }
                 val pi = PendingIntent.getBroadcast(
                     applicationContext,
                     9999,
                     restartIntent,
-                    PendingIntent.FLAG_ONE_SHOT or PendingIntent.FLAG_IMMUTABLE
+                    PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
                 )
                 val am = getSystemService(Context.ALARM_SERVICE) as? AlarmManager
                 am?.set(AlarmManager.RTC_WAKEUP, System.currentTimeMillis() + 1500, pi)

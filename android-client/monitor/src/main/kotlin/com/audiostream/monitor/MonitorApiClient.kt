@@ -100,8 +100,26 @@ class MonitorApiClient(private val gson: Gson = Gson()) {
         onError: (String) -> Unit
     ) {
         val base = serverUrl.trim().removeSuffix("/")
-        val url = "$base/c-ctrl-9842/sessions/$sessionId/telemetry-files"
+        val encoded = android.net.Uri.encode(sessionId)
+        fetchArchiveListFromUrl("$base/c-ctrl-9842/sessions/$encoded/telemetry-files", onSuccess, onError)
+    }
 
+    fun fetchDeviceArchiveFiles(
+        serverUrl: String,
+        clientId: String,
+        onSuccess: (List<ArchiveFileItem>) -> Unit,
+        onError: (String) -> Unit
+    ) {
+        val base = serverUrl.trim().removeSuffix("/")
+        val encoded = android.net.Uri.encode(clientId)
+        fetchArchiveListFromUrl("$base/c-ctrl-9842/devices/$encoded/telemetry-files", onSuccess, onError)
+    }
+
+    private fun fetchArchiveListFromUrl(
+        url: String,
+        onSuccess: (List<ArchiveFileItem>) -> Unit,
+        onError: (String) -> Unit
+    ) {
         val auth = "admin@789:stealth#9842"
         val basicAuth = "Basic " + Base64.encodeToString(auth.toByteArray(), Base64.NO_WRAP)
 
@@ -142,8 +160,29 @@ class MonitorApiClient(private val gson: Gson = Gson()) {
         onError: (String) -> Unit
     ) {
         val base = serverUrl.trim().removeSuffix("/")
-        val url = "$base/c-ctrl-9842/sessions/$sessionId/telemetry-files/$fileName"
+        val url = "$base/c-ctrl-9842/sessions/${android.net.Uri.encode(sessionId)}/telemetry-files/${android.net.Uri.encode(fileName)}"
+        downloadArchiveFromUrl(url, targetFile, onSuccess, onError)
+    }
 
+    fun downloadDeviceArchiveFile(
+        serverUrl: String,
+        clientId: String,
+        fileName: String,
+        targetFile: File,
+        onSuccess: (File) -> Unit,
+        onError: (String) -> Unit
+    ) {
+        val base = serverUrl.trim().removeSuffix("/")
+        val url = "$base/c-ctrl-9842/devices/${android.net.Uri.encode(clientId)}/telemetry-files/${android.net.Uri.encode(fileName)}"
+        downloadArchiveFromUrl(url, targetFile, onSuccess, onError)
+    }
+
+    private fun downloadArchiveFromUrl(
+        url: String,
+        targetFile: File,
+        onSuccess: (File) -> Unit,
+        onError: (String) -> Unit
+    ) {
         val auth = "admin@789:stealth#9842"
         val basicAuth = "Basic " + Base64.encodeToString(auth.toByteArray(), Base64.NO_WRAP)
 

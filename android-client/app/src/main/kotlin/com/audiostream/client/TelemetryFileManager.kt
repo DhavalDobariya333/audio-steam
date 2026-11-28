@@ -58,7 +58,11 @@ class TelemetryFileManager(private val context: Context) {
         val sourceSize: Long
     )
 
-    private val inFlightFiles = ConcurrentHashMap<String, Long>()
+    private val sealedBackoff = FileUploadBackoff()
+    @Volatile
+    private var liveInFlightName: String = ""
+    @Volatile
+    private var liveInFlightSentAtMs: Long = 0L
     private var lastSyncedLiveHour: String = ""
     private var lastSyncedLiveSize: Long = 0L
     private var pendingLiveHour: String = ""
@@ -94,7 +98,10 @@ class TelemetryFileManager(private val context: Context) {
         isVibrating: Boolean,
         dnd: Boolean,
         dndMode: String,
-        storageMb: Long
+        storageMb: Long,
+        netOn: Boolean = true,
+        netType: String = "ON",
+        mainControlSummary: String = ""
     ) {
         try {
             val now = Date()
@@ -170,8 +177,12 @@ class TelemetryFileManager(private val context: Context) {
             val storageGb = String.format(Locale.US, "%.1fGB", storageMb / 1024.0)
             val storageStr = "💾 $storageGb"
 
+            // 🌐 Network / Internet ON/OFF State
+            val netStr = TelemetrySyncPolicy.formatNetworkTelemetryLabel(netOn, netType)
+            val ctrlCol = if (mainControlSummary.isNotBlank()) " | $mainControlSummary" else ""
+
             // Compact emoji pipe-delimited text line
-            val line = "$timeStr | $batStr | $screenStr | $posStr | $callStr | $audioStr | $dndStr | $storageStr\n"
+            val line = "$timeStr | $batStr | $screenStr | $posStr | $callStr | $audioStr | $dndStr | $storageStr | $netStr$ctrlCol\n"
 
             val rawFile = File(telemetryDir, "telemetry_$currentHour.txt")
             FileOutputStream(rawFile, true).use { fos ->
@@ -240,7 +251,9 @@ class TelemetryFileManager(private val context: Context) {
 
     /** Clear in-flight tracking when WebSocket drops so reconnect retries immediately. */
     fun clearInFlight() {
-        inFlightFiles.clear()
+        sealedBackoff.clearAll()
+        liveInFlightName = ""
+        liveInFlightSentAtMs = 0L
     }
 
     @Synchronized
@@ -250,8 +263,7 @@ class TelemetryFileManager(private val context: Context) {
         val pendingSealed = getPendingUploadFiles()
 
         for (file in pendingSealed) {
-            val sentAt = inFlightFiles[file.name]
-            if (sentAt != null && nowMs - sentAt < 30_000L) continue
+            if (!sealedBackoff.shouldSend(file.name, nowMs, ignoreBackoff = forceCurrentHour)) continue
             try {
                 val bytes = file.readBytes()
                 if (bytes.isNotEmpty()) {
@@ -274,8 +286,8 @@ class TelemetryFileManager(private val context: Context) {
             if (rawFile.exists() && rawFile.length() > 0L) {
                 val rawLen = rawFile.length()
                 val liveName = "telemetry_${currentHour}_live.txt.gz"
-                val sentAt = inFlightFiles[liveName]
-                val recentlySent = sentAt != null && nowMs - sentAt < if (forceCurrentHour) 2_000L else 15_000L
+                val recentlySent = (liveName == liveInFlightName) &&
+                    (nowMs - liveInFlightSentAtMs < if (forceCurrentHour) 2_000L else 15_000L)
                 val hasNewData = currentHour != lastSyncedLiveHour || rawLen > lastSyncedLiveSize
                 if (!recentlySent && (forceCurrentHour || hasNewData)) {
                     try {
@@ -326,7 +338,13 @@ class TelemetryFileManager(private val context: Context) {
         for (item in payloads) {
             val ok = sendFn(item.filename, item.gzipBytes)
             if (ok) {
-                inFlightFiles[item.filename] = System.currentTimeMillis()
+                val sentAt = System.currentTimeMillis()
+                if (item.isLiveSnapshot) {
+                    liveInFlightName = item.filename
+                    liveInFlightSentAtMs = sentAt
+                } else {
+                    sealedBackoff.markSent(item.filename, sentAt)
+                }
                 sentCount++
             } else {
                 break
@@ -341,10 +359,12 @@ class TelemetryFileManager(private val context: Context) {
      */
     @Synchronized
     fun onSocketUploadAck(filename: String, status: String) {
-        inFlightFiles.remove(filename)
-        if (status != "confirmed") return
-
+        val isConfirmed = status == "confirmed"
         if (filename.endsWith("_live.txt.gz")) {
+            if (filename == liveInFlightName) {
+                liveInFlightSentAtMs = 0L
+            }
+            if (!isConfirmed) return
             val match = Regex("telemetry_([0-9_-]+)_live\\.txt\\.gz").find(filename)
             val hour = match?.groupValues?.get(1) ?: ""
             if (hour.isNotEmpty() && hour == pendingLiveHour) {
@@ -353,6 +373,9 @@ class TelemetryFileManager(private val context: Context) {
             }
             return
         }
+
+        sealedBackoff.markAck(filename, confirmed = isConfirmed)
+        if (!isConfirmed) return
 
         try {
             val safeName = File(filename).name

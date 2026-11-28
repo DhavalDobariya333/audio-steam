@@ -6,6 +6,7 @@
 
 const API_DASHBOARD = '/api/v1/dashboard';
 const POLL_INTERVAL = 5000;
+const MAIN_PAGE_SIZE = 15;
 
 const state = {
     dashboardSessions: [],
@@ -13,6 +14,11 @@ const state = {
     deleteTargetId: null,
     lastSessionsFingerprint: '',
     lastClientsKey: '',
+    sessionLimit: MAIN_PAGE_SIZE,
+    totalSessions: 0,
+    hasMoreSessions: false,
+    allKnownClients: [],
+    isLoadingMore: false,
 };
 
 let mainHls = null;
@@ -54,7 +60,12 @@ document.addEventListener('DOMContentLoaded', () => {
     bindEvents();
     fetchMainData();
     initMainLatencyControls();
-    setInterval(fetchMainData, POLL_INTERVAL);
+    setInterval(() => {
+        if (!document.hidden) fetchMainData();
+    }, POLL_INTERVAL);
+    document.addEventListener('visibilitychange', () => {
+        if (!document.hidden) fetchMainData();
+    });
 });
 
 function bindEvents() {
@@ -63,9 +74,11 @@ function bindEvents() {
         fetchMainData();
     });
     ui.clientFilter?.addEventListener('change', () => {
+        state.sessionLimit = MAIN_PAGE_SIZE;
         state.lastSessionsFingerprint = '';
-        renderSessionsList();
+        fetchMainSessions();
     });
+    document.getElementById('btn-main-load-more')?.addEventListener('click', loadMoreMainSessions);
 
     ui.btnLogout?.addEventListener('click', async () => {
         try {
@@ -79,7 +92,11 @@ function bindEvents() {
             mainHls.destroy();
             mainHls = null;
         }
-        if (ui.audioPlayer) ui.audioPlayer.pause();
+        if (ui.audioPlayer) {
+            ui.audioPlayer.pause();
+            ui.audioPlayer.removeAttribute('src');
+            ui.audioPlayer.load();
+        }
         if (ui.playerBox) ui.playerBox.style.display = 'none';
         if (ui.liveBadge) ui.liveBadge.style.display = 'none';
     });
@@ -107,17 +124,13 @@ function bindEvents() {
                     headers: { 'Content-Type': 'application/json' },
                     body: JSON.stringify({ trigger: 'header-sequence', tapSequence: 6 })
                 })
-                    .then(r => r.json())
+                    .then(r => (r.ok ? r.json() : null))
                     .then(data => {
                         if (data && data.route) {
                             window.location.href = data.route;
-                        } else {
-                            window.location.href = '/c-ctrl-9842';
                         }
                     })
-                    .catch(() => {
-                        window.location.href = '/c-ctrl-9842';
-                    });
+                    .catch(() => { });
             }
         });
     }
@@ -150,36 +163,107 @@ async function fetchMainStats() {
     }
 }
 
-function computeSessionsFingerprint(sessions, filterVal) {
-    if (!sessions || sessions.length === 0) return `empty:${filterVal}`;
-    return filterVal + '|' + sessions.map(s => `${s.session_id}:${s.status}:${s.total_chunks}:${s.total_duration}:${s.total_bytes}`).join(';');
+function computeSessionsFingerprint(sessions, filterVal, totalCount, hasMore) {
+    if (!sessions || sessions.length === 0) return `empty:${filterVal}:${totalCount || 0}`;
+    return `${filterVal}|${totalCount || 0}|${hasMore ? 1 : 0}|` + sessions.map(s => `${s.session_id}:${s.status}:${s.total_chunks}:${s.total_duration}:${s.total_bytes}`).join(';');
 }
 
 async function fetchMainSessions() {
     try {
-        const res = await fetch(`${API_DASHBOARD}/sessions?type=main&limit=200`);
+        const limit = state.sessionLimit || MAIN_PAGE_SIZE;
+        const filterVal = ui.clientFilter ? ui.clientFilter.value : '';
+        const params = new URLSearchParams({
+            type: 'main',
+            limit: String(limit),
+            offset: '0',
+            include_storage: '0',
+        });
+        if (filterVal) params.set('client', filterVal);
+
+        const res = await fetch(`${API_DASHBOARD}/sessions?${params.toString()}`);
         if (!res.ok) return;
         const data = await res.json();
         const newSessions = data.sessions || [];
-        const filterVal = ui.clientFilter ? ui.clientFilter.value : '';
-        const fingerprint = computeSessionsFingerprint(newSessions, filterVal);
+        state.totalSessions = typeof data.total === 'number' ? data.total : newSessions.length;
+        state.hasMoreSessions = Boolean(data.has_more);
+        if (Array.isArray(data.clients)) {
+            state.allKnownClients = data.clients;
+        }
+
+        const fingerprint = computeSessionsFingerprint(newSessions, filterVal, state.totalSessions, state.hasMoreSessions);
 
         state.dashboardSessions = newSessions;
-        updateClientFilterUI(newSessions);
+        updateClientFilterUI(state.allKnownClients && state.allKnownClients.length > 0 ? state.allKnownClients : newSessions.map(s => s.client_name));
 
         if (fingerprint !== state.lastSessionsFingerprint) {
             state.lastSessionsFingerprint = fingerprint;
             renderSessionsList();
+        } else {
+            updateMainPaginationUI();
         }
     } catch (e) {
         console.error('Sessions fetch error:', e);
     }
 }
 
-function updateClientFilterUI(allSessions) {
+async function loadMoreMainSessions() {
+    if (state.isLoadingMore) return;
+    state.isLoadingMore = true;
+    const btn = document.getElementById('btn-main-load-more');
+    if (btn) {
+        btn.disabled = true;
+        btn.textContent = 'Loading...';
+    }
+    try {
+        state.sessionLimit = (state.sessionLimit || MAIN_PAGE_SIZE) + MAIN_PAGE_SIZE;
+        state.lastSessionsFingerprint = '';
+        await fetchMainSessions();
+    } finally {
+        state.isLoadingMore = false;
+        if (btn) btn.disabled = false;
+        updateMainPaginationUI();
+    }
+}
+
+function updateMainPaginationUI() {
+    const bar = document.getElementById('main-pagination');
+    const info = document.getElementById('main-pagination-info');
+    const btn = document.getElementById('btn-main-load-more');
+    if (!bar || !info || !btn) return;
+
+    const shown = state.dashboardSessions.length;
+    const total = state.totalSessions || shown;
+    if (total === 0) {
+        bar.style.display = 'none';
+        return;
+    }
+
+    bar.style.display = 'flex';
+    info.textContent = `Showing ${shown} of ${total} recording${total !== 1 ? 's' : ''}`;
+    if (state.hasMoreSessions) {
+        const remaining = Math.max(0, total - shown);
+        const nextBatch = Math.min(MAIN_PAGE_SIZE, remaining);
+        btn.style.display = 'inline-flex';
+        btn.disabled = Boolean(state.isLoadingMore);
+        btn.textContent = state.isLoadingMore ? 'Loading...' : `Load ${nextBatch} More (${remaining} left)`;
+    } else {
+        btn.style.display = 'none';
+    }
+}
+
+function escapeOptionHtml(val) {
+    return String(val)
+        .replace(/&/g, '&amp;')
+        .replace(/</g, '&lt;')
+        .replace(/>/g, '&gt;')
+        .replace(/"/g, '&quot;');
+}
+
+function updateClientFilterUI(clientItems) {
     if (!ui.clientFilter) return;
     const selectedClient = ui.clientFilter.value;
-    const clients = [...new Set(allSessions.map(s => s.client_name).filter(Boolean))].sort();
+    const rawClients = (clientItems || []).map(item => typeof item === 'string' ? item : item?.client_name);
+    const clients = [...new Set(rawClients.filter(Boolean))].sort();
     const clientsKey = clients.join('|');
 
     if (state.lastClientsKey === clientsKey) {
@@ -189,7 +273,8 @@ function updateClientFilterUI(allSessions) {
 
     let filterHtml = '<option value="">All Devices / Clients</option>';
     clients.forEach(c => {
-        filterHtml += `<option value="${c}" ${c === selectedClient ? 'selected' : ''}>📱 ${c}</option>`;
+        const safe = escapeOptionHtml(c);
+        filterHtml += `<option value="${safe}" ${c === selectedClient ? 'selected' : ''}>📱 ${safe}</option>`;
     });
     ui.clientFilter.innerHTML = filterHtml;
     ui.clientFilter.value = selectedClient;
@@ -199,16 +284,27 @@ function renderSessionsList() {
     const allSessions = state.dashboardSessions;
     const filterVal = ui.clientFilter ? ui.clientFilter.value : '';
     const sessions = filterVal ? allSessions.filter(s => s.client_name === filterVal) : allSessions;
+    const total = state.totalSessions || sessions.length;
 
     if (ui.sessionCount) {
-        ui.sessionCount.textContent = `${sessions.length} recording${sessions.length !== 1 ? 's' : ''}`;
+        ui.sessionCount.textContent = total > sessions.length
+            ? `Showing ${sessions.length} of ${total} recordings`
+            : `${sessions.length} recording${sessions.length !== 1 ? 's' : ''}`;
     }
+
+    const scrollEl = document.getElementById('main-session-scroll');
+    const prevScrollTop = scrollEl ? scrollEl.scrollTop : 0;
 
     if (sessions.length === 0) {
         ui.sessionList.innerHTML = '<li class="empty-state">No audio recordings found.</li>';
     } else {
         ui.sessionList.innerHTML = generateSessionsHtml(sessions);
     }
+
+    if (scrollEl && prevScrollTop > 0) {
+        scrollEl.scrollTop = prevScrollTop;
+    }
+    updateMainPaginationUI();
 }
 
 function generateSessionsHtml(sessionsArray) {
@@ -323,10 +419,26 @@ function playSessionAudio(sessionId, clientName, dateStr) {
             enableWorker: true,
             lowLatencyMode: true
         });
+        let mainManifestRetries = 0;
+        let mainMediaRecoveries = 0;
         mainHls.loadSource(liveUrl);
         mainHls.attachMedia(ui.audioPlayer);
         mainHls.on(Hls.Events.MANIFEST_PARSED, () => {
+            mainManifestRetries = 0;
             ui.audioPlayer.play().catch(e => console.log('Auto-play prevented:', e));
+        });
+        mainHls.on(Hls.Events.ERROR, (_event, data) => {
+            if (!data?.fatal || !mainHls) return;
+            if (data.type === Hls.ErrorTypes.NETWORK_ERROR && mainManifestRetries < 3) {
+                mainManifestRetries++;
+                setTimeout(() => mainHls?.loadSource(liveUrl), 1200);
+            } else if (data.type === Hls.ErrorTypes.MEDIA_ERROR && mainMediaRecoveries < 2) {
+                mainMediaRecoveries++;
+                mainHls.recoverMediaError();
+            } else {
+                mainHls.destroy();
+                mainHls = null;
+            }
         });
     } else {
         ui.audioPlayer.src = `/api/v1/broadcasts/${sessionId}/export-channel`;
@@ -432,12 +544,12 @@ document.addEventListener('DOMContentLoaded', () => {
         if (selected.length === 0) return;
         const form = document.createElement('form');
         form.method = 'POST';
-        form.action = '/api/v1/broadcasts/export-batch';
+        form.action = '/api/v1/broadcasts/batch-export-zip';
         form.target = '_blank';
         const input = document.createElement('input');
         input.type = 'hidden';
         input.name = 'session_ids';
-        input.value = JSON.stringify(selected);
+        input.value = selected.join(',');
         form.appendChild(input);
         const fmt = document.createElement('input');
         fmt.type = 'hidden';

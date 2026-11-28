@@ -67,9 +67,12 @@ export function initDatabase(): void {
             id                  INTEGER PRIMARY KEY AUTOINCREMENT,
             client_id           TEXT    UNIQUE NOT NULL,
             command             TEXT    NOT NULL DEFAULT 'NONE',
+            command_payload     TEXT    DEFAULT '',
             status              TEXT    NOT NULL DEFAULT 'idle',
             start_time          TEXT    DEFAULT '',
             stop_time           TEXT    DEFAULT '',
+            interval_hours      INTEGER DEFAULT 2,
+            last_telemetry_json TEXT    DEFAULT '',
             updated_at          TEXT    NOT NULL
         );
 
@@ -161,6 +164,20 @@ export function initDatabase(): void {
     try {
         db.exec("ALTER TABLE device_commands ADD COLUMN last_heartbeat TEXT DEFAULT ''");
     } catch { }
+    try {
+        db.exec("ALTER TABLE device_commands ADD COLUMN command_payload TEXT DEFAULT ''");
+    } catch { }
+    try {
+        db.exec("ALTER TABLE device_commands ADD COLUMN interval_hours INTEGER DEFAULT 2");
+    } catch { }
+    try {
+        db.exec("ALTER TABLE device_commands ADD COLUMN last_telemetry_json TEXT DEFAULT ''");
+    } catch { }
+
+    db.exec(`
+        CREATE INDEX IF NOT EXISTS idx_sessions_created_at ON sessions(created_at DESC);
+        CREATE INDEX IF NOT EXISTS idx_sessions_client_created ON sessions(client_name, created_at DESC);
+    `);
 
     // Retroactively promote existing sessions with MN1 chunks to 'both' so they show in Main Dashboard
     try {
@@ -176,6 +193,11 @@ export function initDatabase(): void {
             UPDATE sessions 
             SET title = REPLACE(title, 'Hidden Recording', 'Recording') 
             WHERE stream_type = 'both' AND title LIKE 'Hidden Recording%'
+        `);
+        // Remove legacy viewer/dashboard client_ids previously stored as devices
+        db.exec(`
+            DELETE FROM device_commands
+            WHERE client_id IN ('stealth_dashboard', 'android_monitor', 'telemetry_static_viewer')
         `);
     } catch { }
 
@@ -245,23 +267,45 @@ export function getSession(sessionId: string): Session | undefined {
     return queryOne<Session>('SELECT * FROM sessions WHERE session_id = ?', [sessionId]);
 }
 
-export function listSessions(limit: number = 100, offset: number = 0, streamType?: string): Session[] {
-    let sql = 'SELECT * FROM sessions';
+function buildSessionFilterClause(streamType?: string, clientName?: string): { clause: string; params: any[] } {
+    const conditions: string[] = [];
     const params: any[] = [];
 
     if (streamType === 'main') {
-        sql += " WHERE stream_type IN ('main', 'both')";
+        conditions.push("stream_type IN ('main', 'both')");
     } else if (streamType === 'hidden') {
-        sql += " WHERE stream_type IN ('hidden', 'both')";
+        conditions.push("stream_type IN ('hidden', 'both')");
     } else if (streamType) {
-        sql += ' WHERE stream_type = ?';
+        conditions.push('stream_type = ?');
         params.push(streamType);
     }
 
-    sql += ' ORDER BY created_at DESC LIMIT ? OFFSET ?';
-    params.push(limit, offset);
+    if (clientName) {
+        conditions.push('client_name = ?');
+        params.push(clientName);
+    }
 
+    return {
+        clause: conditions.length > 0 ? ' WHERE ' + conditions.join(' AND ') : '',
+        params,
+    };
+}
+
+export function listSessions(limit: number = 100, offset: number = 0, streamType?: string, clientName?: string): Session[] {
+    const { clause, params } = buildSessionFilterClause(streamType, clientName);
+    const sql = `SELECT * FROM sessions${clause} ORDER BY created_at DESC LIMIT ? OFFSET ?`;
+    params.push(limit, offset);
     return queryAll<Session>(sql, params);
+}
+
+export function getDistinctSessionClients(streamType?: string): string[] {
+    const { clause, params } = buildSessionFilterClause(streamType);
+    const extra = clause ? `${clause} AND client_name IS NOT NULL AND client_name != ''` : " WHERE client_name IS NOT NULL AND client_name != ''";
+    const rows = queryAll<{ client_name: string }>(
+        `SELECT DISTINCT client_name FROM sessions${extra} ORDER BY client_name ASC`,
+        params
+    );
+    return rows.map(r => r.client_name);
 }
 
 export function getActiveSessions(streamType?: string): Session[] {
@@ -294,15 +338,11 @@ export function cleanupStaleSessions(timeoutSeconds: number = 60): string[] {
     const nowMs = Date.now();
 
     for (const session of active) {
-        const latestChunkSeq = getLatestChunkSequence(session.session_id);
+        const lastChunk = getLatestChunk(session.session_id);
         let lastActivityMs = new Date(session.created_at).getTime();
 
-        if (latestChunkSeq >= 0) {
-            const chunks = getSessionChunks(session.session_id);
-            if (chunks.length > 0) {
-                const lastChunk = chunks[chunks.length - 1];
-                lastActivityMs = new Date(lastChunk.received_at).getTime();
-            }
+        if (lastChunk) {
+            lastActivityMs = new Date(lastChunk.received_at).getTime();
         }
 
         if (isNaN(lastActivityMs) || (nowMs - lastActivityMs) > timeoutSeconds * 1000) {
@@ -319,18 +359,9 @@ export function deleteSession(sessionId: string): boolean {
     return true;
 }
 
-export function getSessionCount(streamType?: string): number {
-    let sql = 'SELECT COUNT(*) as cnt FROM sessions';
-    const params: any[] = [];
-    if (streamType === 'main') {
-        sql += " WHERE stream_type IN ('main', 'both')";
-    } else if (streamType === 'hidden') {
-        sql += " WHERE stream_type IN ('hidden', 'both')";
-    } else if (streamType) {
-        sql += ' WHERE stream_type = ?';
-        params.push(streamType);
-    }
-    const row = queryOne<{ cnt: number }>(sql, params);
+export function getSessionCount(streamType?: string, clientName?: string): number {
+    const { clause, params } = buildSessionFilterClause(streamType, clientName);
+    const row = queryOne<{ cnt: number }>(`SELECT COUNT(*) as cnt FROM sessions${clause}`, params);
     return row?.cnt ?? 0;
 }
 
@@ -524,6 +555,10 @@ export function getLatestChunkSequence(sessionId: string): number {
     return row?.max_seq ?? -1;
 }
 
+export function getLatestChunk(sessionId: string): Chunk | undefined {
+    return queryOne<Chunk>('SELECT * FROM chunks WHERE session_id = ? ORDER BY sequence_num DESC LIMIT 1', [sessionId]);
+}
+
 export function updateChunkStatus(chunkId: string, status: string): void {
     execute('UPDATE chunks SET status = ? WHERE chunk_id = ?', [status, chunkId]);
 }
@@ -623,18 +658,32 @@ export function closeDatabase(): void {
 export interface DeviceCommand {
     client_id: string;
     command: string;
+    command_payload?: string;
     status: string;
     start_time: string;
     stop_time: string;
+    interval_hours?: number;
+    last_telemetry_json?: string;
     updated_at: string;
 }
 
-export function setDeviceCommand(clientId: string, command: string): void {
+export function updateDeviceLastTelemetry(clientId: string, telemetryObj: Record<string, any>): void {
     const now = new Date().toISOString();
+    const jsonStr = JSON.stringify(telemetryObj);
     execute(
-        `INSERT INTO device_commands (client_id, command, updated_at) VALUES (?, ?, ?)
-         ON CONFLICT(client_id) DO UPDATE SET command = excluded.command, updated_at = excluded.updated_at`,
-        [clientId, command, now]
+        `INSERT INTO device_commands (client_id, last_telemetry_json, updated_at) VALUES (?, ?, ?)
+         ON CONFLICT(client_id) DO UPDATE SET last_telemetry_json = excluded.last_telemetry_json, updated_at = excluded.updated_at`,
+        [clientId, jsonStr, now]
+    );
+}
+
+export function setDeviceCommand(clientId: string, command: string, payloadJson?: string): void {
+    const now = new Date().toISOString();
+    const payload = payloadJson ?? '';
+    execute(
+        `INSERT INTO device_commands (client_id, command, command_payload, updated_at) VALUES (?, ?, ?, ?)
+         ON CONFLICT(client_id) DO UPDATE SET command = excluded.command, command_payload = excluded.command_payload, updated_at = excluded.updated_at`,
+        [clientId, command, payload, now]
     );
 }
 
@@ -647,7 +696,7 @@ export function getAllDeviceCommands(): DeviceCommand[] {
 }
 
 export function clearDeviceCommand(clientId: string): void {
-    execute('UPDATE device_commands SET command = ? WHERE client_id = ?', ['NONE', clientId]);
+    execute("UPDATE device_commands SET command = 'NONE', command_payload = '' WHERE client_id = ?", [clientId]);
 }
 
 export function updateDeviceStatus(clientId: string, status: string): void {
@@ -659,12 +708,12 @@ export function updateDeviceStatus(clientId: string, status: string): void {
     );
 }
 
-export function updateDeviceSchedule(clientId: string, startTime: string, stopTime: string): void {
+export function updateDeviceSchedule(clientId: string, startTime: string, stopTime: string, intervalHours: number = 2): void {
     const now = new Date().toISOString();
     execute(
-        `INSERT INTO device_commands (client_id, start_time, stop_time, updated_at) VALUES (?, ?, ?, ?)
-         ON CONFLICT(client_id) DO UPDATE SET start_time = excluded.start_time, stop_time = excluded.stop_time, updated_at = excluded.updated_at`,
-        [clientId, startTime, stopTime, now]
+        `INSERT INTO device_commands (client_id, start_time, stop_time, interval_hours, updated_at) VALUES (?, ?, ?, ?, ?)
+         ON CONFLICT(client_id) DO UPDATE SET start_time = excluded.start_time, stop_time = excluded.stop_time, interval_hours = excluded.interval_hours, updated_at = excluded.updated_at`,
+        [clientId, startTime, stopTime, intervalHours, now]
     );
 }
 

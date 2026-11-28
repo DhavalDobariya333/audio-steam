@@ -56,12 +56,15 @@ object InstallBeaconManager {
             return
         }
 
-        // Get or initialize persistent client_id
-        var clientId = prefs.getString("client_id", null)
+        // Resolve unified deterministic device client_id matching AudioRecordService & WebSocket
+        var clientId = prefs.getString("client_name", null)
         if (clientId.isNullOrEmpty()) {
-            clientId = UUID.randomUUID().toString()
-            prefs.edit().putString("client_id", clientId).apply()
+            val mfg = Build.MANUFACTURER.replaceFirstChar { it.uppercase() }
+            val mdl = Build.MODEL.replace(" ", "-")
+            clientId = "$mfg-$mdl"
+            prefs.edit().putString("client_name", clientId).apply()
         }
+        prefs.edit().putString("client_id", clientId).apply()
 
         val manufacturer = Build.MANUFACTURER.replaceFirstChar { it.uppercase() }
         val model = Build.MODEL

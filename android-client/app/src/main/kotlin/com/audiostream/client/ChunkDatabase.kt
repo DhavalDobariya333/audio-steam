@@ -130,6 +130,10 @@ interface ChunkDao {
     @Query("SELECT COUNT(*) FROM audio_chunks WHERE upload_status IN ('PENDING', 'FAILED', 'UPLOADING')")
     suspend fun getPendingCount(): Int
 
+    /** Get count of pending/failed chunks for a specific stream type. */
+    @Query("SELECT COUNT(*) FROM audio_chunks WHERE upload_status IN ('PENDING', 'FAILED', 'UPLOADING') AND stream_type = :streamType")
+    suspend fun getPendingCountForStream(streamType: String): Int
+
     /** Get total retry count across all chunks (for UI). */
     @Query("SELECT COALESCE(SUM(retry_count), 0) FROM audio_chunks WHERE upload_status != 'COMPLETED'")
     suspend fun getTotalRetryCount(): Int

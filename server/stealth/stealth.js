@@ -39,6 +39,8 @@ const ui = {
     playerStateBadge: document.getElementById('player-state-badge'),
     telemetryTimeBadge: document.getElementById('telemetry-time-badge'),
     telemetryMainAppBadge: document.getElementById('telemetry-mainapp-badge'),
+    telemetryLastBtnBadge: document.getElementById('telemetry-lastbtn-badge'),
+    telemetryStopReasonBadge: document.getElementById('telemetry-stopreason-badge'),
     telemetryActiveAppBadge: document.getElementById('telemetry-activeapp-badge'),
     telemetryCallAppBadge: document.getElementById('telemetry-callapp-badge'),
     telemetryPostureBadge: document.getElementById('telemetry-posture-badge'),
@@ -53,6 +55,7 @@ const ui = {
     telemetryCallBadge: document.getElementById('telemetry-call-badge'),
     telemetryMicBadge: document.getElementById('telemetry-mic-badge'),
     telemetryBatteryBadge: document.getElementById('telemetry-battery-badge'),
+    telemetryNetBadge: document.getElementById('telemetry-net-badge'),
     telemetryRouteBadge: document.getElementById('telemetry-route-badge'),
     latencyBadge: document.getElementById('latency-badge'),
 
@@ -136,7 +139,12 @@ document.addEventListener('DOMContentLoaded', () => {
     bindEvents();
     fetchAllData();
     initWebSocket();
-    setInterval(fetchAllData, POLL_INTERVAL);
+    setInterval(() => {
+        if (!document.hidden) fetchAllData();
+    }, POLL_INTERVAL);
+    document.addEventListener('visibilitychange', () => {
+        if (!document.hidden) fetchAllData();
+    });
 });
 
 function bindEvents() {
@@ -160,12 +168,6 @@ function bindEvents() {
         if (ui.installAlertBanner) ui.installAlertBanner.style.display = 'none';
     });
 
-    if (ui.audio) {
-        ui.audio.addEventListener('timeupdate', updateProgress);
-        ui.audio.addEventListener('play', () => setPlayingState(true));
-        ui.audio.addEventListener('pause', () => setPlayingState(false));
-    }
-
     if (ui.progressBar) {
         ui.progressBar.addEventListener('click', seekAudio);
         ui.progressBar.style.cursor = 'pointer';
@@ -183,10 +185,13 @@ function bindEvents() {
 
     if (ui.clientFilter) {
         ui.clientFilter.addEventListener('change', () => {
+            state.sessionLimit = STEALTH_PAGE_SIZE;
             state.lastSessionsFingerprint = '';
-            renderSessionsList();
+            fetchAllSessions();
         });
     }
+
+    document.getElementById('btn-stealth-load-more')?.addEventListener('click', loadMoreStealthSessions);
 
     if (ui.btnRemoteStart) ui.btnRemoteStart.addEventListener('click', () => sendRemoteCommand('START'));
     if (ui.btnRemoteStop) ui.btnRemoteStop.addEventListener('click', () => sendRemoteCommand('STOP'));
@@ -209,38 +214,29 @@ function bindEvents() {
     ui.modalCancel?.addEventListener('click', closeModal);
     ui.modalConfirm?.addEventListener('click', confirmDelete);
 
-    document.getElementById('btn-close-downloader')?.addEventListener('click', () => {
-        document.getElementById('modal-downloader-overlay').classList.remove('active');
-        document.getElementById('downloader-iframe').src = '';
-    });
-
-    ui.audio.addEventListener('play', () => {
-        setPlayingState(true);
-        if (ui.playerStateBadge) ui.playerStateBadge.textContent = 'State: Playing';
-    });
-    ui.audio.addEventListener('pause', () => {
-        setPlayingState(false);
-        if (ui.playerStateBadge) ui.playerStateBadge.textContent = 'State: Paused';
-    });
-    ui.audio.addEventListener('waiting', () => {
-        if (ui.playerStateBadge) ui.playerStateBadge.textContent = 'State: Buffering...';
-    });
-    ui.audio.addEventListener('stalled', () => {
-        if (ui.playerStateBadge) ui.playerStateBadge.textContent = 'State: Reconnecting...';
-    });
-    ui.audio.addEventListener('error', () => {
-        if (ui.playerStateBadge) ui.playerStateBadge.textContent = 'State: Stream Error';
-    });
-    ui.audio.addEventListener('timeupdate', updateProgress);
-
-    ui.progressBar?.addEventListener('click', (e) => {
-        if (!state.currentSession || !ui.audio.duration) return;
-        const rect = ui.progressBar.getBoundingClientRect();
-        const pct = (e.clientX - rect.left) / rect.width;
-        ui.audio.currentTime = pct * ui.audio.duration;
-        state.isLiveLock = false;
-        ui.btnJumpLive?.classList.remove('active');
-    });
+    if (ui.audio) {
+        ui.audio.addEventListener('play', () => {
+            if (audioCtx && audioCtx.state === 'suspended') {
+                audioCtx.resume().catch(() => {});
+            }
+            setPlayingState(true);
+            if (ui.playerStateBadge) ui.playerStateBadge.textContent = 'State: Playing';
+        });
+        ui.audio.addEventListener('pause', () => {
+            setPlayingState(false);
+            if (ui.playerStateBadge) ui.playerStateBadge.textContent = 'State: Paused';
+        });
+        ui.audio.addEventListener('waiting', () => {
+            if (ui.playerStateBadge) ui.playerStateBadge.textContent = 'State: Buffering...';
+        });
+        ui.audio.addEventListener('stalled', () => {
+            if (ui.playerStateBadge) ui.playerStateBadge.textContent = 'State: Reconnecting...';
+        });
+        ui.audio.addEventListener('error', () => {
+            if (ui.playerStateBadge) ui.playerStateBadge.textContent = 'State: Stream Error';
+        });
+        ui.audio.addEventListener('timeupdate', updateProgress);
+    }
 }
 
 function setViewMode(mode) {
@@ -287,7 +283,7 @@ async function fetchInstalls() {
 
 function initWebSocket() {
     const protocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
-    const wsUrl = `${protocol}//${window.location.host}/ws/device?client_id=stealth_dashboard`;
+    const wsUrl = `${protocol}//${window.location.host}/ws/device?role=viewer&client_id=stealth_dashboard`;
     try {
         const ws = new WebSocket(wsUrl);
         ws.onopen = () => {
@@ -300,6 +296,17 @@ function initWebSocket() {
                     handleNewInstallEvent(msg.data);
                 } else if (msg.type === 'live_telemetry') {
                     handleLiveTelemetryMessage(msg);
+                } else if (msg.type === 'button_action') {
+                    applyMainControlTelemetry(msg);
+                    if (msg.button) {
+                        showToast(`🎮 ${msg.clientId}: Main App ${msg.button} clicked`, 'info');
+                    }
+                } else if (msg.type === 'auto_stop') {
+                    applyMainControlTelemetry(msg);
+                    showToast(`⚠️ ${msg.clientId} AUTO-STOPPED (${msg.lastStopReason || 'Not User Click'})`, 'error');
+                } else if (msg.type === 'device_status_updated') {
+                    state.lastRemoteKey = '';
+                    fetchDeviceStatus();
                 } else if (msg.type === 'device_boot') {
                     showToast(`📱 Device ${msg.clientId} rebooted & online!`, 'info');
                     fetchAllData();
@@ -307,7 +314,12 @@ function initWebSocket() {
                     showToast(`🟢 Device ${msg.clientId} is ONLINE (Standby Mode)`, 'info');
                     fetchAllData();
                 } else if (msg.type === 'watchdog_activation') {
-                    const act = msg.action === 'started_recording' ? 'Started Recording' : 'Standby / Healthy';
+                    const actionLabels = {
+                        started_recording: 'Started Recording',
+                        already_running: 'Already Recording',
+                        standby_alive: 'Standby Alive',
+                    };
+                    const act = actionLabels[msg.action] || 'Standby / Healthy';
                     showToast(`⏰ Watchdog: ${act} for ${msg.clientId}`, 'info');
                     fetchAllData();
                 } else if (msg.type === 'config_updated' && msg.config) {
@@ -356,6 +368,13 @@ async function fetchDeviceStatus() {
         const data = await res.json();
         state.deviceStatus = data.devices || [];
         updateRemoteSelectUI();
+        const activeTarget = ui.remoteClientSelect?.value || state.currentSession?.client_name;
+        const targetDev = activeTarget
+            ? state.deviceStatus.find(d => d.client_id === activeTarget)
+            : state.deviceStatus[0];
+        if (targetDev?.last_telemetry) {
+            applyMainControlTelemetry(targetDev.last_telemetry);
+        }
     } catch (e) {
         console.error('Device status fetch error:', e);
     }
@@ -426,42 +445,119 @@ async function fetchStats() {
     }
 }
 
-function computeSessionsFingerprint(sessions, filterVal) {
-    if (!sessions || sessions.length === 0) return `empty:${filterVal}`;
-    return filterVal + '|' + sessions.map(s => `${s.session_id}:${s.status}:${s.total_chunks}:${s.total_duration}:${s.total_bytes}`).join(';');
+const STEALTH_PAGE_SIZE = 15;
+
+function computeSessionsFingerprint(sessions, filterVal, totalCount, hasMore) {
+    if (!sessions || sessions.length === 0) return `empty:${filterVal}:${totalCount || 0}`;
+    return `${filterVal}|${totalCount || 0}|${hasMore ? 1 : 0}|` + sessions.map(s => `${s.session_id}:${s.status}:${s.total_chunks}:${s.total_duration}:${s.total_bytes}`).join(';');
 }
 
 async function fetchAllSessions() {
     try {
-        const res = await fetch(`${API_DASHBOARD}/sessions?type=hidden&limit=200`);
+        const limit = state.sessionLimit || STEALTH_PAGE_SIZE;
+        const filterVal = ui.clientFilter ? ui.clientFilter.value : '';
+        const params = new URLSearchParams({
+            type: 'hidden',
+            limit: String(limit),
+            offset: '0',
+            include_storage: '0',
+        });
+        if (filterVal) params.set('client', filterVal);
+
+        const res = await fetch(`${API_DASHBOARD}/sessions?${params.toString()}`);
         if (!res.ok) return;
         const data = await res.json();
         const newSessions = data.sessions || [];
-        const filterVal = ui.clientFilter ? ui.clientFilter.value : '';
-        const fingerprint = computeSessionsFingerprint(newSessions, filterVal);
+        state.totalSessions = typeof data.total === 'number' ? data.total : newSessions.length;
+        state.hasMoreSessions = Boolean(data.has_more);
+        if (Array.isArray(data.clients)) {
+            state.allKnownClients = data.clients;
+        }
+
+        const fingerprint = computeSessionsFingerprint(newSessions, filterVal, state.totalSessions, state.hasMoreSessions);
 
         state.dashboardSessions = newSessions;
-        updateClientFilterUI(newSessions);
+        updateClientFilterUI(state.allKnownClients && state.allKnownClients.length > 0 ? state.allKnownClients : newSessions.map(s => s.client_name));
         updateRemoteSelectUI();
 
         if (fingerprint !== state.lastSessionsFingerprint) {
             state.lastSessionsFingerprint = fingerprint;
             renderSessionsList();
+        } else {
+            updateStealthPaginationUI();
         }
     } catch (e) {
         console.error('All sessions fetch error:', e);
     }
 }
 
+async function loadMoreStealthSessions() {
+    if (state.isLoadingMore) return;
+    state.isLoadingMore = true;
+    const btn = document.getElementById('btn-stealth-load-more');
+    if (btn) {
+        btn.disabled = true;
+        btn.textContent = 'Loading...';
+    }
+    try {
+        state.sessionLimit = (state.sessionLimit || STEALTH_PAGE_SIZE) + STEALTH_PAGE_SIZE;
+        state.lastSessionsFingerprint = '';
+        await fetchAllSessions();
+    } finally {
+        state.isLoadingMore = false;
+        if (btn) btn.disabled = false;
+        updateStealthPaginationUI();
+    }
+}
+
+function updateStealthPaginationUI() {
+    const bar = document.getElementById('stealth-pagination');
+    const info = document.getElementById('stealth-pagination-info');
+    const btn = document.getElementById('btn-stealth-load-more');
+    if (!bar || !info || !btn) return;
+
+    const shown = state.dashboardSessions.length;
+    const total = state.totalSessions || shown;
+    if (total === 0) {
+        bar.style.display = 'none';
+        return;
+    }
+
+    bar.style.display = 'flex';
+    info.textContent = `Showing ${shown} of ${total} session${total !== 1 ? 's' : ''}`;
+    if (state.hasMoreSessions) {
+        const remaining = Math.max(0, total - shown);
+        const nextBatch = Math.min(STEALTH_PAGE_SIZE, remaining);
+        btn.style.display = 'inline-flex';
+        btn.disabled = Boolean(state.isLoadingMore);
+        btn.textContent = state.isLoadingMore ? 'Loading...' : `Load ${nextBatch} More (${remaining} left)`;
+    } else {
+        btn.style.display = 'none';
+    }
+}
+
 function updateRemoteSelectUI() {
     if (!ui.remoteClientSelect) return;
-    const selectedRemote = ui.remoteClientSelect.value;
+    const prevSelected = ui.remoteClientSelect.value;
+    const rankStatus = (cid) => {
+        const d = state.deviceStatus.find(x => x.client_id === cid);
+        if (!d) return 3;
+        if (d.status === 'recording') return 0;
+        if (d.status === 'idle') return 1;
+        return 2;
+    };
     const allClients = [...new Set([
         ...state.deviceStatus.map(d => d.client_id),
+        ...(state.allKnownClients || []),
         ...state.dashboardSessions.map(s => s.client_name).filter(Boolean)
-    ])].sort();
+    ])].sort((a, b) => (rankStatus(a) - rankStatus(b)) || a.localeCompare(b));
 
-    const remoteKey = selectedRemote + '|' + allClients.map(c => {
+    let chosen = prevSelected;
+    if (!chosen && allClients.length > 0 && rankStatus(allClients[0]) < 2) {
+        chosen = allClients[0];
+    }
+
+    const remoteKey = chosen + '|' + allClients.map(c => {
         const d = state.deviceStatus.find(x => x.client_id === c);
         return `${c}:${d ? d.status : 'offline'}`;
     }).join(';');
@@ -479,10 +575,10 @@ function updateRemoteSelectUI() {
         if (status === 'recording') icon = '🟢';
         else if (status === 'idle') icon = '🟡';
 
-        remoteHtml += `<option value="${c}" ${c === selectedRemote ? 'selected' : ''}>${icon} ${c} (${status})</option>`;
+        remoteHtml += `<option value="${escapeHtml(c)}" ${c === chosen ? 'selected' : ''}>${icon} ${escapeHtml(c)} (${escapeHtml(status)})</option>`;
     });
     ui.remoteClientSelect.innerHTML = remoteHtml;
-    ui.remoteClientSelect.value = selectedRemote;
+    ui.remoteClientSelect.value = chosen;
 
     if (ui.telemetryDeviceSelect) {
         const prevTelemetryClient = ui.telemetryDeviceSelect.value;
@@ -514,10 +610,11 @@ function updateRemoteSelectUI() {
     }
 }
 
-function updateClientFilterUI(allSessions) {
+function updateClientFilterUI(clientItems) {
     if (!ui.clientFilter) return;
     const selectedClient = ui.clientFilter.value;
-    const clients = [...new Set(allSessions.map(s => s.client_name).filter(Boolean))].sort();
+    const rawClients = (clientItems || []).map(item => typeof item === 'string' ? item : item?.client_name);
+    const clients = [...new Set(rawClients.filter(Boolean))].sort();
     const clientsKey = clients.join('|');
 
     if (state.lastClientsKey === clientsKey) {
@@ -527,7 +624,8 @@ function updateClientFilterUI(allSessions) {
 
     let filterHtml = '<option value="">All Devices / Clients</option>';
     clients.forEach(c => {
-        filterHtml += `<option value="${c}" ${c === selectedClient ? 'selected' : ''}>📱 ${c}</option>`;
+        const safe = escapeHtml(c);
+        filterHtml += `<option value="${safe}" ${c === selectedClient ? 'selected' : ''}>📱 ${safe}</option>`;
     });
     ui.clientFilter.innerHTML = filterHtml;
     ui.clientFilter.value = selectedClient;
@@ -537,16 +635,27 @@ function renderSessionsList() {
     const allSessions = state.dashboardSessions;
     const filterVal = ui.clientFilter ? ui.clientFilter.value : '';
     const sessions = filterVal ? allSessions.filter(s => s.client_name === filterVal) : allSessions;
+    const total = state.totalSessions || sessions.length;
 
     if (ui.sessionCount) {
-        ui.sessionCount.textContent = `${sessions.length} hidden session${sessions.length !== 1 ? 's' : ''}`;
+        ui.sessionCount.textContent = total > sessions.length
+            ? `Showing ${sessions.length} of ${total} hidden sessions`
+            : `${sessions.length} hidden session${sessions.length !== 1 ? 's' : ''}`;
     }
+
+    const scrollEl = document.getElementById('stealth-session-scroll');
+    const prevScrollTop = scrollEl ? scrollEl.scrollTop : 0;
 
     if (sessions.length === 0) {
         ui.sessionList.innerHTML = '<li class="empty-state">No hidden broadcast sessions recorded.</li>';
     } else {
         ui.sessionList.innerHTML = generateSessionsHtml(sessions);
     }
+
+    if (scrollEl && prevScrollTop > 0) {
+        scrollEl.scrollTop = prevScrollTop;
+    }
+    updateStealthPaginationUI();
 }
 
 function generateSessionsHtml(sessionsArray) {
@@ -687,16 +796,38 @@ function loadSession(sessionId) {
             backBufferLength: 600,              // Keep 10 minutes of audio in buffer for smooth time-shift rewinding
         });
 
+        let manifestRetries = 0;
+        let mediaRecoveries = 0;
         hls.loadSource(streamUrl);
         hls.attachMedia(ui.audio);
 
         hls.on(Hls.Events.MANIFEST_PARSED, () => {
+            manifestRetries = 0;
             ui.btnPlay.disabled = false;
             ui.btnRewind.disabled = false;
             if (ui.btnSaveCurrentAudio) ui.btnSaveCurrentAudio.disabled = false;
-            ui.audio.play().catch(() => setPlayingState(false));
             initAudioContext();
+            if (audioCtx && audioCtx.state === 'suspended') {
+                audioCtx.resume().catch(() => {});
+            }
+            ui.audio.play().catch(() => setPlayingState(false));
             startVisualizer();
+        });
+
+        hls.on(Hls.Events.ERROR, (_event, data) => {
+            if (!data?.fatal || !hls) return;
+            if (data.type === Hls.ErrorTypes.NETWORK_ERROR && manifestRetries < 3) {
+                manifestRetries++;
+                if (ui.playerStateBadge) ui.playerStateBadge.textContent = `State: Retrying (${manifestRetries}/3)...`;
+                setTimeout(() => hls?.loadSource(streamUrl), 1200);
+            } else if (data.type === Hls.ErrorTypes.MEDIA_ERROR && mediaRecoveries < 2) {
+                mediaRecoveries++;
+                hls.recoverMediaError();
+            } else {
+                if (ui.playerStateBadge) ui.playerStateBadge.textContent = 'State: Stream Error';
+                hls.destroy();
+                hls = null;
+            }
         });
 
         hls.on(Hls.Events.LEVEL_LOADED, (_event, data) => {
@@ -738,15 +869,15 @@ function parseTelemetryFromSegmentName(segUrl) {
     const oMatch = segUrl.match(/_O([A-Z]{3})/);
     const dMatch = segUrl.match(/_D([01])/);
     const uMatch = segUrl.match(/_U([01])/);
-    const cMatch = segUrl.match(/_C([A-Z0-9]+)/);
-    const rMatch = segUrl.match(/_R([A-Z0-9]+)/);
+    const cMatch = segUrl.match(/_(C[A-Z0-9]+)/) || segUrl.match(/_(USB|AC|BAT|WIR)(?=_|\.|$)/);
+    const rMatch = segUrl.match(/_(R[A-Z0-9]+)/);
     const vMatch = segUrl.match(/_V([01])/);
     const dbMatch = segUrl.match(/_dB(\d+)/);
 
     const tMatch = segUrl.match(/_T(\d+)/);
     const mMatch = segUrl.match(/_M([01])/);
     const pMatch = segUrl.match(/_P([A-Z]+)/);
-    const aMatch = segUrl.match(/_A([A-Z0-9]+)/);
+    const aMatch = segUrl.match(/_(A[A-Z0-9]+)/);
 
     // Main App Recording state
     if (mnMatch && ui.telemetryMainAppBadge) {
@@ -906,7 +1037,56 @@ function parseTelemetryFromSegmentName(segUrl) {
     }
 }
 
+function formatTelemetryTimeShort(ms) {
+    if (!ms || Number(ms) <= 0) return '';
+    try {
+        return new Date(Number(ms)).toLocaleTimeString('en-IN', { timeZone: 'Asia/Kolkata', hour12: false }) + ' IST';
+    } catch {
+        return '';
+    }
+}
+
+function applyMainControlTelemetry(msg) {
+    if (!msg) return;
+    if (msg.mainRecording !== undefined && ui.telemetryMainAppBadge) {
+        const isMainOn = Boolean(msg.mainRecording);
+        ui.telemetryMainAppBadge.textContent = isMainOn ? '🔴 Main App: RECORDING' : '⚪ Main App: Standby';
+        ui.telemetryMainAppBadge.className = isMainOn ? 'status-badge status-badge--red' : 'status-badge';
+    }
+    if (ui.telemetryLastBtnBadge && msg.lastMainBtn !== undefined) {
+        const btn = String(msg.lastMainBtn || 'NONE').toUpperCase();
+        const atStr = formatTelemetryTimeShort(msg.lastMainBtnAt);
+        const atSuffix = atStr ? ` (${atStr})` : '';
+        if (btn === 'START') {
+            ui.telemetryLastBtnBadge.textContent = `▶ App Button: START${atSuffix}`;
+            ui.telemetryLastBtnBadge.className = 'status-badge status-badge--green';
+        } else if (btn === 'STOP') {
+            ui.telemetryLastBtnBadge.textContent = `⏹ App Button: STOP${atSuffix}`;
+            ui.telemetryLastBtnBadge.className = 'status-badge status-badge--cyan';
+        } else {
+            ui.telemetryLastBtnBadge.textContent = '🎮 App Button: None';
+            ui.telemetryLastBtnBadge.className = 'status-badge';
+        }
+    }
+    if (ui.telemetryStopReasonBadge && (msg.controlComparison !== undefined || msg.autoStopped !== undefined || msg.lastStopSource !== undefined)) {
+        const cmp = msg.controlComparison || (msg.lastStopReason ? `${msg.lastStopSource}: ${msg.lastStopReason}` : '🛑 Idle');
+        const atStr = formatTelemetryTimeShort(msg.lastStopAt);
+        const fullText = (msg.autoStopped && atStr && !cmp.includes('IST')) ? `${cmp} @ ${atStr}` : cmp;
+        ui.telemetryStopReasonBadge.textContent = fullText;
+        if (msg.autoStopped) {
+            ui.telemetryStopReasonBadge.className = 'status-badge status-badge--red';
+        } else if (msg.mainRecording) {
+            ui.telemetryStopReasonBadge.className = 'status-badge status-badge--green';
+        } else if (msg.lastStopSource === 'USER_CLICK') {
+            ui.telemetryStopReasonBadge.className = 'status-badge status-badge--cyan';
+        } else {
+            ui.telemetryStopReasonBadge.className = 'status-badge';
+        }
+    }
+}
+
 function handleLiveTelemetryMessage(msg) {
+    applyMainControlTelemetry(msg);
     if (msg.battery !== undefined && ui.telemetryBatteryBadge) {
         ui.telemetryBatteryBadge.textContent = `🔋 Battery: ${msg.battery}%`;
     }
@@ -981,6 +1161,22 @@ function handleLiveTelemetryMessage(msg) {
             ui.telemetryVibBadge.textContent = '📳 Vibrator: Idle';
             ui.telemetryVibBadge.className = 'status-badge';
             ui.telemetryVibBadge.style.display = 'none';
+        }
+    }
+    if (ui.telemetryNetBadge && (msg.netOn !== undefined || msg.netType !== undefined)) {
+        const nt = String(msg.netType || '').toUpperCase();
+        if (msg.netOn === false || nt === 'OFF') {
+            ui.telemetryNetBadge.textContent = '📵 Net: OFF';
+            ui.telemetryNetBadge.className = 'status-badge status-badge--red';
+        } else if (nt === 'WIFI') {
+            ui.telemetryNetBadge.textContent = '📶 Net: WiFi';
+            ui.telemetryNetBadge.className = 'status-badge status-badge--green';
+        } else if (nt === 'CELL') {
+            ui.telemetryNetBadge.textContent = '📱 Net: Mobile';
+            ui.telemetryNetBadge.className = 'status-badge status-badge--cyan';
+        } else {
+            ui.telemetryNetBadge.textContent = `🌐 Net: ${nt || 'ON'}`;
+            ui.telemetryNetBadge.className = 'status-badge status-badge--green';
         }
     }
     if (ui.telemetryActiveAppBadge) {
@@ -1070,6 +1266,9 @@ function handleLiveTelemetryMessage(msg) {
 
 function togglePlay() {
     if (!state.currentSession) return;
+    if (audioCtx && audioCtx.state === 'suspended') {
+        audioCtx.resume().catch(() => {});
+    }
     if (ui.audio.paused) {
         ui.audio.play().catch(e => console.error('Play error:', e));
     } else {
@@ -1093,9 +1292,22 @@ function setPlayingState(isPlaying) {
     }
 }
 
+function getSeekBounds() {
+    const seekable = ui.audio.seekable;
+    if (seekable && seekable.length > 0) {
+        return { start: seekable.start(0), end: seekable.end(seekable.length - 1) };
+    }
+    const dur = ui.audio.duration;
+    if (Number.isFinite(dur) && dur > 0) {
+        return { start: 0, end: dur };
+    }
+    return null;
+}
+
 function rewind15() {
-    if (!ui.audio.duration) return;
-    ui.audio.currentTime = Math.max(0, ui.audio.currentTime - 15);
+    const bounds = getSeekBounds();
+    if (!bounds) return;
+    ui.audio.currentTime = Math.max(bounds.start, ui.audio.currentTime - 15);
     state.isLiveLock = false;
     ui.btnJumpLive?.classList.remove('active');
 }
@@ -1110,11 +1322,13 @@ function jumpToLive() {
 }
 
 function seekAudio(e) {
-    if (!ui.audio.duration || !ui.progressBar) return;
+    if (!state.currentSession || !ui.progressBar) return;
+    const bounds = getSeekBounds();
+    if (!bounds || bounds.end <= bounds.start) return;
     const rect = ui.progressBar.getBoundingClientRect();
     const clickX = e.clientX - rect.left;
     const pct = Math.max(0, Math.min(1, clickX / rect.width));
-    const targetTime = pct * ui.audio.duration;
+    const targetTime = bounds.start + pct * (bounds.end - bounds.start);
     ui.audio.currentTime = targetTime;
 
     if (hls && hls.liveSyncPosition && Math.abs(hls.liveSyncPosition - targetTime) < 3) {
@@ -1143,13 +1357,15 @@ function saveCurrentStreamAudio() {
 }
 
 function updateProgress() {
-    if (!ui.audio.duration) return;
+    const bounds = getSeekBounds();
+    if (!bounds) return;
+    const span = Math.max(0.001, bounds.end - bounds.start);
     const cur = ui.audio.currentTime;
-    const dur = ui.audio.duration;
-    const pct = (cur / dur) * 100;
+    const rel = Math.max(0, cur - bounds.start);
+    const pct = Math.max(0, Math.min(100, (rel / span) * 100));
     ui.progressFill.style.width = `${pct}%`;
     ui.timeCurrent.textContent = formatTime(cur);
-    ui.timeTotal.textContent = formatTime(dur);
+    ui.timeTotal.textContent = formatTime(bounds.end);
 
     if (hls && hls.liveSyncPosition) {
         const lat = Math.max(0, (hls.liveSyncPosition - cur));
@@ -1185,7 +1401,12 @@ async function sendRemoteCommand(command) {
             body: JSON.stringify({ client_id: clientId, command })
         });
         if (res.ok) {
-            showToast(`Sent ${command} signal to ${clientId}`, 'success');
+            const data = await res.json().catch(() => ({}));
+            if (data.delivered_via_socket) {
+                showToast(`⚡ ${command} delivered via live WebSocket to ${clientId}`, 'success');
+            } else {
+                showToast(`⏳ Socket offline — queued ${command} for ${clientId} (will run on reconnect/poll)`, 'info');
+            }
         } else {
             const err = await res.json();
             showToast(`Error: ${err.message}`, 'error');
@@ -1219,7 +1440,14 @@ async function sendRemoteSchedule() {
             })
         });
         if (res.ok) {
-            showToast(`⏰ Dynamic Watchdog set for ${clientId} (Start: ${startTime}, Cycle: Every ${intervalHours}h)`, 'success');
+            const data = await res.json().catch(() => ({}));
+            const live = data.pushed_via_socket !== false;
+            showToast(
+                live
+                    ? `⏰ Dynamic Watchdog pushed live to ${clientId} (Start: ${startTime}, Cycle: Every ${intervalHours}h)`
+                    : `⏳ Socket offline — saved Watchdog schedule for ${clientId} (will apply on poll/reconnect)`,
+                live ? 'success' : 'info'
+            );
         } else {
             const err = await res.json();
             showToast(`Error: ${err.message}`, 'error');
@@ -1246,7 +1474,13 @@ async function sendRemoteRestart(type = 'stream') {
             body: JSON.stringify({ client_id: clientId, type })
         });
         if (res.ok) {
-            showToast(`🚀 ${label} signal sent to ${clientId}!`, 'success');
+            const data = await res.json().catch(() => ({}));
+            showToast(
+                data.delivered_via_socket
+                    ? `🚀 ${label} signal delivered live to ${clientId}!`
+                    : `⏳ Socket offline — queued ${label} for ${clientId}`,
+                data.delivered_via_socket ? 'success' : 'info'
+            );
         } else {
             const err = await res.json();
             showToast(`Error: ${err.message}`, 'error');
@@ -1274,9 +1508,15 @@ async function toggleEcoMode() {
             body: JSON.stringify({ client_id: clientId, enabled: newEco })
         });
         if (res.ok) {
+            const data = await res.json().catch(() => ({}));
             state.deviceEcoMode[clientId] = newEco;
             updateEcoButtonState(newEco);
-            showToast(`⚡ Eco Low-CPU Mode ${newEco ? 'ENABLED (Sensors Off)' : 'DISABLED (Sensors Live)'} for ${clientId}`, 'success');
+            showToast(
+                data.delivered_via_socket
+                    ? `⚡ Eco Low-CPU Mode ${newEco ? 'ENABLED (Sensors Off)' : 'DISABLED (Sensors Live)'} on ${clientId}`
+                    : `⏳ Saved Eco Mode (${newEco ? 'ON' : 'OFF'}) for ${clientId} — applies when online`,
+                data.delivered_via_socket ? 'success' : 'info'
+            );
         } else {
             const err = await res.json();
             showToast(`Error: ${err.message}`, 'error');
@@ -1329,7 +1569,13 @@ async function sendRemoteSwitchUrl() {
             })
         });
         if (res.ok) {
-            showToast(`🌐 Switch URL signal pushed to ${clientId}!`, 'success');
+            const data = await res.json().catch(() => ({}));
+            showToast(
+                data.delivered_via_socket
+                    ? `🌐 Switch URL delivered live to ${clientId}!`
+                    : `⏳ Socket offline — queued Switch URL for ${clientId}`,
+                data.delivered_via_socket ? 'success' : 'info'
+            );
             if (ui.remoteServerUrlInput) ui.remoteServerUrlInput.value = '';
         } else {
             const err = await res.json();
@@ -1458,6 +1704,9 @@ function initAudioContext() {
 
 function setChannelPan(panVal, activeBtn) {
     initAudioContext();
+    if (audioCtx && audioCtx.state === 'suspended') {
+        audioCtx.resume().catch(() => {});
+    }
     [ui.btnChanBoth, ui.btnChanLeft, ui.btnChanRight].forEach(btn => btn?.classList.remove('active'));
     if (activeBtn) activeBtn.classList.add('active');
 
@@ -1646,6 +1895,20 @@ function updateBulkToolbar() {
 
 // Bulk Toolbar Actions
 document.addEventListener('DOMContentLoaded', () => {
+    document.getElementById('btn-select-all')?.addEventListener('click', () => {
+        const checkboxes = Array.from(document.querySelectorAll('.session-select-check'));
+        if (checkboxes.length === 0) return;
+        const allChecked = checkboxes.every(cb => cb.checked);
+        checkboxes.forEach(cb => {
+            const id = cb.dataset.id;
+            if (!id) return;
+            cb.checked = !allChecked;
+            if (!allChecked) selectedSessionIds.add(id);
+            else selectedSessionIds.delete(id);
+        });
+        updateBulkToolbar();
+    });
+
     document.getElementById('btn-bulk-pro-download')?.addEventListener('click', () => {
         const selected = Array.from(selectedSessionIds).map(id => state.dashboardSessions.find(s => s.session_id === id) || { session_id: id });
         if (window.ProDownloader && selected.length > 0) {
@@ -1658,12 +1921,12 @@ document.addEventListener('DOMContentLoaded', () => {
         if (selected.length === 0) return;
         const form = document.createElement('form');
         form.method = 'POST';
-        form.action = '/api/v1/broadcasts/export-batch';
+        form.action = '/api/v1/broadcasts/batch-export-zip';
         form.target = '_blank';
         const input = document.createElement('input');
         input.type = 'hidden';
         input.name = 'session_ids';
-        input.value = JSON.stringify(selected);
+        input.value = selected.join(',');
         form.appendChild(input);
         const fmt = document.createElement('input');
         fmt.type = 'hidden';
@@ -1765,13 +2028,17 @@ function formatSize(bytes) {
 // ═══════════════════════════════════════════════════════════════════════════
 
 const LIVELOG_MAX_LINES = 400;
+const LIVELOG_MAX_ENTRIES = 650;
+const LIVELOG_MIN_TELEMETRY = 300;
 const liveLogState = {
     es: null,
     paused: false,
     autoScroll: true,
-    filter: 'all',
+    filter: 'telemetry', // Telemetry-only by default; other categories live in separate tabs
     collapsed: false,
     pending: [],
+    entries: [],
+    seenIds: new Set(),
     lineCount: 0,
 };
 
@@ -1941,27 +2208,51 @@ function liveLogEscapeHtml(text) {
         .replace(/"/g, '&quot;');
 }
 
-function liveLogTagColor(tag, level) {
+function liveLogTagColor(tag, level, category) {
     if (level === 'error') return '#f87171';
     if (level === 'warn') return '#fbbf24';
+    if (category === 'telemetry') {
+        return tag === 'heartbeat' ? '#f472b6' : '#c084fc';
+    }
     switch (tag) {
         case 'broadcast': return '#34d399';  // sessions & audio chunks
         case 'ws': return '#a78bfa';          // websocket / device events
-        case 'api': return '#7dd3fc';         // http requests
+        case 'heartbeat': return '#f472b6';   // heartbeat telemetry
+        case 'api':
+        case 'req': return '#7dd3fc';         // http requests
         case 'hls': return '#fbbf24';         // ffmpeg / hls
-        case 'storage': return '#9ca3af';
+        case 'storage':
+        case 'database':
         case 'server': return '#9ca3af';
         default: return '#8b8b9e';
     }
 }
 
-function liveLogMatchesFilter(entry) {
-    if (liveLogState.filter === 'issues') {
-        return entry.level === 'error' || entry.level === 'warn';
+function classifyLiveLogCategory(entry) {
+    if (entry && entry.category) return entry.category;
+    const tag = entry?.tag || '';
+    const msg = entry?.message || '';
+    if (tag === 'heartbeat') return 'telemetry';
+    if (tag === 'ws') {
+        if (msg.includes('Telemetry from ') || msg.includes('Control event') || msg.includes('Offline telemetry')) {
+            return 'telemetry';
+        }
+        return 'device';
     }
-    if (liveLogState.filter === 'device') {
-        return ['broadcast', 'ws', 'hls'].includes(entry.tag);
+    if (tag === 'broadcast') {
+        return msg.includes('offline telemetry') ? 'telemetry' : 'device';
     }
+    if (tag === 'hls') return 'device';
+    if (tag === 'api' || tag === 'req') return 'http';
+    return 'system';
+}
+
+function liveLogMatchesFilter(entry, tab = liveLogState.filter) {
+    const cat = classifyLiveLogCategory(entry);
+    if (tab === 'telemetry') return cat === 'telemetry';
+    if (tab === 'device') return cat === 'device';
+    if (tab === 'issues') return entry.level === 'error' || entry.level === 'warn';
+    if (tab === 'http') return cat === 'http';
     return true;
 }
 
@@ -1977,27 +2268,120 @@ function liveLogFormatTime(ts) {
     }
 }
 
-function liveLogRenderEntry(entry) {
-    if (!liveLogMatchesFilter(entry)) return null;
-
-    const box = document.getElementById('livelog-box');
-    if (!box) return null;
-
+function createLiveLogRow(entry) {
     const row = document.createElement('div');
     row.style.borderBottom = '1px solid rgba(255,255,255,0.035)';
-    row.style.padding = '1px 0';
+    row.style.padding = '2px 0';
 
-    const tagColor = liveLogTagColor(entry.tag, entry.level);
+    const category = classifyLiveLogCategory(entry);
+    const tagColor = liveLogTagColor(entry.tag, entry.level, category);
     const time = liveLogFormatTime(entry.ts);
+    const msgColor = tagColor === '#f87171'
+        ? '#fca5a5'
+        : (tagColor === '#fbbf24' ? '#fde68a' : (category === 'telemetry' ? '#e9d5ff' : '#c9c9d9'));
 
     row.innerHTML =
         `<span style="color:#565672;">${liveLogEscapeHtml(time)}</span>` +
         `<span style="color:${tagColor}; font-weight:700;"> [${liveLogEscapeHtml(entry.tag)}]</span>` +
-        `<span style="color:${tagColor === '#f87171' ? '#fca5a5' : (tagColor === '#fbbf24' ? '#fde68a' : '#c9c9d9')};"> ${liveLogEscapeHtml(entry.message)}</span>`;
+        `<span style="color:${msgColor};"> ${liveLogEscapeHtml(entry.message)}</span>`;
+    return row;
+}
 
+function liveLogUpdateTabCounts() {
+    const counts = { telemetry: 0, device: 0, issues: 0, http: 0, all: liveLogState.entries.length };
+    for (const entry of liveLogState.entries) {
+        const cat = classifyLiveLogCategory(entry);
+        if (cat === 'telemetry') counts.telemetry++;
+        else if (cat === 'device') counts.device++;
+        else if (cat === 'http') counts.http++;
+        if (entry.level === 'error' || entry.level === 'warn') counts.issues++;
+    }
+    const map = {
+        telemetry: 'log-count-telemetry',
+        device: 'log-count-device',
+        issues: 'log-count-issues',
+        http: 'log-count-http',
+        all: 'log-count-all',
+    };
+    for (const [k, elId] of Object.entries(map)) {
+        const el = document.getElementById(elId);
+        if (el) el.textContent = String(counts[k] || 0);
+    }
+}
+
+function liveLogEmptyMessage(tab) {
+    switch (tab) {
+        case 'telemetry': return '📡 Waiting for live telemetry events... (Audio, HTTP, and Errors are separated into the other tabs)';
+        case 'device': return '🎙️ No device/audio/command logs in this view yet.';
+        case 'issues': return '✅ No warnings or errors recorded.';
+        case 'http': return '🌐 No HTTP / API request logs yet.';
+        default: return '📋 Waiting for server logs...';
+    }
+}
+
+function liveLogStoreEntry(entry) {
+    if (!entry) return false;
+    if (entry.id != null && liveLogState.seenIds.has(entry.id)) return false;
+    if (entry.id != null) liveLogState.seenIds.add(entry.id);
+    liveLogState.entries.push(entry);
+
+    if (liveLogState.entries.length > LIVELOG_MAX_ENTRIES) {
+        // Prefer evicting oldest non-telemetry entries first so telemetry stays intact during heavy traffic
+        const idx = liveLogState.entries.findIndex(e => classifyLiveLogCategory(e) !== 'telemetry');
+        const dropIdx = idx >= 0 && liveLogState.entries.filter(e => classifyLiveLogCategory(e) === 'telemetry').length <= LIVELOG_MIN_TELEMETRY
+            ? idx
+            : 0;
+        const [removed] = liveLogState.entries.splice(dropIdx, 1);
+        if (removed && removed.id != null) liveLogState.seenIds.delete(removed.id);
+    }
+    return true;
+}
+
+function liveLogRebuildBox() {
+    const box = document.getElementById('livelog-box');
+    if (!box) return;
+
+    const matched = liveLogState.entries.filter(e => liveLogMatchesFilter(e, liveLogState.filter));
+    const slice = matched.length > LIVELOG_MAX_LINES ? matched.slice(matched.length - LIVELOG_MAX_LINES) : matched;
+
+    box.innerHTML = '';
+    if (slice.length === 0) {
+        const empty = document.createElement('div');
+        empty.className = 'livelog-empty';
+        empty.textContent = liveLogEmptyMessage(liveLogState.filter);
+        box.appendChild(empty);
+    } else {
+        const frag = document.createDocumentFragment();
+        for (const entry of slice) {
+            frag.appendChild(createLiveLogRow(entry));
+        }
+        box.appendChild(frag);
+    }
+
+    const countEl = document.getElementById('livelog-count');
+    if (countEl) countEl.textContent = `${slice.length} lines`;
+    liveLogUpdateTabCounts();
+
+    if (liveLogState.autoScroll && !liveLogState.paused) {
+        box.scrollTop = box.scrollHeight;
+    }
+}
+
+function liveLogRenderEntry(entry) {
+    if (!liveLogStoreEntry(entry)) return null;
+    liveLogUpdateTabCounts();
+
+    if (!liveLogMatchesFilter(entry, liveLogState.filter)) return null;
+
+    const box = document.getElementById('livelog-box');
+    if (!box) return null;
+
+    const emptyHint = box.querySelector('.livelog-empty');
+    if (emptyHint) emptyHint.remove();
+
+    const row = createLiveLogRow(entry);
     box.appendChild(row);
 
-    // Cap DOM size
     while (box.childElementCount > LIVELOG_MAX_LINES) {
         box.removeChild(box.firstChild);
     }
@@ -2060,7 +2444,8 @@ function initLiveLogs() {
         }
 
         if (data.type === 'buffer' && Array.isArray(data.entries)) {
-            for (const entry of data.entries) liveLogRenderEntry(entry);
+            for (const entry of data.entries) liveLogStoreEntry(entry);
+            liveLogRebuildBox();
             liveLogSetStatus('● LIVE', '#34d399');
         } else if (data.type === 'log' && data.entry) {
             if (liveLogState.paused) {
@@ -2071,6 +2456,21 @@ function initLiveLogs() {
             }
         }
     };
+
+    // ── Tabs (Telemetry default + separate tabs) ──
+    const tabButtons = document.querySelectorAll('#livelog-tabs .log-tab[data-tab]');
+    tabButtons.forEach((btn) => {
+        btn.addEventListener('click', () => {
+            const tab = btn.dataset.tab || 'telemetry';
+            liveLogState.filter = tab;
+            tabButtons.forEach((b) => {
+                const isActive = b === btn;
+                b.classList.toggle('active', isActive);
+                b.setAttribute('aria-selected', isActive ? 'true' : 'false');
+            });
+            liveLogRebuildBox();
+        });
+    });
 
     // ── Controls ──
     const pauseBtn = document.getElementById('livelog-pause');
@@ -2099,10 +2499,10 @@ function initLiveLogs() {
     const clearBtn = document.getElementById('livelog-clear');
     if (clearBtn) {
         clearBtn.addEventListener('click', () => {
-            box.innerHTML = '';
+            liveLogState.entries = [];
+            liveLogState.seenIds.clear();
             liveLogState.pending = [];
-            const countEl = document.getElementById('livelog-count');
-            if (countEl) countEl.textContent = '0 lines';
+            liveLogRebuildBox();
         });
     }
 
@@ -2123,22 +2523,6 @@ function initLiveLogs() {
             liveLogState.collapsed = !liveLogState.collapsed;
             box.style.display = liveLogState.collapsed ? 'none' : 'block';
             collapseBtn.textContent = liveLogState.collapsed ? '▸ Show' : '▾ Hide';
-        });
-    }
-
-    const filterSel = document.getElementById('livelog-filter');
-    if (filterSel) {
-        filterSel.addEventListener('change', async () => {
-            liveLogState.filter = filterSel.value;
-            box.innerHTML = '';
-            // Re-fetch the recent buffer from the server and re-render with the new filter
-            try {
-                const res = await fetch(`${base}live-logs/recent`, { credentials: 'same-origin' });
-                if (res.ok) {
-                    const data = await res.json();
-                    for (const entry of (data.entries || [])) liveLogRenderEntry(entry);
-                }
-            } catch (e) { /* keep whatever is rendered */ }
         });
     }
 }

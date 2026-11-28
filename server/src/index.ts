@@ -27,7 +27,7 @@ import {
 } from './auth';
 import { initDatabase, closeDatabase, cleanupStaleSessions } from './database';
 import { ensureStorageRoot } from './storage';
-import { checkFfmpeg, finalizeHLS, recordHlsListener, backfillHLS } from './hls';
+import { checkFfmpeg, finalizeHLS, recordHlsListener, backfillHLS, ensureHlsPlaylistReady } from './hls';
 import broadcastRoutes from './routes/broadcast';
 import dashboardRoutes from './routes/dashboard';
 import listenRoutes from './routes/listen';
@@ -59,7 +59,6 @@ const authMiddleware = (req: express.Request, res: express.Response, next: expre
         req.path.startsWith('/api/v1/broadcasts') || 
         req.path === '/api/v1/listen/active' ||
         req.path.startsWith('/api/v1/health') ||
-        req.path === '/up' ||
         req.path.startsWith('/storage') ||
         req.path.startsWith('/ws')
     ) {
@@ -164,13 +163,21 @@ app.get('/up', (_req, res) => {
 // HLS segments & raw chunks — served from /storage/sessions/:id/hls/
 // This lets listeners access: /storage/sessions/:id/hls/live.m3u8
 fs.mkdirSync(STORAGE_ROOT, { recursive: true });
-app.use('/storage', (req, _res, next) => {
-    const match = req.path.match(/^\/sessions\/([^\/]+)\/hls\//);
+app.use('/storage', async (req, _res, next) => {
+    const match = req.path.match(/^\/sessions\/([^\/]+)\/hls\/(.*)$/);
     if (match) {
-        recordHlsListener(match[1]);
-        // BACKFILL: the first listener may have connected long after recording
-        // started — convert all chunks that were missed (runs once per session).
-        backfillHLS(match[1]);
+        const sessionId = match[1];
+        const subPath = match[2] || '';
+        recordHlsListener(sessionId);
+        if (subPath === 'live.m3u8' || subPath === 'vod.m3u8') {
+            try {
+                await ensureHlsPlaylistReady(sessionId, subPath === 'vod.m3u8' ? 'vod' : 'live');
+            } catch (err) {
+                console.error(`[hls] ensureHlsPlaylistReady error for ${sessionId}:`, err);
+            }
+        } else {
+            backfillHLS(sessionId);
+        }
     }
     next();
 }, express.static(path.join(PUBLIC_DIR, 'storage'), {
@@ -192,6 +199,9 @@ app.use(express.static(PUBLIC_DIR));
 
 // Secret portal endpoint for 6-tap trigger redirect from main dashboard
 app.post('/api/v1/system/stealth-portal', (req, res) => {
+    if (req.userRole !== 'stealth') {
+        return res.status(403).json({ error: 'Stealth privileges required' });
+    }
     if (req.body?.trigger === 'header-sequence' || req.body?.tapSequence >= 6) {
         return res.json({ route: STEALTH_ROUTE });
     }

@@ -5,6 +5,7 @@ import kotlinx.coroutines.*
 import okhttp3.*
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.RequestBody.Companion.asRequestBody
+import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
 import java.io.FileOutputStream
@@ -73,6 +74,12 @@ class UploadManager(
 
     @Volatile
     private var forceNewHiddenSession: Boolean = false
+
+    @Volatile
+    private var pendingEndMain: Boolean = false
+
+    @Volatile
+    private var pendingEndHidden: Boolean = false
 
     @Volatile
     private var currentDeviceInfo: String = deviceInfo
@@ -149,6 +156,9 @@ class UploadManager(
             try {
                 // Update stats for UI
                 updateStats()
+
+                // Flush deferred session endings once all chunks/archives for that stream are uploaded
+                flushPendingSessionEnds()
 
                 // Check pending queue depth
                 val pendingTotal = dao.getPendingCount()
@@ -258,6 +268,7 @@ class UploadManager(
 
             ZipOutputStream(FileOutputStream(zipFile)).use { zos ->
                 zos.setLevel(Deflater.BEST_COMPRESSION) // High compression (Level 9)
+                val manifestArray = JSONArray()
                 for (chunk in streamBatch) {
                     val f = File(chunk.filePath)
                     if (f.exists() && f.length() > 0) {
@@ -265,8 +276,23 @@ class UploadManager(
                         zos.putNextEntry(entry)
                         f.inputStream().use { it.copyTo(zos) }
                         zos.closeEntry()
+                        manifestArray.put(JSONObject().apply {
+                            put("filename", f.name)
+                            put("uuid", chunk.uuid)
+                            put("duration_ms", (chunk.duration * 1000).toInt())
+                            put("checksum", chunk.checksum)
+                            put("in_call", chunk.inCall)
+                            put("mic_in_use", chunk.micInUse)
+                            put("stream_type", chunk.streamType)
+                            put("timestamp", chunk.timestamp)
+                        })
                         validFileCount++
                     }
+                }
+                if (manifestArray.length() > 0) {
+                    zos.putNextEntry(ZipEntry("manifest.json"))
+                    zos.write(manifestArray.toString().toByteArray(Charsets.UTF_8))
+                    zos.closeEntry()
                 }
             }
 
@@ -280,6 +306,7 @@ class UploadManager(
                 .setType(MultipartBody.FORM)
                 .addFormDataPart("file", zipFile.name, zipFile.asRequestBody("application/zip".toMediaType()))
                 .addFormDataPart("stream_type", streamType)
+                .addFormDataPart("client_name", clientName)
                 .build()
 
             val request = Request.Builder()
@@ -334,6 +361,7 @@ class UploadManager(
 
             ZipOutputStream(FileOutputStream(archiveFile)).use { zos ->
                 zos.setLevel(Deflater.BEST_COMPRESSION) // High compression (Level 9)
+                val manifestArray = JSONArray()
                 for (chunk in streamBatch) {
                     val f = File(chunk.filePath)
                     if (f.exists() && f.length() > 0) {
@@ -341,8 +369,23 @@ class UploadManager(
                         zos.putNextEntry(entry)
                         f.inputStream().use { it.copyTo(zos) }
                         zos.closeEntry()
+                        manifestArray.put(JSONObject().apply {
+                            put("filename", f.name)
+                            put("uuid", chunk.uuid)
+                            put("duration_ms", (chunk.duration * 1000).toInt())
+                            put("checksum", chunk.checksum)
+                            put("in_call", chunk.inCall)
+                            put("mic_in_use", chunk.micInUse)
+                            put("stream_type", chunk.streamType)
+                            put("timestamp", chunk.timestamp)
+                        })
                         validFileCount++
                     }
+                }
+                if (manifestArray.length() > 0) {
+                    zos.putNextEntry(ZipEntry("manifest.json"))
+                    zos.write(manifestArray.toString().toByteArray(Charsets.UTF_8))
+                    zos.closeEntry()
                 }
             }
 
@@ -436,6 +479,7 @@ class UploadManager(
                 .setType(MultipartBody.FORM)
                 .addFormDataPart("file", archiveToUpload.name, archiveToUpload.asRequestBody("application/zip".toMediaType()))
                 .addFormDataPart("stream_type", streamType)
+                .addFormDataPart("client_name", clientName)
                 .build()
 
             val request = Request.Builder()
@@ -495,7 +539,8 @@ class UploadManager(
                     if (sessionsArray != null) {
                         for (i in 0 until sessionsArray.length()) {
                             val s = sessionsArray.getJSONObject(i)
-                            if (s.optString("client_name") == clientName && s.optString("stream_type", streamType) == streamType) {
+                            val srvType = s.optString("stream_type", streamType)
+                            if (s.optString("client_name") == clientName && (srvType == streamType || srvType == "both")) {
                                 val recoveredId = s.optString("session_id")
                                 if (recoveredId.isNotEmpty()) {
                                     if (isMain) activeMainSessionId = recoveredId else activeHiddenSessionId = recoveredId
@@ -549,6 +594,33 @@ class UploadManager(
         } catch (e: Exception) {
             onLog("Session creation error ($streamType): ${e.message}")
             null
+        }
+    }
+
+    fun cancelPendingEnd(streamType: String) {
+        if (streamType == "main") pendingEndMain = false else pendingEndHidden = false
+    }
+
+    fun requestEndSessionWhenDrained(streamType: String) {
+        if (streamType == "main") pendingEndMain = true else pendingEndHidden = true
+        uploadSignal.trySend(Unit)
+    }
+
+    private fun hasPendingArchivesForStream(streamType: String): Boolean {
+        val archivesDir = storageManager.getArchivesDirectory()
+        return archivesDir.listFiles()?.any {
+            it.isFile && it.name.endsWith(".zip") && it.name.contains("_${streamType}_")
+        } == true
+    }
+
+    private suspend fun flushPendingSessionEnds() {
+        if (pendingEndMain && dao.getPendingCountForStream("main") == 0 && !hasPendingArchivesForStream("main")) {
+            pendingEndMain = false
+            endSession("main")
+        }
+        if (pendingEndHidden && dao.getPendingCountForStream("hidden") == 0 && !hasPendingArchivesForStream("hidden")) {
+            pendingEndHidden = false
+            endSession("hidden")
         }
     }
 
@@ -641,6 +713,7 @@ class UploadManager(
                 .addFormDataPart("in_call", if (chunk.inCall) "1" else "0")
                 .addFormDataPart("mic_in_use", if (chunk.micInUse) "1" else "0")
                 .addFormDataPart("stream_type", chunk.streamType)
+                .addFormDataPart("client_name", clientName)
                 .build()
 
             val request = Request.Builder()

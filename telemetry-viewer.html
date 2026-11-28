@@ -1,0 +1,1635 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
+    <title>Offline &amp; Uploaded Telemetry Viewer</title>
+    <link rel="icon" href="data:image/svg+xml,<svg xmlns=%22http://www.w3.org/2000/svg%22 viewBox=%220 0 100 100%22><text y=%22.9em%22 font-size=%2290%22>📡</text></svg>">
+    <style>
+        :root {
+            --bg: #07070e;
+            --surface: #11121e;
+            --surface-2: #171928;
+            --surface-3: #0b0c14;
+            --border: rgba(255, 255, 255, 0.1);
+            --border-accent: rgba(124, 92, 252, 0.4);
+            --text: #f3f4f6;
+            --muted: #9ca3af;
+            --accent: #7c5cfc;
+            --accent-soft: rgba(124, 92, 252, 0.16);
+            --green: #10b981;
+            --green-soft: rgba(16, 185, 129, 0.16);
+            --cyan: #06b6d4;
+            --yellow: #f59e0b;
+            --red: #ef4444;
+            --mono: "SF Mono", "Cascadia Mono", Consolas, Menlo, monospace;
+            --sans: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Inter, sans-serif;
+        }
+        * { box-sizing: border-box; }
+        body {
+            margin: 0;
+            background:
+                radial-gradient(circle at 12% 8%, rgba(124, 92, 252, 0.14), transparent 36%),
+                radial-gradient(circle at 88% 12%, rgba(16, 185, 129, 0.09), transparent 34%),
+                var(--bg);
+            color: var(--text);
+            font-family: var(--sans);
+            line-height: 1.45;
+            min-height: 100vh;
+            padding: 16px;
+        }
+        .container { max-width: 1320px; margin: 0 auto; display: flex; flex-direction: column; gap: 14px; }
+        .card {
+            background: var(--surface);
+            border: 1px solid var(--border);
+            border-radius: 14px;
+            padding: 16px 18px;
+            box-shadow: 0 12px 32px rgba(0, 0, 0, 0.35);
+        }
+        .header {
+            display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap;
+        }
+        .brand { display: flex; align-items: center; gap: 12px; }
+        .brand-icon {
+            width: 42px; height: 42px; border-radius: 11px;
+            background: linear-gradient(135deg, rgba(124,92,252,0.3), rgba(16,185,129,0.22));
+            border: 1px solid var(--border-accent);
+            display: grid; place-items: center; font-size: 21px;
+        }
+        h1 { margin: 0; font-size: 1.15rem; font-weight: 700; letter-spacing: -0.01em; }
+        .sub { color: var(--muted); font-size: 0.8rem; margin-top: 2px; }
+        .pill {
+            display: inline-flex; align-items: center; gap: 6px; padding: 5px 11px;
+            border-radius: 999px; font-size: 0.75rem; font-weight: 600;
+            background: rgba(255,255,255,0.06); border: 1px solid var(--border); color: var(--muted);
+        }
+        .pill--ok { background: var(--green-soft); border-color: rgba(16,185,129,0.45); color: #6ee7b7; }
+        .pill--warn { background: rgba(245,158,11,0.16); border-color: rgba(245,158,11,0.45); color: #fcd34d; }
+        .pill--err { background: rgba(239,68,68,0.16); border-color: rgba(239,68,68,0.45); color: #fca5a5; }
+        .pill--purple { background: var(--accent-soft); border-color: var(--border-accent); color: #c4b5fd; }
+
+        .conn-grid {
+            display: grid;
+            grid-template-columns: 2fr 1fr 1.1fr 1fr auto;
+            gap: 10px;
+            align-items: end;
+        }
+        @media (max-width: 960px) { .conn-grid { grid-template-columns: 1fr 1fr; } }
+        @media (max-width: 560px) { .conn-grid { grid-template-columns: 1fr; } }
+
+        label.lbl {
+            display: block; font-size: 0.7rem; font-weight: 600; text-transform: uppercase;
+            letter-spacing: 0.05em; color: var(--muted); margin-bottom: 5px;
+        }
+        input, select {
+            width: 100%; background: var(--surface-3); color: var(--text);
+            border: 1px solid var(--border); border-radius: 8px; padding: 9px 11px;
+            font-size: 0.85rem; outline: none; font-family: var(--sans);
+        }
+        input:focus, select:focus { border-color: var(--accent); box-shadow: 0 0 0 2px rgba(124,92,252,0.2); }
+
+        .btn {
+            display: inline-flex; align-items: center; justify-content: center; gap: 6px;
+            border: 1px solid var(--border); background: rgba(255,255,255,0.06);
+            color: var(--text); border-radius: 8px; padding: 9px 14px;
+            font-size: 0.82rem; font-weight: 600; cursor: pointer; text-decoration: none;
+            transition: background 0.15s, border-color 0.15s, transform 0.1s;
+            white-space: nowrap;
+        }
+        .btn:hover:not(:disabled) { background: rgba(255,255,255,0.12); transform: translateY(-1px); }
+        .btn:disabled { opacity: 0.45; cursor: not-allowed; }
+        .btn--primary { background: var(--accent); border-color: var(--accent); color: #fff; }
+        .btn--primary:hover:not(:disabled) { background: #6b48f5; }
+        .btn--green { background: var(--green-soft); border-color: rgba(16,185,129,0.45); color: #6ee7b7; }
+        .btn--cyan { background: rgba(6,182,212,0.16); border-color: rgba(6,182,212,0.45); color: #67e8f9; }
+        .btn--sm { padding: 5px 10px; font-size: 0.75rem; border-radius: 6px; }
+
+        .conn-footer {
+            display: flex; align-items: center; justify-content: space-between; gap: 10px;
+            flex-wrap: wrap; margin-top: 10px; font-size: 0.78rem; color: var(--muted);
+        }
+        .check-inline { display: inline-flex; align-items: center; gap: 7px; cursor: pointer; user-select: none; }
+        .check-inline input { width: auto; margin: 0; accent-color: var(--accent); }
+
+        .tabs { display: flex; gap: 8px; flex-wrap: wrap; }
+        .tab-btn {
+            padding: 8px 14px; border-radius: 9px; border: 1px solid var(--border);
+            background: var(--surface-2); color: var(--muted); font-size: 0.82rem; font-weight: 600; cursor: pointer;
+        }
+        .tab-btn.active { background: var(--accent-soft); border-color: var(--border-accent); color: #ddd6fe; }
+
+        .split-2 { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; }
+        @media (max-width: 820px) { .split-2 { grid-template-columns: 1fr; } }
+
+        .dropzone {
+            border: 2px dashed rgba(124,92,252,0.45); border-radius: 12px;
+            background: rgba(124,92,252,0.06); padding: 26px 16px; text-align: center;
+            cursor: pointer; transition: border-color 0.2s, background 0.2s;
+        }
+        .dropzone.dragover { border-color: var(--green); background: rgba(16,185,129,0.1); }
+        .dropzone-title { font-weight: 600; font-size: 0.95rem; margin-bottom: 4px; }
+        .dropzone-sub { font-size: 0.78rem; color: var(--muted); }
+
+        .list-box {
+            display: flex; flex-direction: column; gap: 7px; max-height: 290px; overflow-y: auto;
+            margin-top: 10px;
+        }
+        .file-row {
+            display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap;
+            background: var(--surface-3); border: 1px solid var(--border); border-radius: 9px; padding: 8px 11px;
+        }
+        .file-row--active { border-color: var(--accent); background: rgba(124,92,252,0.1); }
+        .file-name { font-family: var(--mono); font-size: 0.8rem; color: #93c5fd; font-weight: 600; word-break: break-all; }
+        .file-meta { font-size: 0.73rem; color: var(--muted); margin-top: 2px; }
+        .btn-group { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+
+        .stats-grid {
+            display: grid; grid-template-columns: repeat(auto-fit, minmax(145px, 1fr)); gap: 10px;
+        }
+        .stat {
+            background: var(--surface-3); border: 1px solid var(--border); border-radius: 10px; padding: 10px 12px;
+        }
+        .stat__val { font-size: 1.1rem; font-weight: 700; color: var(--text); }
+        .stat__lbl { font-size: 0.7rem; color: var(--muted); text-transform: uppercase; letter-spacing: 0.04em; margin-top: 2px; }
+
+        .toolbar {
+            display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap;
+            margin-bottom: 12px;
+        }
+        .filter-pills { display: flex; gap: 6px; flex-wrap: wrap; }
+        .chip {
+            padding: 5px 10px; border-radius: 999px; border: 1px solid var(--border);
+            background: var(--surface-3); color: var(--muted); font-size: 0.75rem; font-weight: 600; cursor: pointer;
+        }
+        .chip.active { background: var(--accent-soft); border-color: var(--border-accent); color: #e9d5ff; }
+
+        .table-wrap {
+            overflow: auto; max-height: 520px; border: 1px solid var(--border); border-radius: 10px;
+            background: var(--surface-3);
+        }
+        table { width: 100%; border-collapse: collapse; font-size: 0.79rem; }
+        thead th {
+            position: sticky; top: 0; background: #141626; color: #c4b5fd;
+            text-align: left; padding: 9px 10px; border-bottom: 1px solid var(--border);
+            font-size: 0.71rem; text-transform: uppercase; letter-spacing: 0.04em; white-space: nowrap;
+        }
+        tbody td { padding: 7px 10px; border-bottom: 1px solid rgba(255,255,255,0.045); white-space: nowrap; }
+        tbody tr:hover { background: rgba(124,92,252,0.08); }
+        .row--call { background: rgba(16,185,129,0.07); }
+        .row--lowbat { background: rgba(239,68,68,0.07); }
+        .row--autostop { background: rgba(239,68,68,0.14); }
+
+        pre.raw-log {
+            margin: 0; padding: 12px; max-height: 520px; overflow: auto;
+            background: #05060b; border: 1px solid var(--border); border-radius: 10px;
+            font-family: var(--mono); font-size: 0.77rem; line-height: 1.55;
+            color: #34d399; white-space: pre-wrap; word-break: break-word;
+        }
+        .empty { padding: 24px; text-align: center; color: var(--muted); font-size: 0.84rem; }
+        .toast {
+            position: fixed; right: 16px; bottom: 16px; z-index: 99;
+            background: #17192b; border: 1px solid var(--border-accent); color: var(--text);
+            padding: 10px 14px; border-radius: 10px; font-size: 0.82rem; font-weight: 500;
+            box-shadow: 0 12px 30px rgba(0,0,0,0.5); max-width: 380px;
+            display: none;
+        }
+        .hidden { display: none !important; }
+    </style>
+</head>
+<body>
+<div class="container">
+
+    <!-- Header -->
+    <div class="card header">
+        <div class="brand">
+            <div class="brand-icon">📡</div>
+            <div>
+                <h1>Telemetry Explorer &amp; Downloader</h1>
+                <div class="sub">Standalone local page — inspect &amp; download offline-stored and server-uploaded telemetry without redeploying</div>
+            </div>
+        </div>
+        <div style="display:flex; gap:8px; align-items:center; flex-wrap:wrap;">
+            <span id="wsPill" class="pill">WS: Disconnected</span>
+            <span id="serverPill" class="pill">Server: Not Connected</span>
+        </div>
+    </div>
+
+    <!-- Server Connection -->
+    <div class="card">
+        <div class="conn-grid">
+            <div>
+                <label class="lbl" for="serverUrl">Server URL</label>
+                <input id="serverUrl" type="url" value="https://audio-steam-server.onrender.com" placeholder="https://your-server.onrender.com">
+            </div>
+            <div>
+                <label class="lbl" for="username">Username</label>
+                <input id="username" type="text" value="admin@789" placeholder="admin@789">
+            </div>
+            <div>
+                <label class="lbl" for="password">Stealth Password</label>
+                <input id="password" type="password" placeholder="Enter stealth password">
+            </div>
+            <div>
+                <label class="lbl" for="stealthRoute">Stealth Route</label>
+                <input id="stealthRoute" type="text" value="/c-ctrl-9842" placeholder="/c-ctrl-9842">
+            </div>
+            <div style="display:flex; gap:8px;">
+                <button id="btnConnect" class="btn btn--primary" type="button">🔌 Connect</button>
+                <button id="btnSyncNow" class="btn btn--green" type="button" title="Request phone to upload current hour + pending offline telemetry now">📤 Sync</button>
+            </div>
+        </div>
+        <div class="conn-footer">
+            <label class="check-inline">
+                <input id="rememberCreds" type="checkbox" checked>
+                <span>Remember connection settings in this browser (localStorage)</span>
+            </label>
+            <div style="display:flex; gap:8px; align-items:center; flex-wrap:wrap;">
+                <button id="btnToggleWs" class="btn btn--sm" type="button">⚡ Connect Live WS</button>
+                <button id="btnForgetCreds" class="btn btn--sm" type="button">🧹 Clear Saved</button>
+            </div>
+        </div>
+    </div>
+
+    <!-- Source Tabs -->
+    <div class="card">
+        <div style="display:flex; align-items:center; justify-content:space-between; gap:10px; flex-wrap:wrap; margin-bottom:12px;">
+            <div class="tabs">
+                <button class="tab-btn active" data-tab="server" type="button">☁️ Server Uploaded Telemetry</button>
+                <button class="tab-btn" data-tab="offline" type="button">📂 Offline Local Files (.txt / .txt.gz)</button>
+                <button class="tab-btn" data-tab="live" type="button">⚡ Live WS Stream (<span id="liveCountBadge">0</span>)</button>
+            </div>
+            <span id="activeSourceBadge" class="pill pill--purple">Source: None loaded</span>
+        </div>
+
+        <!-- TAB 1: SERVER ARCHIVES & SESSIONS -->
+        <div id="tab-server">
+            <div style="display:flex; align-items:center; justify-content:space-between; gap:10px; flex-wrap:wrap; margin-bottom:12px; padding:10px 12px; background:var(--surface-3); border:1px solid var(--border); border-radius:10px;">
+                <div class="sub">Offline black-box logs stored on mobile (`telemetry_YYYY-MM-DD_HH.txt.gz`) and uploaded to the server — view merged `.txt` or download as `.zip`.</div>
+                <div class="btn-group">
+                    <button id="btnViewAllDeviceTxt" class="btn btn--sm btn--primary" type="button">👁️ View All Device .txt</button>
+                    <button id="btnZipAllServerTelemetry" class="btn btn--sm btn--green" type="button">📦 Download ALL Offline .txt (.zip)</button>
+                </div>
+            </div>
+            <div class="split-2">
+                <div>
+                    <div style="display:flex; justify-content:space-between; align-items:end; gap:8px; flex-wrap:wrap;">
+                        <div style="flex:1; min-width:160px;">
+                            <label class="lbl" for="deviceSelect">Device Offline .txt.gz Files (Device + Sessions)</label>
+                            <select id="deviceSelect"><option value="">Connect to load devices...</option></select>
+                        </div>
+                        <button id="btnLoadDeviceFiles" class="btn btn--sm" type="button">🔄 Reload</button>
+                        <button id="btnZipDeviceTelemetry" class="btn btn--sm btn--green" type="button">🗜️ Device .zip</button>
+                    </div>
+                    <div id="deviceFilesList" class="list-box">
+                        <div class="empty">Connect to see all uploaded offline `.txt` / `.txt.gz` telemetry files for this device.</div>
+                    </div>
+                </div>
+
+                <div>
+                    <div style="display:flex; justify-content:space-between; align-items:end; gap:8px; flex-wrap:wrap;">
+                        <div style="flex:1; min-width:160px;">
+                            <label class="lbl" for="sessionSelect">Session Archives &amp; Audio Chunk Fallback</label>
+                            <select id="sessionSelect"><option value="">Connect to load sessions...</option></select>
+                        </div>
+                        <button id="btnLoadChunkTelemetry" class="btn btn--sm btn--cyan" type="button">📦 Chunks Telemetry</button>
+                        <button id="btnZipSessionChunks" class="btn btn--sm" type="button" title="Download uploaded offline audio chunks (.zip) from server">🎵 Chunks .zip</button>
+                    </div>
+                    <div id="sessionFilesList" class="list-box">
+                        <div class="empty">Select a session to inspect its `.txt.gz` file or decode audio chunk telemetry.</div>
+                    </div>
+                </div>
+            </div>
+        </div>
+
+        <!-- TAB 2: OFFLINE LOCAL FILES -->
+        <div id="tab-offline" class="hidden">
+            <div id="dropzone" class="dropzone">
+                <div class="dropzone-title">Drop `.txt`, `.txt.gz`, or `.jsonl` telemetry files here — or click to browse</div>
+                <div class="dropzone-sub">Works 100% offline. Select multiple hourly files to merge and search them in one timeline.</div>
+                <input id="localFileInput" type="file" multiple accept=".txt,.gz,.jsonl,.log" class="hidden">
+            </div>
+            <div id="localFilesList" class="list-box"></div>
+        </div>
+
+        <!-- TAB 3: LIVE WS BUFFER -->
+        <div id="tab-live" class="hidden">
+            <div style="display:flex; align-items:center; justify-content:space-between; gap:10px; flex-wrap:wrap; margin-bottom:10px;">
+                <div class="sub">Incoming WebSocket `live_telemetry` packets are saved locally in this browser so you can inspect or export them anytime.</div>
+                <div class="btn-group">
+                    <button id="btnViewLiveBuffer" class="btn btn--sm btn--primary" type="button">👁️ Load into Viewer</button>
+                    <button id="btnDownloadLiveTxt" class="btn btn--sm btn--green" type="button">⬇️ Export .txt</button>
+                    <button id="btnClearLiveBuffer" class="btn btn--sm" type="button">🗑️ Clear Buffer</button>
+                </div>
+            </div>
+            <div id="liveRecentPreview" class="list-box">
+                <div class="empty">No live WebSocket telemetry captured yet. Click "Connect Live WS" above.</div>
+            </div>
+        </div>
+    </div>
+
+    <!-- Stats Summary -->
+    <div class="stats-grid">
+        <div class="stat"><div class="stat__val" id="stTotal">0</div><div class="stat__lbl">Loaded Entries</div></div>
+        <div class="stat"><div class="stat__val" id="stCalls">0</div><div class="stat__lbl">Active Call Events</div></div>
+        <div class="stat"><div class="stat__val" id="stUnlocks">0</div><div class="stat__lbl">Screen Unlocked</div></div>
+        <div class="stat"><div class="stat__val" id="stMoving">0</div><div class="stat__lbl">Moving Samples</div></div>
+        <div class="stat"><div class="stat__val" id="stBattery">--</div><div class="stat__lbl">Battery Range</div></div>
+        <div class="stat"><div class="stat__val" id="stSpan">--</div><div class="stat__lbl">Time Range (IST)</div></div>
+    </div>
+
+    <!-- Viewer & Export -->
+    <div class="card">
+        <div class="toolbar">
+            <div style="display:flex; gap:8px; align-items:center; flex-wrap:wrap; flex:1; min-width:260px;">
+                <input id="searchInput" type="text" placeholder="Search time, app (WhatsApp/Instagram), battery, posture, DND..." style="max-width:360px;">
+                <div class="filter-pills">
+                    <button class="chip active" data-filter="all" type="button">All</button>
+                    <button class="chip" data-filter="call" type="button">📞 Calls</button>
+                    <button class="chip" data-filter="unlocked" type="button">🔓 Unlocked</button>
+                    <button class="chip" data-filter="moving" type="button">🏃 Moving</button>
+                    <button class="chip" data-filter="charging" type="button">⚡ Charging</button>
+                    <button class="chip" data-filter="lowbat" type="button">🪫 Bat &le;20%</button>
+                    <button class="chip" data-filter="dnd" type="button">🔕 DND</button>
+                    <button class="chip" data-filter="netoff" type="button">📵 Net OFF</button>
+                    <button class="chip" data-filter="autostop" type="button">⚠️ Auto-Stopped</button>
+                </div>
+            </div>
+            <div class="btn-group">
+                <button id="btnModeTable" class="btn btn--sm btn--primary" type="button">📊 Table</button>
+                <button id="btnModeRaw" class="btn btn--sm" type="button">📜 Raw Log</button>
+                <button id="btnCopyRaw" class="btn btn--sm" type="button">📋 Copy</button>
+                <button id="btnExportTxt" class="btn btn--sm btn--green" type="button">⬇️ .txt</button>
+                <button id="btnExportCsv" class="btn btn--sm btn--cyan" type="button">⬇️ .csv</button>
+                <button id="btnExportGz" class="btn btn--sm" type="button">⬇️ .txt.gz</button>
+                <button id="btnExportZip" class="btn btn--sm btn--primary" type="button">🗜️ .zip</button>
+            </div>
+        </div>
+
+        <div id="tableContainer" class="table-wrap">
+            <table>
+                <thead>
+                    <tr>
+                        <th>Time (IST)</th>
+                        <th>Battery &amp; Power</th>
+                        <th>Screen &amp; Lock</th>
+                        <th>Posture &amp; Motion</th>
+                        <th>Call Status</th>
+                        <th>Audio &amp; Ringer</th>
+                        <th>DND</th>
+                        <th>Storage</th>
+                        <th>Network</th>
+                        <th>App Control / Stop</th>
+                    </tr>
+                </thead>
+                <tbody id="telemetryTbody">
+                    <tr><td colspan="10" class="empty">Load a server archive, session chunks, local file, or live WebSocket stream to inspect telemetry.</td></tr>
+                </tbody>
+            </table>
+        </div>
+        <pre id="rawContainer" class="raw-log hidden">No telemetry loaded.</pre>
+    </div>
+
+</div>
+<div id="toast" class="toast"></div>
+
+<script>
+(() => {
+    'use strict';
+
+    const STORAGE_KEY_CFG = 'telemetry_viewer_cfg_v1';
+    const STORAGE_KEY_LIVE = 'telemetry_viewer_live_v1';
+    const MAX_LIVE_ENTRIES = 2000;
+
+    const state = {
+        records: [],
+        filtered: [],
+        activeFilter: 'all',
+        viewMode: 'table',
+        sourceName: 'telemetry',
+        devices: [],
+        sessions: [],
+        liveLines: [],
+        ws: null,
+        wsManualClose: false,
+    };
+
+    const $ = (id) => document.getElementById(id);
+    const el = {
+        serverUrl: $('serverUrl'),
+        username: $('username'),
+        password: $('password'),
+        stealthRoute: $('stealthRoute'),
+        rememberCreds: $('rememberCreds'),
+        btnConnect: $('btnConnect'),
+        btnSyncNow: $('btnSyncNow'),
+        btnToggleWs: $('btnToggleWs'),
+        btnForgetCreds: $('btnForgetCreds'),
+        wsPill: $('wsPill'),
+        serverPill: $('serverPill'),
+        activeSourceBadge: $('activeSourceBadge'),
+        deviceSelect: $('deviceSelect'),
+        sessionSelect: $('sessionSelect'),
+        btnViewAllDeviceTxt: $('btnViewAllDeviceTxt'),
+        btnZipAllServerTelemetry: $('btnZipAllServerTelemetry'),
+        btnLoadDeviceFiles: $('btnLoadDeviceFiles'),
+        btnZipDeviceTelemetry: $('btnZipDeviceTelemetry'),
+        btnLoadChunkTelemetry: $('btnLoadChunkTelemetry'),
+        btnZipSessionChunks: $('btnZipSessionChunks'),
+        deviceFilesList: $('deviceFilesList'),
+        sessionFilesList: $('sessionFilesList'),
+        dropzone: $('dropzone'),
+        localFileInput: $('localFileInput'),
+        localFilesList: $('localFilesList'),
+        liveCountBadge: $('liveCountBadge'),
+        liveRecentPreview: $('liveRecentPreview'),
+        btnViewLiveBuffer: $('btnViewLiveBuffer'),
+        btnDownloadLiveTxt: $('btnDownloadLiveTxt'),
+        btnClearLiveBuffer: $('btnClearLiveBuffer'),
+        searchInput: $('searchInput'),
+        telemetryTbody: $('telemetryTbody'),
+        tableContainer: $('tableContainer'),
+        rawContainer: $('rawContainer'),
+        btnModeTable: $('btnModeTable'),
+        btnModeRaw: $('btnModeRaw'),
+        btnCopyRaw: $('btnCopyRaw'),
+        btnExportTxt: $('btnExportTxt'),
+        btnExportCsv: $('btnExportCsv'),
+        btnExportGz: $('btnExportGz'),
+        btnExportZip: $('btnExportZip'),
+        stTotal: $('stTotal'),
+        stCalls: $('stCalls'),
+        stUnlocks: $('stUnlocks'),
+        stMoving: $('stMoving'),
+        stBattery: $('stBattery'),
+        stSpan: $('stSpan'),
+        toast: $('toast'),
+    };
+
+    function esc(s) {
+        return String(s ?? '')
+            .replace(/&/g, '&amp;')
+            .replace(/</g, '&lt;')
+            .replace(/>/g, '&gt;')
+            .replace(/"/g, '&quot;')
+            .replace(/'/g, '&#39;');
+    }
+
+    let toastTimer = null;
+    function showToast(msg) {
+        el.toast.textContent = msg;
+        el.toast.style.display = 'block';
+        clearTimeout(toastTimer);
+        toastTimer = setTimeout(() => { el.toast.style.display = 'none'; }, 3200);
+    }
+
+    function normalizeBaseUrl() {
+        return (el.serverUrl.value || '').trim().replace(/\/+$/, '');
+    }
+
+    function normalizeStealthRoute() {
+        const r = (el.stealthRoute.value || '/c-ctrl-9842').trim();
+        return (r.startsWith('/') ? r : '/' + r).replace(/\/+$/, '') || '/c-ctrl-9842';
+    }
+
+    function getAuthHeaders() {
+        const u = (el.username.value || '').trim();
+        const p = el.password.value || '';
+        if (!u || !p) return {};
+        const token = btoa(unescape(encodeURIComponent(`${u}:${p}`)));
+        return { Authorization: `Basic ${token}` };
+    }
+
+    function saveConfigIfWanted() {
+        if (!el.rememberCreds.checked) return;
+        try {
+            localStorage.setItem(STORAGE_KEY_CFG, JSON.stringify({
+                serverUrl: el.serverUrl.value.trim(),
+                username: el.username.value.trim(),
+                password: el.password.value,
+                stealthRoute: el.stealthRoute.value.trim(),
+            }));
+        } catch (_) {}
+    }
+
+    function loadSavedConfig() {
+        try {
+            const raw = localStorage.getItem(STORAGE_KEY_CFG);
+            if (raw) {
+                const cfg = JSON.parse(raw);
+                if (cfg.serverUrl) el.serverUrl.value = cfg.serverUrl;
+                if (cfg.username) el.username.value = cfg.username;
+                if (cfg.password) el.password.value = cfg.password;
+                if (cfg.stealthRoute) el.stealthRoute.value = cfg.stealthRoute;
+            }
+        } catch (_) {}
+        try {
+            const liveRaw = localStorage.getItem(STORAGE_KEY_LIVE);
+            if (liveRaw) {
+                const arr = JSON.parse(liveRaw);
+                if (Array.isArray(arr)) state.liveLines = arr;
+            }
+        } catch (_) {}
+        renderLivePreview();
+    }
+
+    // ── GZIP helpers (native browser streams) ───────────────────────────────
+    async function gunzipBuffer(arrayBuffer) {
+        const bytes = new Uint8Array(arrayBuffer);
+        const isGzip = bytes.length >= 2 && bytes[0] === 0x1f && bytes[1] === 0x8b;
+        if (!isGzip) {
+            return new TextDecoder('utf-8').decode(bytes);
+        }
+        if (typeof DecompressionStream === 'undefined') {
+            throw new Error('This browser does not support DecompressionStream("gzip"). Download the .txt.gz file instead.');
+        }
+        const stream = new Blob([bytes]).stream().pipeThrough(new DecompressionStream('gzip'));
+        return await new Response(stream).text();
+    }
+
+    async function gzipText(text) {
+        if (typeof CompressionStream === 'undefined') {
+            throw new Error('This browser does not support CompressionStream("gzip"). Use .txt or .csv export.');
+        }
+        const stream = new Blob([text], { type: 'text/plain;charset=utf-8' }).stream().pipeThrough(new CompressionStream('gzip'));
+        return await new Response(stream).blob();
+    }
+
+    function triggerBlobDownload(blob, filename) {
+        const url = URL.createObjectURL(blob);
+        const a = document.createElement('a');
+        a.href = url;
+        a.download = filename;
+        document.body.appendChild(a);
+        a.click();
+        document.body.removeChild(a);
+        setTimeout(() => URL.revokeObjectURL(url), 1000);
+    }
+
+    // ── Pure-JS PKZIP Builder (0=STORE, 8=DEFLATE via CompressionStream) ────
+    const CRC_TABLE = (() => {
+        const t = new Uint32Array(256);
+        for (let i = 0; i < 256; i++) {
+            let c = i;
+            for (let k = 0; k < 8; k++) c = (c & 1) ? (0xedb88320 ^ (c >>> 1)) : (c >>> 1);
+            t[i] = c >>> 0;
+        }
+        return t;
+    })();
+
+    function crc32Bytes(u8) {
+        let crc = 0xffffffff;
+        for (let i = 0; i < u8.length; i++) {
+            crc = CRC_TABLE[(crc ^ u8[i]) & 0xff] ^ (crc >>> 8);
+        }
+        return (crc ^ 0xffffffff) >>> 0;
+    }
+
+    async function deflateRawIfBeneficial(u8, filename) {
+        if (u8.length < 64 || /\.(gz|zip)$/i.test(filename) || typeof CompressionStream === 'undefined') {
+            return { method: 0, payload: u8 };
+        }
+        try {
+            const stream = new Blob([u8]).stream().pipeThrough(new CompressionStream('deflate-raw'));
+            const comp = new Uint8Array(await new Response(stream).arrayBuffer());
+            if (comp.length < u8.length) {
+                return { method: 8, payload: comp };
+            }
+        } catch (_) {}
+        return { method: 0, payload: u8 };
+    }
+
+    async function buildZipUint8Array(entries) {
+        const enc = new TextEncoder();
+        const now = new Date();
+        const dosTime = ((now.getHours() & 0x1f) << 11) | ((now.getMinutes() & 0x3f) << 5) | ((now.getSeconds() >> 1) & 0x1f);
+        const dosDate = (((Math.max(1980, now.getFullYear()) - 1980) & 0x7f) << 9) | (((now.getMonth() + 1) & 0x0f) << 5) | (now.getDate() & 0x1f);
+
+        const localParts = [];
+        const centralParts = [];
+        let offset = 0;
+        let centralLen = 0;
+
+        for (const item of entries) {
+            const nameBytes = enc.encode(String(item.name));
+            const rawBytes = item.data instanceof Uint8Array
+                ? item.data
+                : (item.data instanceof ArrayBuffer ? new Uint8Array(item.data) : enc.encode(String(item.data || '')));
+            const crc = crc32Bytes(rawBytes);
+            const { method, payload } = await deflateRawIfBeneficial(rawBytes, item.name);
+
+            const lfh = new ArrayBuffer(30 + nameBytes.length);
+            const lv = new DataView(lfh);
+            lv.setUint32(0, 0x04034b50, true);
+            lv.setUint16(4, 20, true);
+            lv.setUint16(6, 0x0800, true); // UTF-8 filename flag
+            lv.setUint16(8, method, true);
+            lv.setUint16(10, dosTime, true);
+            lv.setUint16(12, dosDate, true);
+            lv.setUint32(14, crc, true);
+            lv.setUint32(18, payload.length, true);
+            lv.setUint32(22, rawBytes.length, true);
+            lv.setUint16(26, nameBytes.length, true);
+            lv.setUint16(28, 0, true);
+            new Uint8Array(lfh, 30).set(nameBytes);
+
+            localParts.push(new Uint8Array(lfh), payload);
+
+            const cdh = new ArrayBuffer(46 + nameBytes.length);
+            const cv = new DataView(cdh);
+            cv.setUint32(0, 0x02014b50, true);
+            cv.setUint16(4, 20, true);
+            cv.setUint16(6, 20, true);
+            cv.setUint16(8, 0x0800, true);
+            cv.setUint16(10, method, true);
+            cv.setUint16(12, dosTime, true);
+            cv.setUint16(14, dosDate, true);
+            cv.setUint32(16, crc, true);
+            cv.setUint32(20, payload.length, true);
+            cv.setUint32(24, rawBytes.length, true);
+            cv.setUint16(28, nameBytes.length, true);
+            cv.setUint16(30, 0, true);
+            cv.setUint16(32, 0, true);
+            cv.setUint16(34, 0, true);
+            cv.setUint16(36, 0, true);
+            cv.setUint32(38, 0, true);
+            cv.setUint32(42, offset, true);
+            new Uint8Array(cdh, 46).set(nameBytes);
+
+            centralParts.push(new Uint8Array(cdh));
+            offset += 30 + nameBytes.length + payload.length;
+            centralLen += 46 + nameBytes.length;
+        }
+
+        const eocd = new ArrayBuffer(22);
+        const ev = new DataView(eocd);
+        ev.setUint32(0, 0x06054b50, true);
+        ev.setUint16(4, 0, true);
+        ev.setUint16(6, 0, true);
+        ev.setUint16(8, entries.length, true);
+        ev.setUint16(10, entries.length, true);
+        ev.setUint32(12, centralLen, true);
+        ev.setUint32(16, offset, true);
+        ev.setUint16(20, 0, true);
+
+        const total = offset + centralLen + 22;
+        const out = new Uint8Array(total);
+        let pos = 0;
+        for (const p of localParts) { out.set(p, pos); pos += p.length; }
+        for (const c of centralParts) { out.set(c, pos); pos += c.length; }
+        out.set(new Uint8Array(eocd), pos);
+        return out;
+    }
+
+    // ── Telemetry Parsers ───────────────────────────────────────────────────
+    function parsePipeLine(rawLine) {
+        const line = rawLine.trim();
+        if (!line) return null;
+        const parts = line.split('|').map(s => s.trim());
+        if (parts.length < 4) {
+            return {
+                time: '',
+                batteryText: '',
+                batteryPct: null,
+                isCharging: false,
+                screenText: '',
+                isUnlocked: false,
+                postureText: '',
+                isMoving: false,
+                callText: '',
+                inCall: false,
+                audioText: '',
+                dndText: '',
+                dndOn: false,
+                storageText: '',
+                netText: '',
+                isNetOff: false,
+                ctrlText: '',
+                isAutoStopped: false,
+                raw: line,
+            };
+        }
+        const [time = '', bat = '', scr = '', pos = '', call = '', aud = '', dnd = '', stor = '', net = '', ctrl = ''] = parts;
+        const pctMatch = bat.match(/(-?\d+)%/);
+        const batteryPct = pctMatch ? parseInt(pctMatch[1], 10) : null;
+        const isCharging = /AC|USB|Wireless|⚡|💻|🛜/i.test(bat);
+        const isUnlocked = /🔓|Unlocked/i.test(scr) || (/Screen ON/i.test(scr) && !/Locked/i.test(scr));
+        const isMoving = /Move|Moving|🏃/i.test(pos);
+        const inCall = call && !/Idle/i.test(call);
+        const dndOn = /DND:\s*ON/i.test(dnd);
+        const isNetOff = /Net:\s*OFF|📵/i.test(net);
+        const isAutoStopped = /AUTO[_-]?STOP|Not User Click/i.test(ctrl);
+
+        return {
+            time,
+            batteryText: bat,
+            batteryPct,
+            isCharging,
+            screenText: scr,
+            isUnlocked,
+            postureText: pos,
+            isMoving,
+            callText: call,
+            inCall,
+            audioText: aud,
+            dndText: dnd,
+            dndOn,
+            storageText: stor,
+            netText: net,
+            isNetOff,
+            ctrlText: ctrl,
+            isAutoStopped,
+            raw: line,
+        };
+    }
+
+    function parseChunkRecord(chunk) {
+        const name = String(chunk.filename || chunk.filepath || '');
+        const m = name.match(/_B(-?\d+)_S(-?\d+)(?:_O([A-Z]{3}))?(?:_D([01]))?(?:_U([01]))?(?:_(C[A-Z0-9]+))?(?:_(R[A-Z0-9]+))?(?:_V([01]))?(?:_dB(\d+))?(?:_T(\d+))?(?:_M([01]))?(?:_P([A-Z]+))?(?:_(A[A-Z0-9]+))?(?:_SIL([01]))?/);
+        const dtMatch = name.match(/chunk_(\d{4}-\d{2}-\d{2})_(\d{2})-(\d{2})-(\d{2})/);
+        let timeStr = '';
+        if (dtMatch) {
+            timeStr = `${dtMatch[1]} ${dtMatch[2]}:${dtMatch[3]}:${dtMatch[4]} IST`;
+        } else if (chunk.received_at) {
+            try {
+                timeStr = new Date(chunk.received_at).toLocaleString('en-IN', { timeZone: 'Asia/Kolkata', hour12: false }) + ' IST';
+            } catch (_) {
+                timeStr = chunk.received_at;
+            }
+        }
+        if (!m) {
+            return parsePipeLine(`${timeStr} | -- | -- | -- | ${chunk.in_call ? '📞 Call' : '📞 Idle'} | -- | -- | --`);
+        }
+        const bat = parseInt(m[1], 10);
+        const storMb = parseInt(m[2], 10);
+        const route = m[3] || 'SPK';
+        const screenOn = m[4] === '1';
+        const unlocked = m[5] === '1';
+        const pwr = m[6] || 'CBAT';
+        const ringer = m[7] || 'RN';
+        const speech = m[8] === '1';
+        const db = m[9] || '0';
+        const temp = parseInt(m[10] || '0', 10);
+        const moving = m[11] === '1';
+        const posture = m[12] || 'OPEN';
+        const appCode = m[13] || 'AIDLE';
+
+        const batIcon = (pwr === 'CAC' || pwr === 'AC') ? '⚡' : ((pwr === 'CUSB' || pwr === 'USB') ? '💻' : ((pwr === 'CWIR' || pwr === 'WIR') ? '🛜' : (bat <= 15 && bat >= 0 ? '🪫' : '🔋')));
+        const pwrLabel = (pwr === 'CAC' || pwr === 'AC') ? 'AC, ' : ((pwr === 'CUSB' || pwr === 'USB') ? 'USB, ' : ((pwr === 'CWIR' || pwr === 'WIR') ? 'Wireless, ' : ''));
+        const batStr = `${batIcon} ${bat}% (${pwrLabel}${temp}°C)`;
+        const scrStr = !screenOn ? '🌑 Screen OFF' : (unlocked ? '🔓 Screen ON' : '🔒 Screen ON (Locked)');
+        const posLabel = posture === 'POCK' ? '👖 Pocket' : (posture === 'DESK' ? '🪵 Desk' : '✋ Hand');
+        const posStr = `${posLabel} (${moving ? '🏃Move' : '🪑Still'})`;
+
+        const callMap = {
+            AIDLE: '📞 Idle', IDLE: '📞 Idle', ARING: '🔔 Ringing', AWA: '🟢 Call: WhatsApp',
+            ATG: '🔵 Call: Telegram', AIG: '🟣 Call: Instagram', ACELL: '📞 Call: Cellular',
+            AZOOM: '💻 Call: Zoom', AMEET: '📹 Call: Meet', AMIC: '🎙️ External Mic', AVOIP: '🌐 VoIP Call'
+        };
+        const callStr = callMap[appCode] || `📞 Call: ${appCode.replace(/^A/, '')}`;
+        const routeLabel = route === 'BLU' ? '🦷 Bluetooth' : (route === 'JCK' ? '🎧 Headset' : '🔊 Speaker');
+        const ringerLabel = (ringer === 'RV' || ringer === 'V') ? '📳Vib' : ((ringer === 'RS' || ringer === 'S') ? '🔇Silent' : '🔔');
+        const audStr = `${routeLabel} (${ringerLabel}${speech ? `, 🗣️${db}dB` : ''})`;
+        const storStr = storMb >= 0 ? `💾 ${(storMb / 1024).toFixed(1)}GB` : '💾 --';
+        const line = `${timeStr} | ${batStr} | ${scrStr} | ${posStr} | ${callStr} | ${audStr} | 🔕 DND: -- | ${storStr}`;
+        return parsePipeLine(line);
+    }
+
+    function formatLiveTelemetryLine(msg) {
+        const timeStr = msg.timestamp_ist || (() => {
+            try { return new Date(msg.timestamp || Date.now()).toLocaleString('en-IN', { timeZone: 'Asia/Kolkata', hour12: false }) + ' IST'; }
+            catch (_) { return new Date().toISOString(); }
+        })();
+        const pwr = msg.powerSource || 'CBAT';
+        const bat = msg.battery ?? -1;
+        const temp = msg.batteryTemp ?? 0;
+        const batIcon = pwr === 'CAC' ? '⚡' : (pwr === 'CUSB' ? '💻' : (pwr === 'CWIR' ? '🛜' : (bat <= 15 && bat >= 0 ? '🪫' : '🔋')));
+        const pwrInfo = pwr === 'CAC' ? `AC, ${temp}°C` : (pwr === 'CUSB' ? `USB, ${temp}°C` : (pwr === 'CWIR' ? `Wireless, ${temp}°C` : `${temp}°C`));
+        const batStr = `${batIcon} ${bat}% (${pwrInfo})`;
+        const scrStr = !msg.screenOn ? '🌑 Screen OFF' : (msg.isUnlocked ? '🔓 Screen ON' : '🔒 Screen ON (Locked)');
+        const posBase = msg.posture === 'POCK' ? '👖 Pocket' : (msg.posture === 'DESK' ? '🪵 Desk' : '✋ Hand');
+        const posStr = `${posBase} (${msg.isMoving ? '🏃Move' : '🪑Still'})`;
+        const code = msg.callCode || 'AIDLE';
+        const callStr = code === 'AIDLE' ? '📞 Idle' : `📞 Call: ${msg.callApp || code}`;
+        const routeStr = msg.route === 'BLU' ? '🦷 Bluetooth' : (msg.route === 'JCK' ? '🎧 Headset' : '🔊 Speaker');
+        const ringerStr = (msg.isVibrating || msg.ringerMode === 'RV') ? '📳Vib' : (msg.ringerMode === 'RS' ? '🔇Silent' : '🔔');
+        const audStr = `${routeStr} (${ringerStr})`;
+        const dndStr = msg.dnd ? '🔕 DND: ON' : '🔕 DND: OFF';
+        const storMb = Number(msg.storageMb);
+        const storStr = Number.isFinite(storMb) && storMb >= 0 ? `💾 ${(storMb / 1024).toFixed(1)}GB` : '💾 --';
+        let netStr = ' | 🌐 Net: --';
+        if (msg.netOn !== undefined || msg.netType !== undefined) {
+            const nt = String(msg.netType || '').toUpperCase();
+            if (msg.netOn === false || nt === 'OFF') netStr = ' | 📵 Net: OFF';
+            else if (nt === 'WIFI') netStr = ' | 📶 Net: WiFi';
+            else if (nt === 'CELL') netStr = ' | 📱 Net: Mobile';
+            else if (nt === 'ETH') netStr = ' | 🌐 Net: Ethernet';
+            else if (nt === 'VPN') netStr = ' | 🔒 Net: VPN';
+            else netStr = ' | 🌐 Net: ON';
+        }
+        const btnTag = msg.lastMainBtn && msg.lastMainBtn !== 'NONE'
+            ? (msg.lastMainBtn === 'START' ? '▶Start' : '⏹Stop')
+            : '--';
+        const cmpTag = msg.controlComparison || '';
+        const ctrlStr = (msg.lastMainBtn !== undefined || cmpTag)
+            ? ` | 🎮 Btn:${btnTag}${cmpTag ? ' / ' + cmpTag : ''}`
+            : '';
+        return `${timeStr} | ${batStr} | ${scrStr} | ${posStr} | ${callStr} | ${audStr} | ${dndStr} | ${storStr}${netStr}${ctrlStr}`;
+    }
+
+    function loadTextIntoViewer(text, sourceLabel, fileStem) {
+        const lines = text.split(/\r?\n/).filter(l => l.trim().length > 0);
+        const parsed = [];
+        for (const l of lines) {
+            if (l.trim().startsWith('{')) {
+                try {
+                    const obj = JSON.parse(l);
+                    parsed.push(parsePipeLine(formatLiveTelemetryLine(obj)));
+                    continue;
+                } catch (_) {}
+            }
+            const p = parsePipeLine(l);
+            if (p) parsed.push(p);
+        }
+        state.records = parsed;
+        state.sourceName = fileStem || 'telemetry';
+        el.activeSourceBadge.textContent = `Source: ${sourceLabel} (${parsed.length} lines)`;
+        applyFiltersAndRender();
+    }
+
+    // ── Filtering, Stats, Rendering ─────────────────────────────────────────
+    function applyFiltersAndRender() {
+        const q = (el.searchInput.value || '').trim().toLowerCase();
+        const f = state.activeFilter;
+        state.filtered = state.records.filter(r => {
+            if (f === 'call' && !r.inCall) return false;
+            if (f === 'unlocked' && !r.isUnlocked) return false;
+            if (f === 'moving' && !r.isMoving) return false;
+            if (f === 'charging' && !r.isCharging) return false;
+            if (f === 'lowbat' && !(r.batteryPct !== null && r.batteryPct >= 0 && r.batteryPct <= 20)) return false;
+            if (f === 'dnd' && !r.dndOn) return false;
+            if (f === 'netoff' && !r.isNetOff) return false;
+            if (f === 'autostop' && !r.isAutoStopped) return false;
+            if (q && !r.raw.toLowerCase().includes(q)) return false;
+            return true;
+        });
+
+        updateStats(state.filtered);
+        renderViewer();
+    }
+
+    function updateStats(rows) {
+        el.stTotal.textContent = rows.length.toLocaleString();
+        el.stCalls.textContent = rows.filter(r => r.inCall).length.toLocaleString();
+        el.stUnlocks.textContent = rows.filter(r => r.isUnlocked).length.toLocaleString();
+        el.stMoving.textContent = rows.filter(r => r.isMoving).length.toLocaleString();
+
+        const bats = rows.map(r => r.batteryPct).filter(v => v !== null && v >= 0 && v <= 100);
+        el.stBattery.textContent = bats.length ? `${Math.min(...bats)}% – ${Math.max(...bats)}%` : '--';
+
+        const times = rows.map(r => r.time).filter(Boolean);
+        if (times.length >= 2) {
+            const first = times[0].replace(/\s*IST$/, '');
+            const last = times[times.length - 1].replace(/\s*IST$/, '');
+            el.stSpan.textContent = `${first.slice(11, 16) || first} → ${last.slice(11, 16) || last}`;
+        } else if (times.length === 1) {
+            el.stSpan.textContent = times[0];
+        } else {
+            el.stSpan.textContent = '--';
+        }
+    }
+
+    function renderViewer() {
+        const rows = state.filtered;
+        if (state.viewMode === 'table') {
+            el.tableContainer.classList.remove('hidden');
+            el.rawContainer.classList.add('hidden');
+            if (!rows.length) {
+                el.telemetryTbody.innerHTML = '<tr><td colspan="10" class="empty">No matching telemetry rows.</td></tr>';
+                return;
+            }
+            const limit = Math.min(rows.length, 3000);
+            let html = '';
+            for (let i = 0; i < limit; i++) {
+                const r = rows[i];
+                const cls = r.isAutoStopped
+                    ? 'row--autostop'
+                    : (r.inCall ? 'row--call' : (r.batteryPct !== null && r.batteryPct >= 0 && r.batteryPct <= 15 ? 'row--lowbat' : ''));
+                html += `<tr class="${cls}">
+                    <td style="font-family:var(--mono); color:#93c5fd;">${esc(r.time || '—')}</td>
+                    <td>${esc(r.batteryText)}</td>
+                    <td>${esc(r.screenText)}</td>
+                    <td>${esc(r.postureText)}</td>
+                    <td>${esc(r.callText)}</td>
+                    <td>${esc(r.audioText)}</td>
+                    <td>${esc(r.dndText)}</td>
+                    <td>${esc(r.storageText)}</td>
+                    <td>${esc(r.netText || '—')}</td>
+                    <td>${esc(r.ctrlText || '—')}</td>
+                </tr>`;
+            }
+            if (rows.length > limit) {
+                html += `<tr><td colspan="10" class="empty">Showing first ${limit} of ${rows.length} rows in table (switch to Raw Log or export to get all ${rows.length}).</td></tr>`;
+            }
+            el.telemetryTbody.innerHTML = html;
+        } else {
+            el.tableContainer.classList.add('hidden');
+            el.rawContainer.classList.remove('hidden');
+            el.rawContainer.textContent = rows.length ? rows.map(r => r.raw).join('\n') : 'No matching telemetry lines.';
+        }
+    }
+
+    // ── Server API Integration ──────────────────────────────────────────────
+    async function apiFetch(path, options = {}) {
+        const base = normalizeBaseUrl();
+        if (!base) throw new Error('Enter a valid Server URL first');
+        const headers = { ...getAuthHeaders(), ...(options.headers || {}) };
+        const res = await fetch(`${base}${path}`, { ...options, headers });
+        return res;
+    }
+
+    async function connectAndLoadServer() {
+        saveConfigIfWanted();
+        const base = normalizeBaseUrl();
+        if (!base) { showToast('Enter a Server URL'); return; }
+        if (!el.password.value) { showToast('Enter your Stealth Password to fetch archives'); return; }
+
+        el.serverPill.className = 'pill pill--warn';
+        el.serverPill.textContent = 'Server: Connecting...';
+
+        try {
+            const [sessRes, devRes] = await Promise.all([
+                apiFetch('/api/v1/dashboard/sessions?type=hidden&limit=200'),
+                apiFetch('/api/v1/dashboard/devices'),
+            ]);
+
+            if (sessRes.status === 401 || devRes.status === 401) {
+                el.serverPill.className = 'pill pill--err';
+                el.serverPill.textContent = 'Server: Auth Failed (401)';
+                showToast('Invalid Username or Stealth Password');
+                return;
+            }
+
+            const sessData = sessRes.ok ? await sessRes.json() : { sessions: [] };
+            const devData = devRes.ok ? await devRes.json() : { devices: [] };
+
+            state.sessions = sessData.sessions || [];
+            state.devices = devData.devices || [];
+
+            populateDropdowns();
+            el.serverPill.className = 'pill pill--ok';
+            el.serverPill.textContent = `Server: Connected (${state.sessions.length} sessions)`;
+
+            if (el.deviceSelect.value) await loadDeviceArchives(el.deviceSelect.value);
+            if (el.sessionSelect.value) await loadSessionArchives(el.sessionSelect.value);
+        } catch (err) {
+            el.serverPill.className = 'pill pill--err';
+            el.serverPill.textContent = 'Server: Error';
+            showToast(`Connection failed: ${err.message}`);
+        }
+    }
+
+    function populateDropdowns() {
+        const prevDev = el.deviceSelect.value;
+        const devNames = [...new Set([
+            ...state.devices.map(d => d.client_id),
+            ...state.sessions.map(s => s.client_name).filter(Boolean),
+        ])].sort();
+
+        el.deviceSelect.innerHTML = devNames.length
+            ? devNames.map(c => {
+                const info = state.devices.find(d => d.client_id === c);
+                const st = info ? info.status : 'unknown';
+                return `<option value="${esc(c)}">${esc(c)} (${esc(st)})</option>`;
+            }).join('')
+            : '<option value="">No devices found</option>';
+        if (prevDev && devNames.includes(prevDev)) el.deviceSelect.value = prevDev;
+
+        const prevSess = el.sessionSelect.value;
+        el.sessionSelect.innerHTML = state.sessions.length
+            ? state.sessions.map(s => {
+                const label = `${s.client_name || 'Device'} | ${s.status || ''} | ${(s.total_chunks || 0)} chunks | ${s.session_id.slice(0, 8)}`;
+                return `<option value="${esc(s.session_id)}">${esc(label)}</option>`;
+            }).join('')
+            : '<option value="">No hidden sessions found</option>';
+        if (prevSess && state.sessions.some(s => s.session_id === prevSess)) el.sessionSelect.value = prevSess;
+    }
+
+    function renderArchiveList(container, files, buildUrl) {
+        if (!files.length) {
+            container.innerHTML = '<div class="empty">No uploaded `.txt.gz` files here yet.</div>';
+            return;
+        }
+        container.innerHTML = files.map(f => {
+            const kb = (Number(f.size || 0) / 1024).toFixed(1);
+            const url = buildUrl(f.name);
+            const isLive = /_live\./i.test(f.name);
+            const mod = f.modified ? ` • ${new Date(f.modified).toLocaleString('en-IN', { timeZone: 'Asia/Kolkata' })}` : '';
+            return `<div class="file-row">
+                <div style="min-width:0;">
+                    <div class="file-name">📄 ${esc(f.name)} ${isLive ? '<span class="pill pill--ok" style="padding:1px 6px;font-size:0.65rem;">LIVE</span>' : ''}</div>
+                    <div class="file-meta">${kb} KB${esc(mod)}</div>
+                </div>
+                <div class="btn-group">
+                    <button class="btn btn--sm btn--primary" data-act="view" data-url="${esc(url)}" data-name="${esc(f.name)}" type="button">👁️ View</button>
+                    <button class="btn btn--sm btn--green" data-act="dl-txt" data-url="${esc(url)}" data-name="${esc(f.name)}" type="button">⬇️ .txt</button>
+                    <button class="btn btn--sm" data-act="dl-gz" data-url="${esc(url)}" data-name="${esc(f.name)}" type="button">⬇️ .gz</button>
+                </div>
+            </div>`;
+        }).join('');
+    }
+
+    async function collectDeviceArchiveRefs(clientId) {
+        const route = normalizeStealthRoute();
+        const merged = new Map();
+        let hasDeviceEndpoint = true;
+
+        try {
+            const res = await apiFetch(`${route}/devices/${encodeURIComponent(clientId)}/telemetry-files`);
+            if (res.status === 404) {
+                hasDeviceEndpoint = false;
+            } else if (res.ok) {
+                const data = await res.json();
+                for (const f of (data.files || [])) {
+                    merged.set(f.name, {
+                        ...f,
+                        url: `${route}/devices/${encodeURIComponent(clientId)}/telemetry-files/${encodeURIComponent(f.name)}`,
+                    });
+                }
+            }
+        } catch (_) {}
+
+        const devSessions = state.sessions.filter(s => s.client_name === clientId);
+        for (const s of devSessions) {
+            try {
+                const sRes = await apiFetch(`${route}/sessions/${encodeURIComponent(s.session_id)}/telemetry-files`);
+                if (sRes.ok) {
+                    const sData = await sRes.json();
+                    for (const f of (sData.files || [])) {
+                        if (!merged.has(f.name)) {
+                            merged.set(f.name, {
+                                ...f,
+                                url: `${route}/sessions/${encodeURIComponent(s.session_id)}/telemetry-files/${encodeURIComponent(f.name)}`,
+                            });
+                        }
+                    }
+                }
+            } catch (_) {}
+        }
+
+        const files = Array.from(merged.values()).sort((a, b) => b.name.localeCompare(a.name));
+        return { files, hasDeviceEndpoint };
+    }
+
+    async function loadDeviceArchives(clientId) {
+        if (!clientId) return;
+        el.deviceFilesList.innerHTML = '<div class="empty">Loading device offline `.txt` / `.txt.gz` files...</div>';
+        try {
+            const { files, hasDeviceEndpoint } = await collectDeviceArchiveRefs(clientId);
+            if (!files.length) {
+                const hint = hasDeviceEndpoint
+                    ? 'No offline `.txt.gz` telemetry files uploaded for this device yet.'
+                    : 'No session `.txt.gz` files found yet (and device Standby endpoint requires latest server deploy).';
+                el.deviceFilesList.innerHTML = `<div class="empty">${hint}</div>`;
+                return;
+            }
+            renderArchiveList(
+                el.deviceFilesList,
+                files,
+                (name) => files.find(x => x.name === name)?.url || ''
+            );
+        } catch (err) {
+            el.deviceFilesList.innerHTML = `<div class="empty">Error: ${esc(err.message)}</div>`;
+        }
+    }
+
+    async function viewAllDeviceOfflineTxt() {
+        const clientId = el.deviceSelect.value;
+        if (!clientId) { showToast('Connect and select a device first'); return; }
+        showToast(`Loading all offline .txt files for ${clientId}...`);
+        try {
+            const { files } = await collectDeviceArchiveRefs(clientId);
+            if (!files.length) {
+                showToast(`No offline .txt.gz archives uploaded yet for ${clientId}`);
+                return;
+            }
+            const chrono = [...files].sort((a, b) => a.name.localeCompare(b.name));
+            const allLines = [];
+            for (const f of chrono) {
+                try {
+                    const res = await apiFetch(f.url);
+                    if (!res.ok) continue;
+                    const text = await gunzipBuffer(await res.arrayBuffer());
+                    const lines = text.split(/\r?\n/).filter(l => l.trim().length > 0);
+                    allLines.push(...lines);
+                } catch (_) {}
+            }
+            const unique = Array.from(new Set(allLines));
+            if (!unique.length) {
+                showToast('Archives were empty');
+                return;
+            }
+            loadTextIntoViewer(unique.join('\n'), `${clientId} (${chrono.length} offline .txt files)`, `${clientId}_offline_telemetry`);
+            showToast(`Loaded ${unique.length} lines from ${chrono.length} file(s)`);
+        } catch (err) {
+            showToast(`Failed loading device files: ${err.message}`);
+        }
+    }
+
+    async function loadSessionArchives(sessionId) {
+        if (!sessionId) return;
+        const route = normalizeStealthRoute();
+        el.sessionFilesList.innerHTML = '<div class="empty">Loading session telemetry archives...</div>';
+        try {
+            const res = await apiFetch(`${route}/sessions/${encodeURIComponent(sessionId)}/telemetry-files`);
+            if (res.status === 404) {
+                el.sessionFilesList.innerHTML = '<div class="empty">Check Stealth Route or login password (404).</div>';
+                return;
+            }
+            if (!res.ok) throw new Error(`HTTP ${res.status}`);
+            const data = await res.json();
+            const files = data.files || [];
+            if (!files.length) {
+                el.sessionFilesList.innerHTML = '<div class="empty">No `.txt.gz` archive uploaded in this session yet — click <strong>📦 Load Chunks Telemetry</strong> above to decode telemetry from its audio chunks.</div>';
+                return;
+            }
+            renderArchiveList(
+                el.sessionFilesList,
+                files,
+                (name) => `${route}/sessions/${encodeURIComponent(sessionId)}/telemetry-files/${encodeURIComponent(name)}`
+            );
+        } catch (err) {
+            el.sessionFilesList.innerHTML = `<div class="empty">Error: ${esc(err.message)}</div>`;
+        }
+    }
+
+    async function handleArchiveListClick(e) {
+        const btn = e.target.closest('button[data-act]');
+        if (!btn) return;
+        const act = btn.dataset.act;
+        const path = btn.dataset.url;
+        const name = btn.dataset.name || 'telemetry.txt.gz';
+        try {
+            const res = await apiFetch(path);
+            if (!res.ok) throw new Error(`HTTP ${res.status}`);
+            const buf = await res.arrayBuffer();
+            if (act === 'dl-gz') {
+                triggerBlobDownload(new Blob([buf], { type: 'application/gzip' }), name);
+                return;
+            }
+            const text = await gunzipBuffer(buf);
+            if (act === 'dl-txt') {
+                triggerBlobDownload(new Blob([text], { type: 'text/plain;charset=utf-8' }), name.replace(/\.gz$/i, ''));
+                return;
+            }
+            loadTextIntoViewer(text, name, name.replace(/\.(txt|jsonl)(\.gz)?$/i, ''));
+            showToast(`Loaded ${name}`);
+        } catch (err) {
+            showToast(`Archive error: ${err.message}`);
+        }
+    }
+
+    async function loadSessionChunkTelemetry() {
+        const sessionId = el.sessionSelect.value;
+        if (!sessionId) { showToast('Select a session first'); return; }
+        try {
+            const res = await apiFetch(`/api/v1/dashboard/sessions/${encodeURIComponent(sessionId)}`);
+            if (!res.ok) throw new Error(`HTTP ${res.status}`);
+            const data = await res.json();
+            const chunks = data.chunks || [];
+            if (!chunks.length) { showToast('This session has 0 uploaded chunks'); return; }
+            const parsed = chunks.map(parseChunkRecord).filter(Boolean);
+            state.records = parsed;
+            state.sourceName = `session_${sessionId.slice(0, 8)}_chunks`;
+            el.activeSourceBadge.textContent = `Source: Session Chunks (${parsed.length})`;
+            applyFiltersAndRender();
+            showToast(`Decoded telemetry from ${parsed.length} chunks`);
+        } catch (err) {
+            showToast(`Failed loading chunks: ${err.message}`);
+        }
+    }
+
+    async function requestRemoteSync() {
+        const clientId = el.deviceSelect.value;
+        if (!clientId) { showToast('Connect and select a device first'); return; }
+        try {
+            const res = await apiFetch('/api/v1/broadcasts/sync-telemetry', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ client_id: clientId }),
+            });
+            if (res.status === 404) {
+                showToast('Server needs latest deploy for remote Sync Now');
+                return;
+            }
+            const data = await res.json();
+            showToast(data.delivered_via_socket ? `Sync command sent to ${clientId}` : `${clientId} is offline — will auto-sync on reconnect`);
+        } catch (err) {
+            showToast(`Sync failed: ${err.message}`);
+        }
+    }
+
+    // ── Live WebSocket ──────────────────────────────────────────────────────
+    function toggleWebSocket() {
+        if (state.ws && (state.ws.readyState === WebSocket.OPEN || state.ws.readyState === WebSocket.CONNECTING)) {
+            state.wsManualClose = true;
+            state.ws.close();
+            state.ws = null;
+            el.wsPill.className = 'pill';
+            el.wsPill.textContent = 'WS: Disconnected';
+            el.btnToggleWs.textContent = '⚡ Connect Live WS';
+            return;
+        }
+        const base = normalizeBaseUrl();
+        if (!base) { showToast('Enter Server URL first'); return; }
+        const wsBase = base.replace(/^https:/i, 'wss:').replace(/^http:/i, 'ws:');
+        const url = `${wsBase}/ws/device?role=viewer&client_id=telemetry_static_viewer`;
+        state.wsManualClose = false;
+        el.wsPill.className = 'pill pill--warn';
+        el.wsPill.textContent = 'WS: Connecting...';
+
+        const ws = new WebSocket(url);
+        state.ws = ws;
+        ws.onopen = () => {
+            el.wsPill.className = 'pill pill--ok';
+            el.wsPill.textContent = 'WS: Live Connected';
+            el.btnToggleWs.textContent = '⏹ Disconnect WS';
+        };
+        ws.onmessage = (ev) => {
+            try {
+                const msg = JSON.parse(ev.data);
+                if (msg.type === 'live_telemetry') {
+                    const line = `[${msg.clientId || 'device'}] ${formatLiveTelemetryLine(msg)}`;
+                    state.liveLines.push(line);
+                    if (state.liveLines.length > MAX_LIVE_ENTRIES) {
+                        state.liveLines.splice(0, state.liveLines.length - MAX_LIVE_ENTRIES);
+                    }
+                    try { localStorage.setItem(STORAGE_KEY_LIVE, JSON.stringify(state.liveLines)); } catch (_) {}
+                    renderLivePreview();
+                } else if (msg.type === 'telemetry_file_uploaded') {
+                    showToast(`New telemetry uploaded: ${msg.filename}`);
+                    if (el.deviceSelect.value) loadDeviceArchives(el.deviceSelect.value);
+                    if (el.sessionSelect.value) loadSessionArchives(el.sessionSelect.value);
+                }
+            } catch (_) {}
+        };
+        ws.onclose = () => {
+            el.wsPill.className = 'pill';
+            el.wsPill.textContent = 'WS: Disconnected';
+            el.btnToggleWs.textContent = '⚡ Connect Live WS';
+        };
+        ws.onerror = () => {
+            el.wsPill.className = 'pill pill--err';
+            el.wsPill.textContent = 'WS: Error';
+        };
+    }
+
+    function renderLivePreview() {
+        el.liveCountBadge.textContent = state.liveLines.length;
+        if (!state.liveLines.length) {
+            el.liveRecentPreview.innerHTML = '<div class="empty">No live WebSocket telemetry captured yet. Click "Connect Live WS" above.</div>';
+            return;
+        }
+        const recent = state.liveLines.slice(-25).reverse();
+        el.liveRecentPreview.innerHTML = recent.map(l => `<div class="file-row"><span class="file-name" style="color:#6ee7b7;font-weight:500;">${esc(l)}</span></div>`).join('');
+    }
+
+    // ── Local File Drop / Picker ────────────────────────────────────────────
+    async function handleLocalFiles(fileList) {
+        const files = Array.from(fileList || []).sort((a, b) => a.name.localeCompare(b.name));
+        if (!files.length) return;
+        const combined = [];
+        const listRows = [];
+
+        for (const f of files) {
+            try {
+                const buf = await f.arrayBuffer();
+                const text = await gunzipBuffer(buf);
+                const lines = text.split(/\r?\n/).filter(l => l.trim().length > 0);
+                combined.push(...lines);
+                listRows.push(`<div class="file-row"><div><div class="file-name">📂 ${esc(f.name)}</div><div class="file-meta">${(f.size / 1024).toFixed(1)} KB • ${lines.length} lines</div></div><span class="pill pill--ok">Loaded</span></div>`);
+            } catch (err) {
+                listRows.push(`<div class="file-row"><div><div class="file-name">⚠️ ${esc(f.name)}</div><div class="file-meta">${esc(err.message)}</div></div><span class="pill pill--err">Error</span></div>`);
+            }
+        }
+        el.localFilesList.innerHTML = listRows.join('');
+        loadTextIntoViewer(combined.join('\n'), `${files.length} local file(s)`, files[0].name.replace(/\.(txt|jsonl)(\.gz)?$/i, ''));
+        showToast(`Loaded ${combined.length} telemetry lines from ${files.length} file(s)`);
+    }
+
+    // ── Exports & ZIP Packaging ─────────────────────────────────────────────
+    function buildCsvFromRecords(rows) {
+        const csvEsc = (v) => `"${String(v ?? '').replace(/"/g, '""')}"`;
+        const header = ['Time (IST)', 'Battery & Power', 'Battery %', 'Charging', 'Screen & Lock', 'Unlocked', 'Posture & Motion', 'Moving', 'Call Status', 'In Call', 'Audio & Ringer', 'DND', 'Storage', 'Network', 'App Control / Stop'].join(',');
+        const lines = rows.map(r => [
+            r.time, r.batteryText, r.batteryPct ?? '', r.isCharging, r.screenText, r.isUnlocked,
+            r.postureText, r.isMoving, r.callText, r.inCall, r.audioText, r.dndText, r.storageText, r.netText, r.ctrlText,
+        ].map(csvEsc).join(','));
+        return header + '\n' + lines.join('\n') + '\n';
+    }
+
+    function exportFilteredTxt() {
+        if (!state.filtered.length) { showToast('Nothing to export'); return; }
+        const text = state.filtered.map(r => r.raw).join('\n') + '\n';
+        triggerBlobDownload(new Blob([text], { type: 'text/plain;charset=utf-8' }), `${state.sourceName}.txt`);
+    }
+
+    function exportFilteredCsv() {
+        if (!state.filtered.length) { showToast('Nothing to export'); return; }
+        triggerBlobDownload(new Blob([buildCsvFromRecords(state.filtered)], { type: 'text/csv;charset=utf-8' }), `${state.sourceName}.csv`);
+    }
+
+    async function exportFilteredGz() {
+        if (!state.filtered.length) { showToast('Nothing to export'); return; }
+        try {
+            const text = state.filtered.map(r => r.raw).join('\n') + '\n';
+            const gzBlob = await gzipText(text);
+            triggerBlobDownload(gzBlob, `${state.sourceName}.txt.gz`);
+        } catch (err) {
+            showToast(err.message);
+        }
+    }
+
+    async function exportFilteredZip() {
+        if (!state.filtered.length) { showToast('Nothing to export'); return; }
+        try {
+            const txt = state.filtered.map(r => r.raw).join('\n') + '\n';
+            const csv = buildCsvFromRecords(state.filtered);
+            const entries = [
+                { name: `${state.sourceName}.txt`, data: txt },
+                { name: `${state.sourceName}.csv`, data: csv },
+            ];
+            if (typeof CompressionStream !== 'undefined') {
+                const gzBuf = new Uint8Array(await (await gzipText(txt)).arrayBuffer());
+                entries.push({ name: `${state.sourceName}.txt.gz`, data: gzBuf });
+            }
+            const zipU8 = await buildZipUint8Array(entries);
+            triggerBlobDownload(new Blob([zipU8], { type: 'application/zip' }), `${state.sourceName}_telemetry.zip`);
+            showToast(`Exported ${state.sourceName}_telemetry.zip`);
+        } catch (err) {
+            showToast(`ZIP export error: ${err.message}`);
+        }
+    }
+
+    async function fetchTelemetryFilesIntoZip(entries, listPath, fileUrlBuilder, folderPrefix, combinedRawLines) {
+        try {
+            const res = await apiFetch(listPath);
+            if (!res.ok) return 0;
+            const data = await res.json();
+            const files = data.files || [];
+            let count = 0;
+            for (const f of files) {
+                try {
+                    const fRes = await apiFetch(fileUrlBuilder(f.name));
+                    if (!fRes.ok) continue;
+                    const buf = new Uint8Array(await fRes.arrayBuffer());
+                    entries.push({ name: `${folderPrefix}/${f.name}`, data: buf });
+                    const text = await gunzipBuffer(buf.buffer);
+                    if (/\.gz$/i.test(f.name)) {
+                        entries.push({ name: `${folderPrefix}/${f.name.replace(/\.gz$/i, '')}`, data: text });
+                    }
+                    const lines = text.split(/\r?\n/).filter(l => l.trim().length > 0);
+                    combinedRawLines.push(...lines);
+                    count++;
+                } catch (_) {}
+            }
+            return count;
+        } catch (_) {
+            return 0;
+        }
+    }
+
+    async function downloadDeviceTelemetryZip() {
+        const clientId = el.deviceSelect.value;
+        if (!clientId) { showToast('Connect and select a device first'); return; }
+        const route = normalizeStealthRoute();
+        showToast(`Packaging telemetry ZIP for ${clientId}...`);
+        const entries = [];
+        const combinedLines = [];
+
+        await fetchTelemetryFilesIntoZip(
+            entries,
+            `${route}/devices/${encodeURIComponent(clientId)}/telemetry-files`,
+            (n) => `${route}/devices/${encodeURIComponent(clientId)}/telemetry-files/${encodeURIComponent(n)}`,
+            `device_${clientId}`,
+            combinedLines
+        );
+
+        const devSessions = state.sessions.filter(s => s.client_name === clientId);
+        for (const s of devSessions) {
+            await fetchTelemetryFilesIntoZip(
+                entries,
+                `${route}/sessions/${encodeURIComponent(s.session_id)}/telemetry-files`,
+                (n) => `${route}/sessions/${encodeURIComponent(s.session_id)}/telemetry-files/${encodeURIComponent(n)}`,
+                `sessions/${s.session_id.slice(0, 8)}/archives`,
+                combinedLines
+            );
+            try {
+                const sRes = await apiFetch(`/api/v1/dashboard/sessions/${encodeURIComponent(s.session_id)}`);
+                if (sRes.ok) {
+                    const sData = await sRes.json();
+                    const parsed = (sData.chunks || []).map(parseChunkRecord).filter(Boolean);
+                    if (parsed.length) {
+                        const txt = parsed.map(r => r.raw).join('\n') + '\n';
+                        entries.push({ name: `sessions/${s.session_id.slice(0, 8)}/chunks_telemetry.txt`, data: txt });
+                        entries.push({ name: `sessions/${s.session_id.slice(0, 8)}/chunks_telemetry.csv`, data: buildCsvFromRecords(parsed) });
+                        combinedLines.push(...parsed.map(r => r.raw));
+                    }
+                }
+            } catch (_) {}
+        }
+
+        if (!entries.length) {
+            showToast(`No uploaded telemetry found for ${clientId}`);
+            return;
+        }
+        const uniqueLines = Array.from(new Set(combinedLines));
+        if (uniqueLines.length) {
+            entries.push({ name: 'combined_all_telemetry.txt', data: uniqueLines.join('\n') + '\n' });
+            const parsedAll = uniqueLines.map(parsePipeLine).filter(Boolean);
+            entries.push({ name: 'combined_all_telemetry.csv', data: buildCsvFromRecords(parsedAll) });
+        }
+
+        const zipU8 = await buildZipUint8Array(entries);
+        triggerBlobDownload(new Blob([zipU8], { type: 'application/zip' }), `${clientId}_offline_telemetry.zip`);
+        showToast(`Downloaded ${clientId}_offline_telemetry.zip (${entries.length} files)`);
+    }
+
+    async function downloadAllServerTelemetryZip() {
+        if (!state.devices.length && !state.sessions.length) {
+            showToast('Click Connect first to load devices and sessions');
+            return;
+        }
+        const route = normalizeStealthRoute();
+        showToast('Collecting all uploaded offline telemetry across devices & sessions...');
+        const entries = [];
+        const combinedLines = [];
+
+        const devIds = [...new Set([
+            ...state.devices.map(d => d.client_id),
+            ...state.sessions.map(s => s.client_name).filter(Boolean),
+        ])];
+
+        for (const cid of devIds) {
+            await fetchTelemetryFilesIntoZip(
+                entries,
+                `${route}/devices/${encodeURIComponent(cid)}/telemetry-files`,
+                (n) => `${route}/devices/${encodeURIComponent(cid)}/telemetry-files/${encodeURIComponent(n)}`,
+                `devices/${cid}`,
+                combinedLines
+            );
+        }
+
+        for (const s of state.sessions) {
+            const folder = `sessions/${(s.client_name || 'device').replace(/[^A-Za-z0-9_.-]/g, '_')}_${s.session_id.slice(0, 8)}`;
+            await fetchTelemetryFilesIntoZip(
+                entries,
+                `${route}/sessions/${encodeURIComponent(s.session_id)}/telemetry-files`,
+                (n) => `${route}/sessions/${encodeURIComponent(s.session_id)}/telemetry-files/${encodeURIComponent(n)}`,
+                `${folder}/archives`,
+                combinedLines
+            );
+            try {
+                const sRes = await apiFetch(`/api/v1/dashboard/sessions/${encodeURIComponent(s.session_id)}`);
+                if (sRes.ok) {
+                    const sData = await sRes.json();
+                    const parsed = (sData.chunks || []).map(parseChunkRecord).filter(Boolean);
+                    if (parsed.length) {
+                        entries.push({ name: `${folder}/chunks_telemetry.txt`, data: parsed.map(r => r.raw).join('\n') + '\n' });
+                        entries.push({ name: `${folder}/chunks_telemetry.csv`, data: buildCsvFromRecords(parsed) });
+                        combinedLines.push(...parsed.map(r => r.raw));
+                    }
+                }
+            } catch (_) {}
+        }
+
+        if (!entries.length) {
+            showToast('No uploaded offline telemetry or chunks found on server yet');
+            return;
+        }
+        const uniqueLines = Array.from(new Set(combinedLines));
+        if (uniqueLines.length) {
+            entries.push({ name: 'ALL_COMBINED_TELEMETRY.txt', data: uniqueLines.join('\n') + '\n' });
+            const parsedAll = uniqueLines.map(parsePipeLine).filter(Boolean);
+            entries.push({ name: 'ALL_COMBINED_TELEMETRY.csv', data: buildCsvFromRecords(parsedAll) });
+        }
+
+        const stamp = new Date().toISOString().slice(0, 10);
+        const zipU8 = await buildZipUint8Array(entries);
+        triggerBlobDownload(new Blob([zipU8], { type: 'application/zip' }), `all_uploaded_telemetry_${stamp}.zip`);
+        showToast(`Downloaded all_uploaded_telemetry_${stamp}.zip (${entries.length} files)`);
+    }
+
+    async function downloadSessionChunksZip() {
+        const sessionId = el.sessionSelect.value;
+        if (!sessionId) { showToast('Select a session first'); return; }
+        showToast(`Downloading uploaded chunks ZIP for ${sessionId.slice(0, 8)}...`);
+        try {
+            const res = await apiFetch(`/api/v1/broadcasts/${encodeURIComponent(sessionId)}/export-channel?format=zip`);
+            if (!res.ok) throw new Error(`HTTP ${res.status}`);
+            const blob = await res.blob();
+            triggerBlobDownload(blob, `session_${sessionId.slice(0, 8)}_chunks.zip`);
+            showToast('Downloaded session chunks ZIP');
+        } catch (err) {
+            showToast(`Chunks ZIP error: ${err.message}`);
+        }
+    }
+
+    // ── Event Wiring ────────────────────────────────────────────────────────
+    document.querySelectorAll('.tab-btn').forEach(btn => {
+        btn.addEventListener('click', () => {
+            document.querySelectorAll('.tab-btn').forEach(b => b.classList.remove('active'));
+            btn.classList.add('active');
+            const t = btn.dataset.tab;
+            ['server', 'offline', 'live'].forEach(name => {
+                $(`tab-${name}`).classList.toggle('hidden', name !== t);
+            });
+        });
+    });
+
+    document.querySelectorAll('.chip[data-filter]').forEach(btn => {
+        btn.addEventListener('click', () => {
+            document.querySelectorAll('.chip[data-filter]').forEach(b => b.classList.remove('active'));
+            btn.classList.add('active');
+            state.activeFilter = btn.dataset.filter;
+            applyFiltersAndRender();
+        });
+    });
+
+    el.btnConnect.addEventListener('click', connectAndLoadServer);
+    el.btnSyncNow.addEventListener('click', requestRemoteSync);
+    el.btnToggleWs.addEventListener('click', toggleWebSocket);
+    el.btnForgetCreds.addEventListener('click', () => {
+        localStorage.removeItem(STORAGE_KEY_CFG);
+        el.password.value = '';
+        showToast('Saved credentials cleared');
+    });
+
+    el.deviceSelect.addEventListener('change', () => loadDeviceArchives(el.deviceSelect.value));
+    el.btnLoadDeviceFiles.addEventListener('click', () => loadDeviceArchives(el.deviceSelect.value));
+    el.btnViewAllDeviceTxt.addEventListener('click', viewAllDeviceOfflineTxt);
+    el.btnZipDeviceTelemetry.addEventListener('click', downloadDeviceTelemetryZip);
+    el.btnZipAllServerTelemetry.addEventListener('click', downloadAllServerTelemetryZip);
+    el.sessionSelect.addEventListener('change', () => loadSessionArchives(el.sessionSelect.value));
+    el.btnLoadChunkTelemetry.addEventListener('click', loadSessionChunkTelemetry);
+    el.btnZipSessionChunks.addEventListener('click', downloadSessionChunksZip);
+    el.deviceFilesList.addEventListener('click', handleArchiveListClick);
+    el.sessionFilesList.addEventListener('click', handleArchiveListClick);
+
+    el.dropzone.addEventListener('click', () => el.localFileInput.click());
+    el.localFileInput.addEventListener('change', (e) => handleLocalFiles(e.target.files));
+    el.dropzone.addEventListener('dragover', (e) => { e.preventDefault(); el.dropzone.classList.add('dragover'); });
+    el.dropzone.addEventListener('dragleave', () => el.dropzone.classList.remove('dragover'));
+    el.dropzone.addEventListener('drop', (e) => {
+        e.preventDefault();
+        el.dropzone.classList.remove('dragover');
+        handleLocalFiles(e.dataTransfer.files);
+    });
+
+    el.btnViewLiveBuffer.addEventListener('click', () => {
+        if (!state.liveLines.length) { showToast('No live lines captured yet'); return; }
+        const cleaned = state.liveLines.map(l => l.replace(/^\[[^\]]+\]\s*/, '')).join('\n');
+        loadTextIntoViewer(cleaned, 'Browser Live WS Buffer', 'live_ws_telemetry');
+    });
+    el.btnDownloadLiveTxt.addEventListener('click', () => {
+        if (!state.liveLines.length) { showToast('No live lines captured yet'); return; }
+        triggerBlobDownload(new Blob([state.liveLines.join('\n') + '\n'], { type: 'text/plain;charset=utf-8' }), 'live_ws_telemetry.txt');
+    });
+    el.btnClearLiveBuffer.addEventListener('click', () => {
+        state.liveLines = [];
+        localStorage.removeItem(STORAGE_KEY_LIVE);
+        renderLivePreview();
+        showToast('Live browser buffer cleared');
+    });
+
+    el.searchInput.addEventListener('input', applyFiltersAndRender);
+    el.btnModeTable.addEventListener('click', () => {
+        state.viewMode = 'table';
+        el.btnModeTable.classList.add('btn--primary');
+        el.btnModeRaw.classList.remove('btn--primary');
+        renderViewer();
+    });
+    el.btnModeRaw.addEventListener('click', () => {
+        state.viewMode = 'raw';
+        el.btnModeRaw.classList.add('btn--primary');
+        el.btnModeTable.classList.remove('btn--primary');
+        renderViewer();
+    });
+    el.btnCopyRaw.addEventListener('click', async () => {
+        if (!state.filtered.length) return;
+        try {
+            await navigator.clipboard.writeText(state.filtered.map(r => r.raw).join('\n'));
+            showToast('Copied filtered telemetry lines');
+        } catch (err) {
+            showToast(`Copy failed: ${err.message}`);
+        }
+    });
+    el.btnExportTxt.addEventListener('click', exportFilteredTxt);
+    el.btnExportCsv.addEventListener('click', exportFilteredCsv);
+    el.btnExportGz.addEventListener('click', exportFilteredGz);
+    el.btnExportZip.addEventListener('click', exportFilteredZip);
+
+    loadSavedConfig();
+})();
+</script>
+</body>
+</html>

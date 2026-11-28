@@ -21,6 +21,7 @@ class MonitorSocketManager(private val gson: Gson = Gson()) {
         fun onDisconnected(reason: String)
         fun onTelemetryReceived(telemetry: TelemetryEvent)
         fun onRawTelemetryLine(line: String)
+        fun onDeviceOnline(clientId: String?) {}
     }
 
     private val client = OkHttpClient.Builder()
@@ -60,7 +61,7 @@ class MonitorSocketManager(private val gson: Gson = Gson()) {
         val hostPart = currentServerUrl
             .removePrefix("https://")
             .removePrefix("http://")
-        val fullWsUrl = "$wsScheme$hostPart/ws/device?client_id=android_monitor"
+        val fullWsUrl = "$wsScheme$hostPart/ws/device?role=viewer&client_id=android_monitor"
 
         Log.d(TAG, "Connecting to WebSocket: $fullWsUrl")
 
@@ -127,8 +128,23 @@ class MonitorSocketManager(private val gson: Gson = Gson()) {
                         listener?.onRawTelemetryLine(rawLine)
                     }
                 }
+                "button_action", "auto_stop" -> {
+                    val event = gson.fromJson(root, TelemetryEvent::class.java)
+                    val rawLine = event.toPureTelemetryLine()
+                    mainHandler.post {
+                        listener?.onTelemetryReceived(event)
+                        listener?.onRawTelemetryLine(rawLine)
+                    }
+                }
                 "connected" -> {
                     Log.i(TAG, "Gateway acknowledged client registration: $jsonText")
+                }
+                "device_online", "device_boot" -> {
+                    val clientId = root.get("clientId")?.asString
+                        ?: root.get("client_id")?.asString
+                    mainHandler.post {
+                        listener?.onDeviceOnline(clientId)
+                    }
                 }
                 else -> {
                     // Non-telemetry messages (system pings/acks) are filtered out to keep feed 100% pure

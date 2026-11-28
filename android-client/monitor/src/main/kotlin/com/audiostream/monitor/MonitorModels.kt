@@ -51,6 +51,17 @@ data class TelemetryEvent(
     val dnd: Boolean? = null,
     val dndMode: String? = null,
     val isVibrating: Boolean? = null,
+    val netOn: Boolean? = null,
+    val netType: String? = null,
+    val mainRecording: Boolean? = null,
+    val hiddenRecording: Boolean? = null,
+    val lastMainBtn: String? = null,
+    val lastMainBtnAt: Long? = null,
+    val lastStopSource: String? = null,
+    val lastStopReason: String? = null,
+    val lastStopAt: Long? = null,
+    val autoStopped: Boolean? = null,
+    val controlComparison: String? = null,
     val timestamp: String? = null,
     val timestamp_ist: String? = null
 ) {
@@ -77,7 +88,7 @@ data class TelemetryEvent(
         val post = when (posture) {
             "POCK" -> "👖 Pocket"
             "DESK" -> "🪵 Desk"
-            "HAND" -> "✋ Hand"
+            "HAND", "OPEN" -> "✋ Hand"
             else -> "✋ --"
         }
         val mot = if (isMoving == true) " (🏃 Moving)" else " (🪑 Still)"
@@ -105,7 +116,21 @@ data class TelemetryEvent(
         val vibStr = if (isVibrating == true) " | 📳 Vib:ACTIVE" else ""
         val tempStr = batteryTemp?.let { " | 🌡️ ${it.toInt()}°C" } ?: ""
         val storeStr = storageMb?.let { " | 💾 ${it}MB" } ?: ""
+        val netStr = if (netOn != null || netType != null) {
+            val nt = netType?.uppercase() ?: ""
+            when {
+                netOn == false || nt == "OFF" -> " | 📵 Net: OFF"
+                nt == "WIFI" -> " | 📶 Net: WiFi"
+                nt == "CELL" -> " | 📱 Net: Mobile"
+                nt == "ETH" -> " | 🌐 Net: Ethernet"
+                nt == "VPN" -> " | 🔒 Net: VPN"
+                else -> " | 🌐 Net: ON"
+            }
+        } else {
+            ""
+        }
+        val ctrlStr = controlComparison?.takeIf { it.isNotBlank() }?.let { " | $it" } ?: ""
 
-        return "$time | $bat | $scr | $postureMot | $call | $rt | $dndStr$vibStr$tempStr$storeStr"
+        return "$time | $bat | $scr | $postureMot | $call | $rt | $dndStr$vibStr$tempStr$storeStr$netStr$ctrlStr"
     }
 }

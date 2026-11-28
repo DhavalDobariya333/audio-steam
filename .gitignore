@@ -41,11 +41,8 @@ android-client/build/
 android-client/local.properties
 android-client/.tools/
 *.apk
-!/app.apk
-!/AudioStreamApp-latest.apk
 !/AudioStreamApp-release.apk
-!/monitor.apk
-!/AudioStreamMonitor-debug.apk
+!/AudioStreamMonitor-release.apk
 *.aab
 *.keystore
 *.jks

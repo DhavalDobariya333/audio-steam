@@ -80,6 +80,14 @@ class AudioRecordService : Service() {
         const val EXTRA_MESSAGE = "message"
         const val EXTRA_STORAGE = "storage"
         const val EXTRA_BOOT_RESTART = "boot_restart"
+        const val EXTRA_TRIGGER_SOURCE = "trigger_source"
+
+        private const val PREF_LAST_MAIN_BTN = "last_main_button"
+        private const val PREF_LAST_MAIN_BTN_AT = "last_main_button_at"
+        private const val PREF_WAS_MAIN_RUNNING = "was_main_running"
+        private const val PREF_LAST_STOP_SOURCE = "last_stop_source"
+        private const val PREF_LAST_STOP_REASON = "last_stop_reason"
+        private const val PREF_LAST_STOP_AT = "last_stop_at"
 
         const val CHANNEL_ID = "audio_monitor_channel"
         const val NOTIFICATION_ID = 1
@@ -114,8 +122,12 @@ class AudioRecordService : Service() {
     // Recording
     private var audioRecord: AudioRecord? = null
     private val isRecording = AtomicBoolean(false)
+    private val recorderLock = Any()
     private var recordingThread: Thread? = null
-    private var chunkDurationSeconds = DEFAULT_CHUNK_SECONDS
+    @Volatile private var chunkDurationSeconds = DEFAULT_CHUNK_SECONDS
+    @Volatile private var silenceThresholdDb: Double = RemoteConfigManager.DEFAULT_SILENCE_THRESHOLD_DB
+    @Volatile private var isEcoModeEnabled: Boolean = RemoteConfigManager.DEFAULT_IS_ECO_MODE
+    @Volatile private var lastCaptureRestartMs: Long = 0L
     private var totalRecordingSeconds = 0L
 
     // Managers
@@ -154,9 +166,20 @@ class AudioRecordService : Service() {
     // Rule 12: Live Call Tracking
     private var lastCallCode = "AIDLE"
 
+    // Main App button & automatic-stop telemetry state
+    @Volatile private var lastMainButton: String = "NONE"
+    @Volatile private var lastMainButtonAtMs: Long = 0L
+    @Volatile private var lastStopSource: String = "NONE"
+    @Volatile private var lastStopReason: String = ""
+    @Volatile private var lastStopAtMs: Long = 0L
+    private val mainHandler = android.os.Handler(android.os.Looper.getMainLooper())
+
     private var isPendingBootNotification = false
     private var watchdogTickerJob: Job? = null
     private var telemetryFileManager: TelemetryFileManager? = null
+    private val batteryTelemetryFilter = BatteryTelemetryFilter()
+    private val networkTelemetryFilter = NetworkTelemetryFilter()
+    private var netTelemetryCallback: android.net.ConnectivityManager.NetworkCallback? = null
 
     override fun onCreate() {
         super.onCreate()
@@ -178,17 +201,27 @@ class AudioRecordService : Service() {
                 }
 
                 val prefs = getSharedPreferences("AudioMonitorPrefs", Context.MODE_PRIVATE)
+                if (isMainRecording || prefs.getBoolean(PREF_WAS_MAIN_RUNNING, false)) {
+                    prefs.edit()
+                        .putBoolean(PREF_WAS_MAIN_RUNNING, false)
+                        .putString(PREF_LAST_STOP_SOURCE, "AUTO_OS_KILL")
+                        .putString(PREF_LAST_STOP_REASON, "App crashed unexpectedly")
+                        .putLong(PREF_LAST_STOP_AT, System.currentTimeMillis())
+                        .commit()
+                }
                 val savedUrl = prefs.getString("server_url", "https://audio-steam-server.onrender.com") ?: "https://audio-steam-server.onrender.com"
-                val restartIntent = Intent(applicationContext, AudioRecordService::class.java).apply {
-                    action = if (isStandbyMode) ACTION_STANDBY else ACTION_START_HIDDEN
-                    putExtra(EXTRA_SERVER_URL, savedUrl)
+                val targetAction = if (prefs.getBoolean("was_running", false) || isHiddenRecording) ACTION_START_HIDDEN else ACTION_STANDBY
+                val restartIntent = Intent(applicationContext, AlarmReceiver::class.java).apply {
+                    action = targetAction
+                    putExtra(AlarmReceiver.EXTRA_ACTION, targetAction)
+                    putExtra(AlarmReceiver.EXTRA_SERVER_URL, savedUrl)
                     putExtra(EXTRA_BOOT_RESTART, true)
                 }
-                val pendingIntent = PendingIntent.getService(
+                val pendingIntent = PendingIntent.getBroadcast(
                     applicationContext,
                     9999,
                     restartIntent,
-                    PendingIntent.FLAG_ONE_SHOT or PendingIntent.FLAG_IMMUTABLE
+                    PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
                 )
                 val alarmManager = getSystemService(Context.ALARM_SERVICE) as? android.app.AlarmManager
                 alarmManager?.setExactAndAllowWhileIdle(
@@ -206,16 +239,22 @@ class AudioRecordService : Service() {
     override fun onBind(intent: Intent?): IBinder? = null
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        val prefs = getSharedPreferences("AudioMonitorPrefs", Context.MODE_PRIVATE)
         if (intent == null) {
             // Android OS restarted the service after process termination (START_STICKY)
-            val prefs = getSharedPreferences("AudioMonitorPrefs", Context.MODE_PRIVATE)
             val defaultUrl = prefs.getString("server_url", "https://audio-steam-server.onrender.com") ?: "https://audio-steam-server.onrender.com"
-            // Start in standby so device comes online and notifies server without recording immediately
-            startStandby(defaultUrl)
+            if (prefs.getBoolean(PREF_WAS_MAIN_RUNNING, false) && !isMainRecording) {
+                recordStopEvent("AUTO_OS_KILL", "Main recording interrupted by OS restart", sendImmediate = false)
+            }
+            if (prefs.getBoolean("was_running", false)) {
+                startHiddenRecording(defaultUrl)
+            } else {
+                startStandby(defaultUrl)
+            }
         } else {
-            val prefs = getSharedPreferences("AudioMonitorPrefs", Context.MODE_PRIVATE)
             val defaultUrl = prefs.getString("server_url", "https://audio-steam-server.onrender.com") ?: ""
             val url = intent.getStringExtra(EXTRA_SERVER_URL) ?: serverUrl.ifEmpty { defaultUrl }
+            val triggerSource = intent.getStringExtra(EXTRA_TRIGGER_SOURCE) ?: ""
 
             val isBoot = intent.getBooleanExtra(EXTRA_BOOT_RESTART, false)
             if (isBoot) {
@@ -223,32 +262,44 @@ class AudioRecordService : Service() {
                 sendLog("📱 Boot recovery flag detected — will transmit device_boot alert on connection")
             }
 
+            if (prefs.getBoolean(PREF_WAS_MAIN_RUNNING, false) &&
+                !isMainRecording &&
+                intent.action != ACTION_START_MAIN &&
+                intent.action != ACTION_STOP_MAIN
+            ) {
+                recordStopEvent("AUTO_OS_KILL", "Main recording ended without Stop click (Crash / Reboot / OS kill)", sendImmediate = false)
+            }
+
             when (intent.action) {
                 ACTION_WATCHDOG_CHECK -> {
                     handleWatchdogCheck(url)
                 }
                 ACTION_START_MAIN -> {
-                    startMainRecording(url)
+                    startMainRecording(url, triggerSource.ifBlank { "USER_MAIN_START" })
                 }
                 ACTION_STOP_MAIN -> {
-                    stopMainRecording()
+                    stopMainRecording(triggerSource.ifBlank { "USER_MAIN_STOP" })
                 }
                 ACTION_START_HIDDEN -> {
                     startHiddenRecording(url)
                 }
                 ACTION_STOP_HIDDEN -> {
-                    stopHiddenRecording()
+                    stopHiddenRecording(triggerSource.ifBlank { "USER_HIDDEN_STOP" })
                 }
                 ACTION_START -> {
                     val isMain = intent.getBooleanExtra(EXTRA_IS_MAIN, false)
                     if (isMain) {
-                        startMainRecording(url)
+                        startMainRecording(url, triggerSource.ifBlank { "USER_MAIN_START" })
                     } else {
                         startHiddenRecording(url)
                     }
                 }
                 ACTION_STANDBY -> {
-                    startStandby(url)
+                    if (triggerSource == "AUTO_SCHEDULE" && isHiddenRecording) {
+                        stopHiddenRecording("AUTO_SCHEDULE")
+                    } else {
+                        startStandby(url)
+                    }
                 }
                 ACTION_STOP -> {
                     stopAll()
@@ -267,25 +318,34 @@ class AudioRecordService : Service() {
     override fun onTaskRemoved(rootIntent: Intent?) {
         super.onTaskRemoved(rootIntent)
         val prefs = getSharedPreferences("AudioMonitorPrefs", Context.MODE_PRIVATE)
+        if (isMainRecording || prefs.getBoolean(PREF_WAS_MAIN_RUNNING, false)) {
+            prefs.edit()
+                .putBoolean(PREF_WAS_MAIN_RUNNING, false)
+                .putString(PREF_LAST_STOP_SOURCE, "AUTO_OS_KILL")
+                .putString(PREF_LAST_STOP_REASON, "App swiped away from Recents")
+                .putLong(PREF_LAST_STOP_AT, System.currentTimeMillis())
+                .commit()
+        }
         val wasRunning = prefs.getBoolean("was_running", false)
         val isStandby = prefs.getBoolean("is_standby", false)
         val savedUrl = prefs.getString("server_url", "https://audio-steam-server.onrender.com")
             ?: "https://audio-steam-server.onrender.com"
 
-        if (wasRunning || isStandby) {
+        if (wasRunning || isStandby || isStandbyMode || isHiddenRecording) {
             sendLog("🚨 Task removed from Recents — scheduling immediate resurrection alarm (1s)")
 
-            val restartIntent = Intent(applicationContext, AudioRecordService::class.java).apply {
-                action = if (isStandby) ACTION_STANDBY else ACTION_START_HIDDEN
-                putExtra(EXTRA_SERVER_URL, savedUrl)
-                putExtra(EXTRA_IS_MAIN, false)
+            val targetAction = if (wasRunning || isHiddenRecording) ACTION_START_HIDDEN else ACTION_STANDBY
+            val restartIntent = Intent(applicationContext, AlarmReceiver::class.java).apply {
+                action = targetAction
+                putExtra(AlarmReceiver.EXTRA_ACTION, targetAction)
+                putExtra(AlarmReceiver.EXTRA_SERVER_URL, savedUrl)
             }
 
-            val pendingIntent = PendingIntent.getService(
+            val pendingIntent = PendingIntent.getBroadcast(
                 applicationContext,
                 1001,
                 restartIntent,
-                PendingIntent.FLAG_ONE_SHOT or PendingIntent.FLAG_IMMUTABLE
+                PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
             )
 
             val alarmManager = getSystemService(Context.ALARM_SERVICE) as? android.app.AlarmManager
@@ -606,7 +666,7 @@ class AudioRecordService : Service() {
                         uploadManager?.setScreenInteractive(true)
                     }
                 }
-                sendLiveTelemetry()
+                sendLiveTelemetry(syncAfter = false)
             }
         }
         registerReceiver(screenReceiver, filter)
@@ -631,6 +691,171 @@ class AudioRecordService : Service() {
         }
     }
 
+    private fun getNetworkStatus(): Pair<Boolean, String> {
+        return try {
+            val cm = getSystemService(Context.CONNECTIVITY_SERVICE) as? android.net.ConnectivityManager
+                ?: return Pair(false, "OFF")
+            val active = cm.activeNetwork ?: return Pair(false, "OFF")
+            val caps = cm.getNetworkCapabilities(active) ?: return Pair(false, "OFF")
+            if (!caps.hasCapability(android.net.NetworkCapabilities.NET_CAPABILITY_INTERNET)) {
+                return Pair(false, "OFF")
+            }
+            val type = when {
+                caps.hasTransport(android.net.NetworkCapabilities.TRANSPORT_WIFI) -> "WIFI"
+                caps.hasTransport(android.net.NetworkCapabilities.TRANSPORT_CELLULAR) -> "CELL"
+                caps.hasTransport(android.net.NetworkCapabilities.TRANSPORT_ETHERNET) -> "ETH"
+                caps.hasTransport(android.net.NetworkCapabilities.TRANSPORT_VPN) -> "VPN"
+                else -> "ON"
+            }
+            Pair(true, type)
+        } catch (e: Exception) {
+            Pair(false, "OFF")
+        }
+    }
+
+    private fun registerNetworkTelemetryListener() {
+        try {
+            val cm = getSystemService(Context.CONNECTIVITY_SERVICE) as? android.net.ConnectivityManager ?: return
+            val initial = getNetworkStatus()
+            networkTelemetryFilter.record(initial.first, initial.second)
+
+            val callback = object : android.net.ConnectivityManager.NetworkCallback() {
+                private fun emitIfChanged() {
+                    val (netOn, netType) = getNetworkStatus()
+                    if (networkTelemetryFilter.shouldEmit(netOn, netType)) {
+                        sendLiveTelemetry(syncAfter = false)
+                    }
+                }
+
+                override fun onAvailable(network: android.net.Network) {
+                    emitIfChanged()
+                }
+
+                override fun onLost(network: android.net.Network) {
+                    emitIfChanged()
+                }
+
+                override fun onCapabilitiesChanged(
+                    network: android.net.Network,
+                    networkCapabilities: android.net.NetworkCapabilities
+                ) {
+                    emitIfChanged()
+                }
+            }
+
+            val req = android.net.NetworkRequest.Builder()
+                .addCapability(android.net.NetworkCapabilities.NET_CAPABILITY_INTERNET)
+                .build()
+            cm.registerNetworkCallback(req, callback)
+            netTelemetryCallback = callback
+        } catch (e: Exception) {
+            sendLog("Network telemetry listener setup warning: ${e.message}")
+        }
+    }
+
+    private fun unregisterNetworkTelemetryListener() {
+        netTelemetryCallback?.let { cb ->
+            try {
+                val cm = getSystemService(Context.CONNECTIVITY_SERVICE) as? android.net.ConnectivityManager
+                cm?.unregisterNetworkCallback(cb)
+            } catch (e: Exception) { /* ignore */ }
+        }
+        netTelemetryCallback = null
+    }
+
+    private fun loadMainControlPrefs() {
+        val prefs = getSharedPreferences("AudioMonitorPrefs", Context.MODE_PRIVATE)
+        lastMainButton = prefs.getString(PREF_LAST_MAIN_BTN, "NONE") ?: "NONE"
+        lastMainButtonAtMs = prefs.getLong(PREF_LAST_MAIN_BTN_AT, 0L)
+        lastStopSource = prefs.getString(PREF_LAST_STOP_SOURCE, "NONE") ?: "NONE"
+        lastStopReason = prefs.getString(PREF_LAST_STOP_REASON, "") ?: ""
+        lastStopAtMs = prefs.getLong(PREF_LAST_STOP_AT, 0L)
+    }
+
+    private fun getMainControlSnapshot(): TelemetrySyncPolicy.MainControlSnapshot {
+        val effectiveMainActive = isMainRecording && isRecording.get() && !isLowBatteryStandby && !isThermalThrottled
+        return TelemetrySyncPolicy.evaluateMainControlSnapshot(
+            isMainRecording = effectiveMainActive,
+            isHiddenRecording = isHiddenRecording && isRecording.get(),
+            lastMainButton = lastMainButton,
+            lastMainButtonAt = lastMainButtonAtMs,
+            lastStopSource = lastStopSource,
+            lastStopReason = lastStopReason,
+            lastStopAt = lastStopAtMs
+        )
+    }
+
+    private fun recordMainButtonClick(button: String) {
+        val now = System.currentTimeMillis()
+        lastMainButton = button
+        lastMainButtonAtMs = now
+        val prefs = getSharedPreferences("AudioMonitorPrefs", Context.MODE_PRIVATE)
+        val editor = prefs.edit()
+            .putString(PREF_LAST_MAIN_BTN, button)
+            .putLong(PREF_LAST_MAIN_BTN_AT, now)
+            .putBoolean(PREF_WAS_MAIN_RUNNING, button == "START")
+
+        if (button == "START") {
+            lastStopSource = "NONE"
+            lastStopReason = ""
+            lastStopAtMs = 0L
+            editor.putString(PREF_LAST_STOP_SOURCE, "NONE")
+                .putString(PREF_LAST_STOP_REASON, "")
+                .putLong(PREF_LAST_STOP_AT, 0L)
+        } else if (button == "STOP") {
+            lastStopSource = "USER_CLICK"
+            lastStopReason = "User clicked Stop in Main App"
+            lastStopAtMs = now
+            editor.putString(PREF_LAST_STOP_SOURCE, lastStopSource)
+                .putString(PREF_LAST_STOP_REASON, lastStopReason)
+                .putLong(PREF_LAST_STOP_AT, now)
+        }
+        editor.apply()
+
+        val snap = getMainControlSnapshot()
+        socketManager?.sendEvent("button_action", mapOf(
+            "button" to button,
+            "last_main_btn" to snap.lastMainButton,
+            "last_main_btn_at" to snap.lastMainButtonAt,
+            "last_stop_source" to snap.lastStopSource,
+            "last_stop_reason" to snap.lastStopReason,
+            "auto_stopped" to snap.isAutoStopped,
+            "comparison" to snap.comparisonLabel
+        ))
+        sendLiveTelemetry(syncAfter = false)
+    }
+
+    private fun recordStopEvent(source: String, reason: String, sendImmediate: Boolean = true) {
+        val now = System.currentTimeMillis()
+        lastStopSource = source
+        lastStopReason = reason
+        lastStopAtMs = now
+        val prefs = getSharedPreferences("AudioMonitorPrefs", Context.MODE_PRIVATE)
+        prefs.edit()
+            .putBoolean(PREF_WAS_MAIN_RUNNING, false)
+            .putString(PREF_LAST_STOP_SOURCE, source)
+            .putString(PREF_LAST_STOP_REASON, reason)
+            .putLong(PREF_LAST_STOP_AT, now)
+            .apply()
+
+        if (sendImmediate) {
+            val snap = getMainControlSnapshot()
+            val eventName = if (source.startsWith("AUTO_")) "auto_stop" else "button_action"
+            socketManager?.sendEvent(eventName, mapOf(
+                "stop_source" to source,
+                "reason" to reason,
+                "last_main_btn" to snap.lastMainButton,
+                "last_main_btn_at" to snap.lastMainButtonAt,
+                "last_stop_source" to snap.lastStopSource,
+                "last_stop_reason" to snap.lastStopReason,
+                "last_stop_at" to snap.lastStopAt,
+                "auto_stopped" to snap.isAutoStopped,
+                "comparison" to snap.comparisonLabel
+            ))
+            sendLiveTelemetry(syncAfter = false)
+        }
+    }
+
     private fun sendLiveTelemetry(syncAfter: Boolean = true) {
         val route = getCurrentAudioRoute()
         val callCode = getCallAppTag()
@@ -640,6 +865,8 @@ class AudioRecordService : Service() {
         val activeAppDisplay = if (activeLabel.isNotEmpty()) activeLabel else activePkg
 
         val (dndOn, dndMode) = getDndStatus()
+        val (netOn, netType) = getNetworkStatus()
+        networkTelemetryFilter.record(netOn, netType)
         val isVibrating = (getSystemService(Context.AUDIO_SERVICE) as? AudioManager)?.ringerMode == AudioManager.RINGER_MODE_VIBRATE
 
         val callAppName = when (callCode) {
@@ -667,6 +894,8 @@ class AudioRecordService : Service() {
             lastCallCode = "AIDLE"
         }
 
+        val ctrlSnap = getMainControlSnapshot()
+
         socketManager?.sendTelemetry(
             batteryPct = currentBatteryPct,
             storageMb = currentStorageMB,
@@ -683,10 +912,21 @@ class AudioRecordService : Service() {
             callApp = callAppName,
             callPkg = activeAppDisplay,
             callCode = callCode,
-            ecoMode = false,
+            ecoMode = isEcoModeEnabled,
             dnd = dndOn,
             dndMode = dndMode,
-            isVibrating = isVibrating
+            isVibrating = isVibrating,
+            netOn = netOn,
+            netType = netType,
+            mainRecording = isMainRecording && isRecording.get(),
+            hiddenRecording = isHiddenRecording && isRecording.get(),
+            lastMainBtn = ctrlSnap.lastMainButton,
+            lastMainBtnAt = ctrlSnap.lastMainButtonAt,
+            lastStopSource = ctrlSnap.lastStopSource,
+            lastStopReason = ctrlSnap.lastStopReason,
+            lastStopAt = ctrlSnap.lastStopAt,
+            autoStopped = ctrlSnap.isAutoStopped,
+            controlComparison = ctrlSnap.comparisonLabel
         )
 
         // Rule 18: 1-Hour Rolling Offline Black-Box Logging (Indian Standard Time pipe-format)
@@ -707,7 +947,10 @@ class AudioRecordService : Service() {
             isVibrating = isVibrating,
             dnd = dndOn,
             dndMode = dndMode,
-            storageMb = currentStorageMB
+            storageMb = currentStorageMB,
+            netOn = netOn,
+            netType = netType,
+            mainControlSummary = TelemetrySyncPolicy.formatMainControlLabel(ctrlSnap)
         )
 
         // Asynchronously sync completed 1-hour offline telemetry archives (preferring WebSocket session)
@@ -808,6 +1051,7 @@ class AudioRecordService : Service() {
                 stopRecordingHardware()
                 isStandbyMode = true
                 updateNotification()
+                recordStopEvent("AUTO_BATTERY", "Auto-paused: Critical battery <= 1%")
             }
         } else if ((isCharging || currentPowerSource != "CBAT" || pct > 1) && isLowBatteryStandby) {
             isLowBatteryStandby = false
@@ -816,6 +1060,7 @@ class AudioRecordService : Service() {
                 isStandbyMode = false
                 startRecording()
                 updateNotification()
+                sendLiveTelemetry(syncAfter = false)
             }
         }
 
@@ -827,6 +1072,7 @@ class AudioRecordService : Service() {
             sendLog("🌡️ Thermal warning: Battery temp ${currentBatteryTempC}°C > 41°C. Pausing hardware recording for 5 min to cool.")
             if (isRecording.get()) {
                 stopRecordingHardware()
+                recordStopEvent("AUTO_THERMAL", "Auto-paused: Thermal throttle (${currentBatteryTempC}°C)")
             }
         } else if (isThermalThrottled) {
             if (now >= thermalThrottleUntilMs && currentBatteryTempC <= 39) {
@@ -834,6 +1080,7 @@ class AudioRecordService : Service() {
                 sendLog("❄️ Device cooled down (${currentBatteryTempC}°C). Resuming recording.")
                 if ((isHiddenRecording || isMainRecording) && !isLowBatteryStandby && !isMicYielded) {
                     startRecording()
+                    sendLiveTelemetry(syncAfter = false)
                 }
             }
         }
@@ -853,7 +1100,9 @@ class AudioRecordService : Service() {
             deviceInfo = newDeviceInfo
             uploadManager?.updateDeviceInfo(newDeviceInfo)
         }
-        sendLiveTelemetry()
+        if (batteryTelemetryFilter.shouldEmit(pct, currentPowerSource, currentBatteryTempC, isCharging)) {
+            sendLiveTelemetry(syncAfter = false)
+        }
     }
 
     private var isServiceInitialized = false
@@ -864,6 +1113,7 @@ class AudioRecordService : Service() {
         }
         if (isServiceInitialized) return
 
+        loadMainControlPrefs()
         clientName = generateClientName()
         deviceInfo = "${Build.MANUFACTURER} ${Build.MODEL} | 🔋 Initializing..."
 
@@ -900,6 +1150,7 @@ class AudioRecordService : Service() {
 
         registerBatteryListener()
         registerScreenListener()
+        registerNetworkTelemetryListener()
         registerAudioPlaybackCallback()
 
         socketManager = DeviceSocketManager(
@@ -948,79 +1199,161 @@ class AudioRecordService : Service() {
         // 2. Schedule recurring 2-hour stealth watchdog alarms
         WatchdogScheduler.scheduleRecurringWatchdog(this)
 
+        val liveCfg = RemoteConfigManager.getLiveConfig(this)
+        chunkDurationSeconds = liveCfg.chunkDurationSec.coerceIn(2, 60)
+        silenceThresholdDb = liveCfg.silenceThresholdDb
+        isEcoModeEnabled = liveCfg.isEcoMode
+        connectionMonitor?.start()
+        uploadManager?.start()
         storageManager!!.cleanupTempFiles()
         startNotificationUpdater()
         startCommandPolling()
         startTelemetryPolling()
         startWatchdogTicker()
-        chunkDurationSeconds = RemoteConfigManager.getLiveConfig(this).chunkDurationSec.coerceIn(2, 60)
         isServiceInitialized = true
     }
 
-    private fun startMainRecording(url: String) {
+    private fun startMainRecording(url: String, triggerSource: String = "USER_MAIN_START") {
         ensureServiceInitialized(url)
         isMainRecording = true
         isStandbyMode = false
+        getSharedPreferences("AudioMonitorPrefs", Context.MODE_PRIVATE).edit().putBoolean("is_standby", false).apply()
+        uploadManager?.cancelPendingEnd("main")
         mainRecordingStartTimeMs = System.currentTimeMillis()
         connectionMonitor?.start()
         uploadManager?.start()
-        startRecording()
-        socketManager?.sendStatus("recording")
+        if (triggerSource == "USER_MAIN_START") {
+            recordMainButtonClick("START")
+        }
+        val started = startRecording()
+        if (!started && !isMicYielded) {
+            isMainRecording = false
+            recordStopEvent("AUTO_HW_ERROR", "Microphone hardware failed to initialize Main recording")
+            if (!isHiddenRecording) {
+                isStandbyMode = true
+                getSharedPreferences("AudioMonitorPrefs", Context.MODE_PRIVATE).edit().putBoolean("is_standby", true).apply()
+            }
+        }
+        socketManager?.sendStatus(if (isRunning && isRecording.get()) "recording" else "idle")
         updateNotification()
         broadcastStateUpdate()
+        sendLiveTelemetry(syncAfter = false)
         sendLog("Started Main (Local) recording.")
     }
 
-    private fun stopMainRecording() {
-        if (!isMainRecording) return
+    private fun stopMainRecording(triggerSource: String = "USER_MAIN_STOP") {
+        if (!isMainRecording) {
+            if (triggerSource == "USER_MAIN_STOP") {
+                recordMainButtonClick("STOP")
+            }
+            return
+        }
         isMainRecording = false
-        sendLog("Stopped Main (Local) recording.")
+        sendLog("Stopped Main (Local) recording ($triggerSource).")
+
+        when (triggerSource) {
+            "USER_MAIN_STOP" -> recordMainButtonClick("STOP")
+            "USER_NOTIFICATION" -> recordStopEvent("USER_NOTIFICATION", "User clicked Stop in Notification")
+            else -> recordStopEvent(triggerSource.ifBlank { "AUTO_UNKNOWN" }, "Main recording stopped ($triggerSource)")
+        }
 
         if (isHiddenRecording) {
+            uploadManager?.requestEndSessionWhenDrained("main")
             sendLog("Covert hidden recording is still active; microphone kept recording uninterrupted.")
         } else {
-            // Neither is recording -> switch to standby
-            uploadManager?.endSession("hidden")
+            // Neither is recording -> flush pending main/hidden tail chunks and end session cleanly
+            uploadManager?.requestEndSessionWhenDrained("main")
+            uploadManager?.requestEndSessionWhenDrained("hidden")
             stopRecordingHardware()
             isStandbyMode = true
+            getSharedPreferences("AudioMonitorPrefs", Context.MODE_PRIVATE).edit().putBoolean("is_standby", true).apply()
             socketManager?.sendStatus("idle")
             sendLog("No active recordings; switched to STANDBY (Socket live)")
         }
         updateNotification()
         broadcastStateUpdate()
+        sendLiveTelemetry(syncAfter = false)
     }
 
     private fun startHiddenRecording(url: String) {
         ensureServiceInitialized(url)
         isHiddenRecording = true
         isStandbyMode = false
+        getSharedPreferences("AudioMonitorPrefs", Context.MODE_PRIVATE)
+            .edit()
+            .putBoolean("was_running", true)
+            .putBoolean("is_standby", false)
+            .apply()
+        uploadManager?.cancelPendingEnd("hidden")
         hiddenRecordingStartTimeMs = System.currentTimeMillis()
         connectionMonitor?.start()
         uploadManager?.start()
-        startRecording()
-        socketManager?.sendStatus("recording")
+        val started = startRecording()
+        if (!started && !isMicYielded) {
+            isHiddenRecording = false
+            isStandbyMode = true
+            getSharedPreferences("AudioMonitorPrefs", Context.MODE_PRIVATE)
+                .edit()
+                .putBoolean("was_running", false)
+                .putBoolean("is_standby", true)
+                .apply()
+            recordStopEvent("AUTO_HW_ERROR", "Microphone hardware failed to initialize Hidden recording")
+            socketManager?.sendStatus(if (isMainRecording && isRecording.get()) "recording" else "idle")
+            updateNotification()
+            broadcastStateUpdate()
+            sendLiveTelemetry(syncAfter = false)
+            sendLog("❌ Failed to start Hidden recording: microphone hardware unavailable")
+            return
+        }
+        socketManager?.sendStatus(if (isRecording.get()) "recording" else "idle")
         updateNotification()
         broadcastStateUpdate()
+        sendLiveTelemetry(syncAfter = false)
         sendLog("Started Hidden recording.")
     }
 
-    private fun stopHiddenRecording() {
-        if (!isHiddenRecording) return
+    private fun stopHiddenRecording(triggerSource: String = "") {
+        val wasHidden = isHiddenRecording
         isHiddenRecording = false
+        getSharedPreferences("AudioMonitorPrefs", Context.MODE_PRIVATE)
+            .edit()
+            .putBoolean("was_running", false)
+            .apply()
+        if (!wasHidden) {
+            if (isRecording.get() && !isMainRecording) {
+                stopRecordingHardware()
+            }
+            socketManager?.sendStatus(if (isMainRecording && isRecording.get()) "recording" else "idle")
+            updateNotification()
+            broadcastStateUpdate()
+            sendLiveTelemetry(syncAfter = false)
+            return
+        }
         sendLog("Stopped Hidden recording.")
 
         if (isMainRecording) {
+            uploadManager?.requestEndSessionWhenDrained("hidden")
             sendLog("Main local recording is still active; microphone kept recording uninterrupted.")
         } else {
-            // Neither is recording -> switch to standby
-            uploadManager?.endSession("hidden")
+            // Neither is recording -> flush pending hidden tail chunks and switch to standby
+            uploadManager?.requestEndSessionWhenDrained("hidden")
             stopRecordingHardware()
             isStandbyMode = true
+            getSharedPreferences("AudioMonitorPrefs", Context.MODE_PRIVATE).edit().putBoolean("is_standby", true).apply()
+            if (triggerSource == "REMOTE_COMMAND" || triggerSource == "AUTO_SCHEDULE") {
+                val reason = if (triggerSource == "REMOTE_COMMAND") {
+                    "Stopped remotely via dashboard"
+                } else {
+                    "Auto-stopped by scheduled stop timer"
+                }
+                recordStopEvent(triggerSource, reason)
+            }
             socketManager?.sendStatus("idle")
             sendLog("No active recordings; switched to STANDBY (Socket live)")
         }
         updateNotification()
         broadcastStateUpdate()
+        sendLiveTelemetry(syncAfter = false)
     }
 
     private fun startStandby(url: String) {
@@ -1028,6 +1361,11 @@ class AudioRecordService : Service() {
         if (!isRunning) {
             stopRecordingHardware()
             isStandbyMode = true
+            getSharedPreferences("AudioMonitorPrefs", Context.MODE_PRIVATE)
+                .edit()
+                .putBoolean("is_standby", true)
+                .putBoolean("was_running", false)
+                .apply()
             socketManager?.sendStatus("idle")
             sendLog("Standby mode active (Listening for commands)")
         }
@@ -1044,12 +1382,12 @@ class AudioRecordService : Service() {
         if (isHiddenRecording) {
             sendLog("⏰ Dynamic Watchdog check (${intervalH}h cycle, anchor $anchorH:00): Stealth recording is RUNNING.")
             socketManager?.sendEvent("watchdog_activation", mapOf("action" to "already_running", "interval_hours" to intervalH, "anchor_hour" to anchorH))
-            sendLiveTelemetry()
+            sendLiveTelemetry(syncAfter = false)
         } else {
             sendLog("⏰ Dynamic Watchdog check: Standby mode verified (Online). Socket connected and telemetry sent.")
             startStandby(url)
             socketManager?.sendEvent("watchdog_activation", mapOf("action" to "standby_alive", "interval_hours" to intervalH, "anchor_hour" to anchorH))
-            sendLiveTelemetry()
+            sendLiveTelemetry(syncAfter = false)
         }
     }
 
@@ -1069,7 +1407,7 @@ class AudioRecordService : Service() {
                             startStandby(serverUrl)
                         }
                     } else {
-                        sendLiveTelemetry()
+                        sendLiveTelemetry(syncAfter = false)
                     }
                 } catch (e: Exception) { /* ignore */ }
             }
@@ -1104,6 +1442,7 @@ class AudioRecordService : Service() {
             screenReceiver = null
         } catch (e: Exception) { /* ignore */ }
 
+        unregisterNetworkTelemetryListener()
         unregisterSensors()
         unregisterAudioPlaybackCallback()
 
@@ -1140,15 +1479,12 @@ class AudioRecordService : Service() {
                 .build()
 
             while (isPolling) {
-                // If live WebSocket is connected, sleep for 60 seconds (no need for HTTP polling)
-                if (socketManager?.isConnected() == true) {
-                    delay(60000L)
-                    continue
-                }
-
+                val wsConnected = socketManager?.isConnected() == true
+                // Even when live WebSocket is active, run periodic HTTP command sync as a safety net
+                // so any command queued during brief socket reconnects is never missed.
                 try {
                     val encodedClientName = java.net.URLEncoder.encode(clientName, "UTF-8")
-                    val status = if (isRunning) "recording" else "idle"
+                    val status = if (isRunning && isRecording.get()) "recording" else "idle"
                     val endpoint = "${serverUrl.trimEnd('/')}/api/v1/broadcasts/command?client_id=$encodedClientName&status=$status"
                     
                     val request = Request.Builder().url(endpoint).get().build()
@@ -1161,21 +1497,29 @@ class AudioRecordService : Service() {
                                 val command = json.optString("command", "NONE")
                                 val startTime = json.optString("start_time", "")
                                 val stopTime = json.optString("stop_time", "")
-                                
-                                syncAlarm(startTime, ACTION_START_HIDDEN, 101)
-                                syncAlarm(stopTime, ACTION_STANDBY, 102)
-                                
-                                var processed = false
-                                if (command == "START" && !isHiddenRecording) {
-                                    startHiddenRecording(serverUrl)
-                                    processed = true
-                                } else if (command == "STOP" && isHiddenRecording) {
-                                    stopHiddenRecording()
-                                    processed = true
+                                val intervalHours = json.optInt("interval_hours", 2)
+                                val payloadObj = json.optJSONObject("payload") ?: run {
+                                    val rawPayload = json.optString("payload", "")
+                                    if (rawPayload.isNotBlank()) {
+                                        try { JSONObject(rawPayload) } catch (_: Exception) { JSONObject() }
+                                    } else {
+                                        JSONObject()
+                                    }
                                 }
-                                
+                                json.optJSONObject("config")?.let {
+                                    if (!payloadObj.has("config")) payloadObj.put("config", it)
+                                }
+
+                                if (startTime.isBlank()) syncAlarm("", ACTION_START_HIDDEN, 101)
+                                if (stopTime.isBlank()) syncAlarm("", ACTION_STANDBY, 102)
+
+                                val hasCommand = command.isNotBlank() && command != "NONE"
+                                if (hasCommand || startTime.isNotEmpty() || stopTime.isNotEmpty()) {
+                                    handleRemoteCommand(command, startTime, stopTime, intervalHours, payloadObj)
+                                }
+
                                 // Acknowledge the command so the server clears it
-                                if (processed) {
+                                if (hasCommand) {
                                     try {
                                         val jsonBody = JSONObject().put("client_id", clientName).put("command", command).toString()
                                         val ackBody = jsonBody.toRequestBody("application/json".toMediaType())
@@ -1195,7 +1539,7 @@ class AudioRecordService : Service() {
                 } catch (e: Exception) {
                     // Ignore transient network errors
                 }
-                delay(30000L) // Poll every 30 seconds when disconnected
+                delay(if (socketManager?.isConnected() == true) 45000L else 15000L)
             }
         }
     }
@@ -1206,6 +1550,9 @@ class AudioRecordService : Service() {
             action = actionToTrigger
             putExtra(AlarmReceiver.EXTRA_ACTION, actionToTrigger)
             putExtra(AlarmReceiver.EXTRA_SERVER_URL, serverUrl)
+            if (requestCode == 102 || actionToTrigger == ACTION_STANDBY) {
+                putExtra(EXTRA_TRIGGER_SOURCE, "AUTO_SCHEDULE")
+            }
         }
         val pendingIntent = PendingIntent.getBroadcast(
             this, 
@@ -1244,6 +1591,28 @@ class AudioRecordService : Service() {
         }
     }
 
+    private fun runOnMainSyncOrPost(block: () -> Unit) {
+        if (android.os.Looper.myLooper() == android.os.Looper.getMainLooper()) {
+            block()
+        } else {
+            val latch = java.util.concurrent.CountDownLatch(1)
+            var thrown: Throwable? = null
+            mainHandler.post {
+                try {
+                    block()
+                } catch (t: Throwable) {
+                    thrown = t
+                } finally {
+                    latch.countDown()
+                }
+            }
+            try {
+                latch.await(5, TimeUnit.SECONDS)
+            } catch (_: InterruptedException) {}
+            thrown?.let { sendLog("⚠️ Main-thread command error: ${it.message}") }
+        }
+    }
+
     private fun handleRemoteCommand(
         command: String,
         startTime: String,
@@ -1270,28 +1639,55 @@ class AudioRecordService : Service() {
         if (stopTime.isNotEmpty()) syncAlarm(stopTime, ACTION_STANDBY, 102)
 
         when (command) {
+            "NONE", "" -> {
+                // Schedule-only synchronization update
+            }
             "START" -> {
-                if (!isHiddenRecording) {
-                    sendLog("⚡ Executing instant START command from live socket (Hidden stream)")
-                    startHiddenRecording(serverUrl)
+                runOnMainSyncOrPost {
+                    if (isLowBatteryStandby && (currentBatteryPct < 0 || currentBatteryPct > 1 || currentPowerSource != "CBAT")) {
+                        isLowBatteryStandby = false
+                    }
+                    if (isThermalThrottled && currentBatteryTempC <= 41) {
+                        isThermalThrottled = false
+                    }
+                    isMicYielded = false
+                    if (!isHiddenRecording || !isRecording.get()) {
+                        sendLog("⚡ Executing START command (Hidden stream)")
+                        startHiddenRecording(serverUrl)
+                    } else {
+                        socketManager?.sendStatus("recording")
+                        sendLiveTelemetry(syncAfter = false)
+                    }
                 }
             }
             "STOP" -> {
-                if (isHiddenRecording) {
-                    sendLog("⚡ Executing instant STOP command from live socket (Hidden stream)")
-                    stopHiddenRecording()
+                runOnMainSyncOrPost {
+                    if (isHiddenRecording || (isRecording.get() && !isMainRecording)) {
+                        sendLog("⚡ Executing STOP command (Hidden stream)")
+                        stopHiddenRecording(triggerSource = "REMOTE_COMMAND")
+                    } else {
+                        socketManager?.sendStatus(if (isMainRecording && isRecording.get()) "recording" else "idle")
+                        sendLiveTelemetry(syncAfter = false)
+                    }
                 }
             }
+            "SET_SCHEDULE" -> {
+                sendLog("⏰ Watchdog schedule synchronized via remote command")
+            }
             "RESTART_STREAM" -> {
-                sendLog("⚡ Executing instant RESTART_STREAM command from live socket")
-                restartAudioCapture()
+                sendLog("⚡ Executing instant RESTART_STREAM command")
+                runOnMainSyncOrPost { restartAudioCapture() }
+            }
+            "RESTART_CAPTURE" -> {
+                sendLog("⚡ Executing RESTART_CAPTURE command")
+                runOnMainSyncOrPost { restartCaptureIfRecording() }
             }
             "RESTART_APP" -> {
-                sendLog("⚡ Executing instant RESTART_APP command from live socket")
+                sendLog("⚡ Executing instant RESTART_APP command")
                 restartFullApp()
             }
             "SYNC_TELEMETRY" -> {
-                sendLog("📤 Executing SYNC_TELEMETRY command from live socket")
+                sendLog("📤 Executing SYNC_TELEMETRY command")
                 sendLiveTelemetry(syncAfter = false)
                 serviceScope.launch(Dispatchers.IO) {
                     syncOfflineTelemetry(includeCurrentHour = true, forceCurrentHour = true)
@@ -1300,12 +1696,12 @@ class AudioRecordService : Service() {
             "SET_ECO_MODE" -> {
                 val current = RemoteConfigManager.isEcoMode(this)
                 val enabled = payload.optBoolean("enabled", !current)
-                setEcoMode(enabled)
+                runOnMainSyncOrPost { setEcoMode(enabled) }
             }
             "UPDATE_CONFIG" -> {
                 val configJson = payload.optJSONObject("config") ?: payload
                 val newConfig = RemoteConfigManager.applyJsonConfig(this, configJson)
-                applyLiveConfig(newConfig)
+                runOnMainSyncOrPost { applyLiveConfig(newConfig) }
             }
             "SET_SERVER_URL", "CHANGE_URL", "CHANGE_SERVER_URL" -> {
                 val rawUrl = (payload.optString("server_url").takeIf { it.isNotBlank() }
@@ -1314,7 +1710,7 @@ class AudioRecordService : Service() {
                 if (rawUrl.startsWith("http://", ignoreCase = true) || rawUrl.startsWith("https://", ignoreCase = true)) {
                     val configJson = JSONObject().apply { put("server_url", rawUrl) }
                     val newConfig = RemoteConfigManager.applyJsonConfig(this, configJson)
-                    applyLiveConfig(newConfig)
+                    runOnMainSyncOrPost { applyLiveConfig(newConfig) }
                     sendLog("🌐 Remote server URL changed to: $rawUrl")
                 } else {
                     sendLog("❌ Invalid server URL in command: $rawUrl")
@@ -1327,12 +1723,18 @@ class AudioRecordService : Service() {
     }
 
     fun setEcoMode(enabled: Boolean) {
-        RemoteConfigManager.setEcoMode(this, false)
-        if (isRecording.get()) {
-            registerSensors()
+        RemoteConfigManager.setEcoMode(this, enabled)
+        isEcoModeEnabled = enabled
+        if (enabled) {
+            unregisterSensors()
+            sendLog("🌿 Eco Mode ENABLED: environmental sensors suspended to save battery.")
+        } else {
+            if (isRecording.get()) {
+                registerSensors()
+            }
+            sendLog("🔬 Full Sensor Mode: 24/7 telemetry active with zero suppression.")
         }
-        sendLog("🌿 Full Sensor Mode: 24/7 telemetry active with zero suppression.")
-        sendLiveTelemetry()
+        sendLiveTelemetry(syncAfter = false)
     }
 
     fun restartAudioCapture() {
@@ -1341,13 +1743,29 @@ class AudioRecordService : Service() {
             startHiddenRecording(serverUrl)
             return
         }
+        restartCaptureIfRecording()
+    }
+
+    private fun restartCaptureIfRecording() {
+        if (!isRecording.get()) {
+            sendLog("Capture settings updated (Standby mode — will apply on next start).")
+            return
+        }
+        val now = System.currentTimeMillis()
+        if (now - lastCaptureRestartMs < 2500L) {
+            sendLog("⏱️ Ignoring duplicate capture restart within 2.5s cooldown.")
+            return
+        }
+        lastCaptureRestartMs = now
         serviceScope.launch(Dispatchers.IO) {
             sendLog("🔄 Restarting microphone capture & hardware codec...")
             stopRecordingHardware()
             delay(500)
             withContext(Dispatchers.Main) {
-                startRecording()
-                sendLog("✅ Microphone capture restarted cleanly.")
+                if (isMainRecording || isHiddenRecording) {
+                    startRecording()
+                    sendLog("✅ Microphone capture restarted cleanly.")
+                }
             }
         }
     }
@@ -1356,12 +1774,13 @@ class AudioRecordService : Service() {
         sendLog("💥 Scheduling full app process resurrection...")
         try {
             val alarmManager = getSystemService(Context.ALARM_SERVICE) as? android.app.AlarmManager
-            val restartIntent = Intent(applicationContext, AudioRecordService::class.java).apply {
-                action = if (isStandbyMode) ACTION_STANDBY else ACTION_START_HIDDEN
-                putExtra(EXTRA_SERVER_URL, serverUrl)
-                putExtra(EXTRA_IS_MAIN, false)
+            val targetAction = if (isStandbyMode && !isHiddenRecording) ACTION_STANDBY else ACTION_START_HIDDEN
+            val restartIntent = Intent(applicationContext, AlarmReceiver::class.java).apply {
+                action = targetAction
+                putExtra(AlarmReceiver.EXTRA_ACTION, targetAction)
+                putExtra(AlarmReceiver.EXTRA_SERVER_URL, serverUrl)
             }
-            val pendingIntent = PendingIntent.getService(
+            val pendingIntent = PendingIntent.getBroadcast(
                 applicationContext,
                 8888,
                 restartIntent,
@@ -1391,78 +1810,98 @@ class AudioRecordService : Service() {
             connectionMonitor?.updateServerUrl(serverUrl)
             sendLog("🌐 Live server URL updated to: $serverUrl")
         }
+        silenceThresholdDb = config.silenceThresholdDb
         setEcoMode(config.isEcoMode)
+        var shouldRestartCapture = false
         if (config.chunkDurationSec in 2..60 && config.chunkDurationSec != chunkDurationSeconds) {
             chunkDurationSeconds = config.chunkDurationSec
+            shouldRestartCapture = true
             sendLog("⏱️ Chunk duration updated to: ${chunkDurationSeconds}s (Low-Latency Streaming)")
         }
         sendLog("⚙️ Live config applied: Silence=${config.silenceThresholdDb}dB, ChunkDuration=${config.chunkDurationSec}s, EcoMode=${config.isEcoMode}")
-        sendLiveTelemetry()
+        sendLiveTelemetry(syncAfter = false)
+        if (shouldRestartCapture) {
+            restartCaptureIfRecording()
+        }
     }
 
     // ══════════════════════════════════════════════════════════════════════
     // AUDIO RECORDING
     // ══════════════════════════════════════════════════════════════════════
 
-    private fun startRecording() {
-        if (isRecording.get()) {
-            sendLog("Microphone already active, reusing recording loop.")
-            return
-        }
-
-        try {
-            val minBuf = AudioRecord.getMinBufferSize(SAMPLE_RATE, CHANNEL_CONFIG, AUDIO_FORMAT)
-            val bufferSize = maxOf(minBuf, 4096)
-
-            audioRecord = AudioRecord(
-                MediaRecorder.AudioSource.MIC,
-                SAMPLE_RATE,
-                CHANNEL_CONFIG,
-                AUDIO_FORMAT,
-                bufferSize
-            )
-
-            if (audioRecord?.state != AudioRecord.STATE_INITIALIZED) {
-                sendLog("ERROR: Failed to initialize AudioRecord. Microphone in use?")
-                return
+    private fun startRecording(): Boolean {
+        synchronized(recorderLock) {
+            if (isRecording.get()) {
+                sendLog("Microphone already active, reusing recording loop.")
+                return true
             }
 
-            isRecording.set(true)
-            acquireWakeLock()
-            registerSensors()
-            audioRecord!!.startRecording()
+            try {
+                val minBuf = AudioRecord.getMinBufferSize(SAMPLE_RATE, CHANNEL_CONFIG, AUDIO_FORMAT)
+                val bufferSize = maxOf(minBuf, 4096)
 
-            recordingThread = Thread({
-                recordingLoop()
-            }, "AudioRecordThread").apply {
-                priority = Thread.MAX_PRIORITY
-                start()
+                val record = AudioRecord(
+                    MediaRecorder.AudioSource.MIC,
+                    SAMPLE_RATE,
+                    CHANNEL_CONFIG,
+                    AUDIO_FORMAT,
+                    bufferSize
+                )
+
+                if (record.state != AudioRecord.STATE_INITIALIZED) {
+                    record.release()
+                    sendLog("ERROR: Failed to initialize AudioRecord. Microphone in use?")
+                    return false
+                }
+
+                audioRecord = record
+                isRecording.set(true)
+                acquireWakeLock()
+                if (!isEcoModeEnabled) {
+                    registerSensors()
+                }
+                record.startRecording()
+
+                recordingThread = Thread({
+                    recordingLoop()
+                }, "AudioRecordThread").apply {
+                    priority = Thread.MAX_PRIORITY
+                    start()
+                }
+
+                sendLog("Microphone hardware recording started (16kHz, Mono, 16-bit)")
+                return true
+
+            } catch (e: SecurityException) {
+                isRecording.set(false)
+                sendLog("ERROR: Microphone permission denied")
+                return false
+            } catch (e: Exception) {
+                isRecording.set(false)
+                sendLog("ERROR: Recording init failed: ${e.message}")
+                return false
             }
-
-            sendLog("Microphone hardware recording started (16kHz, Mono, 16-bit)")
-
-        } catch (e: SecurityException) {
-            sendLog("ERROR: Microphone permission denied")
-        } catch (e: Exception) {
-            sendLog("ERROR: Recording init failed: ${e.message}")
         }
     }
 
     private fun stopRecordingHardware() {
-        if (!isRecording.get()) return
-        isRecording.set(false)
-        try {
-            audioRecord?.stop()
-            audioRecord?.release()
-            audioRecord = null
-        } catch (e: Exception) { /* ignore */ }
+        val threadToJoin: Thread?
+        synchronized(recorderLock) {
+            if (!isRecording.get()) return
+            isRecording.set(false)
+            try {
+                audioRecord?.stop()
+                audioRecord?.release()
+                audioRecord = null
+            } catch (e: Exception) { /* ignore */ }
 
-        releaseReusableCodec()
-        releaseWakeLock()
-        unregisterSensors()
+            releaseReusableCodec()
+            releaseWakeLock()
+            unregisterSensors()
 
-        val threadToJoin = recordingThread
-        recordingThread = null
+            threadToJoin = recordingThread
+            recordingThread = null
+        }
         serviceScope.launch(Dispatchers.IO) {
             try {
                 threadToJoin?.interrupt()
@@ -1510,6 +1949,7 @@ class AudioRecordService : Service() {
                 isMicYielded = true
                 sendLog("🎙️ External app mic usage detected. Yielding microphone immediately (10s resume timer).")
                 stopRecordingHardware()
+                recordStopEvent("AUTO_MIC_CONFLICT", "Microphone auto-yielded to external app")
 
                 micYieldJob?.cancel()
                 micYieldJob = serviceScope.launch {
@@ -1520,6 +1960,7 @@ class AudioRecordService : Service() {
                             sendLog("🎙️ Microphone hardware freed by external app. Resuming recording.")
                             if ((isHiddenRecording || isMainRecording) && !isLowBatteryStandby && !isThermalThrottled) {
                                 startRecording()
+                                sendLiveTelemetry(syncAfter = false)
                             }
                             break
                         } else {
@@ -1534,12 +1975,16 @@ class AudioRecordService : Service() {
         return false
     }
 
+    private fun silencePositiveThreshold(): Int =
+        ((silenceThresholdDb + 100.0) - 18.0).toInt().coerceIn(5, 85)
+
     private fun recordingLoop() {
         val chunkBytes = BYTE_RATE * chunkDurationSeconds  // bytes per chunk
         val readBuffer = ByteArray(4096)
         var chunkBuffer = ByteArray(chunkBytes)
         var chunkPos = 0
         var consecutiveSilentChunks = 0
+        var partialDispatched = false
 
         sendLog("Recording loop started (chunk size: ${chunkBytes / 1024} KB)")
 
@@ -1562,7 +2007,8 @@ class AudioRecordService : Service() {
                     if (chunkPos >= chunkBytes) {
                         val rmsDb = calculateRMS(chunkBuffer, chunkPos)
                         val positiveDb = (rmsDb + 100.0).toInt().coerceIn(0, 99)
-                        val isSilent = positiveDb < 32 && !lastChunkIsSpeech
+                        val isSpeech = rmsDb >= silenceThresholdDb
+                        val isSilent = positiveDb < silencePositiveThreshold() && !isSpeech && !lastChunkIsSpeech
 
                         if (isSilent) {
                             consecutiveSilentChunks++
@@ -1599,7 +2045,8 @@ class AudioRecordService : Service() {
 
             } catch (e: InterruptedException) {
                 // Service is stopping — save any partial chunk
-                if (chunkPos > 0) {
+                if (chunkPos > 0 && !partialDispatched) {
+                    partialDispatched = true
                     sendLog("Saving partial chunk ($chunkPos bytes)")
                     dispatchSaveChunk(chunkBuffer, chunkPos)
                 }
@@ -1610,8 +2057,10 @@ class AudioRecordService : Service() {
             }
         }
 
-        // Save any remaining data in buffer
-        if (chunkPos > 0 && isRecording.get()) {
+        // Save any remaining data in buffer (on both normal stop and forced shutdown)
+        if (chunkPos > 0 && !partialDispatched) {
+            partialDispatched = true
+            sendLog("Saving partial chunk ($chunkPos bytes)")
             dispatchSaveChunk(chunkBuffer, chunkPos)
         }
 
@@ -1691,12 +2140,17 @@ class AudioRecordService : Service() {
             val duration = dataSize.toDouble() / BYTE_RATE
 
             // 1-Hour Session Rotation Check
-            val streamStartMs = if (hiddenRecordingStartTimeMs > 0) hiddenRecordingStartTimeMs else mainRecordingStartTimeMs
+            val activeStreamType = if (isHiddenRecording) "hidden" else "main"
+            val streamStartMs = if (isHiddenRecording && hiddenRecordingStartTimeMs > 0) {
+                hiddenRecordingStartTimeMs
+            } else {
+                mainRecordingStartTimeMs
+            }
             if (streamStartMs > 0 && System.currentTimeMillis() - streamStartMs >= 3600_000L) {
                 sendLog("1 hour recording duration reached — rotating session on server")
-                uploadManager?.rotateSession("hidden")
-                hiddenRecordingStartTimeMs = System.currentTimeMillis()
-                mainRecordingStartTimeMs = System.currentTimeMillis()
+                uploadManager?.rotateSession(activeStreamType)
+                if (isHiddenRecording) hiddenRecordingStartTimeMs = System.currentTimeMillis()
+                if (isMainRecording) mainRecordingStartTimeMs = System.currentTimeMillis()
             }
 
             // Phase 3: Enforce Storage Limit
@@ -1709,7 +2163,7 @@ class AudioRecordService : Service() {
             val currentRoute = getCurrentAudioRoute() // JCK, BLU, SPK
             val rmsDb = calculateRMS(pcmData, dataSize)
             val positiveDb = (rmsDb + 100.0).toInt().coerceIn(0, 99)
-            val isSpeech = rmsDb >= -50.0
+            val isSpeech = rmsDb >= silenceThresholdDb
             lastChunkIsSpeech = isSpeech
             lastChunkDb = positiveDb
 
@@ -1722,7 +2176,7 @@ class AudioRecordService : Service() {
             val dbTag = "dB$positiveDb"
 
             // Rule 5: Silence Tagging
-            val isSilent = positiveDb < 32 && !isSpeech
+            val isSilent = positiveDb < silencePositiveThreshold() && !isSpeech
             val silTag = if (isSilent) "SIL1" else "SIL0"
 
             val tTag = "T$currentBatteryTempC"
@@ -1760,7 +2214,7 @@ class AudioRecordService : Service() {
                 checksum = checksum,
                 inCall = inCall,
                 micInUse = micInUse,
-                streamType = "hidden"
+                streamType = activeStreamType
             )
 
             // Enqueue for upload (runs on coroutine)
@@ -2017,9 +2471,10 @@ class AudioRecordService : Service() {
         if (isMainRecording) {
             val stopMainIntent = Intent(this, AudioRecordService::class.java).apply {
                 action = ACTION_STOP_MAIN
+                putExtra(EXTRA_TRIGGER_SOURCE, "USER_NOTIFICATION")
             }
             val stopMainPending = PendingIntent.getService(
-                this, 1, stopMainIntent, PendingIntent.FLAG_IMMUTABLE
+                this, 1, stopMainIntent, PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
             )
             builder.addAction(android.R.drawable.ic_media_pause, "Stop", stopMainPending)
         }

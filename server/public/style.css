@@ -234,11 +234,18 @@ body {
     transition: all 0.2s ease;
 }
 
-.live-pill.active {
+.live-pill.active,
+.live-pill--active {
     background: rgba(16, 185, 129, 0.15);
     color: var(--live-green);
     border: 1px solid rgba(16, 185, 129, 0.3);
     box-shadow: 0 0 10px var(--live-glow);
+}
+
+.live-pill--vod {
+    background: rgba(99, 102, 241, 0.15);
+    color: var(--accent, #818cf8);
+    border: 1px solid rgba(99, 102, 241, 0.3);
 }
 
 /* Selector Box */
@@ -1435,5 +1442,231 @@ body {
 
 .stealth-latency-btn.active span:last-child {
     color: #ddd6fe !important;
+}
+
+/* ── Live Logs Panel & Tabbed Navigation ── */
+.section-card--livelogs {
+    border-top: 2px solid rgba(125, 211, 252, 0.45);
+    overflow: hidden;
+}
+
+.log-tabs-bar {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    flex-wrap: wrap;
+    padding: 5px;
+    background: rgba(0, 0, 0, 0.32);
+    border: 1px solid rgba(255, 255, 255, 0.08);
+    border-radius: 11px;
+    margin-bottom: 10px;
+}
+
+.log-tab {
+    background: transparent;
+    border: 1px solid transparent;
+    color: var(--text-muted);
+    padding: 6px 11px;
+    border-radius: 8px;
+    font-size: 12px;
+    font-weight: 600;
+    font-family: var(--font-body);
+    cursor: pointer;
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    transition: all 0.18s ease;
+    white-space: nowrap;
+}
+
+.log-tab:hover {
+    color: #ffffff;
+    background: rgba(255, 255, 255, 0.06);
+}
+
+.log-tab.active {
+    background: linear-gradient(135deg, rgba(56, 189, 248, 0.2), rgba(124, 92, 252, 0.2));
+    border-color: rgba(125, 211, 252, 0.45);
+    color: #e0f2fe;
+    box-shadow: 0 2px 10px rgba(56, 189, 248, 0.16);
+}
+
+.log-tab__count {
+    font-size: 10px;
+    font-weight: 700;
+    padding: 1px 6px;
+    border-radius: 999px;
+    background: rgba(255, 255, 255, 0.08);
+    color: #9ca3af;
+    font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+}
+
+.log-tab.active .log-tab__count {
+    background: rgba(125, 211, 252, 0.22);
+    color: #7dd3fc;
+}
+
+.livelog-actions-row {
+    display: flex;
+    align-items: center;
+    gap: 7px;
+    flex-wrap: wrap;
+    margin-bottom: 10px;
+}
+
+.livelog-btn {
+    background: rgba(255, 255, 255, 0.05);
+    border: 1px solid rgba(255, 255, 255, 0.14);
+    color: #d1d5db;
+    border-radius: 8px;
+    padding: 5px 11px;
+    font-size: 12px;
+    font-weight: 600;
+    font-family: var(--font-body);
+    cursor: pointer;
+    transition: all 0.16s ease;
+}
+
+.livelog-btn:hover {
+    background: rgba(255, 255, 255, 0.11);
+    color: #ffffff;
+}
+
+.livelog-btn--info {
+    background: rgba(125, 211, 252, 0.12);
+    border-color: rgba(125, 211, 252, 0.35);
+    color: #7dd3fc;
+}
+
+.livelog-btn--green {
+    background: rgba(16, 185, 129, 0.12);
+    border-color: rgba(16, 185, 129, 0.4);
+    color: #6ee7b7;
+}
+
+.livelog-btn--purple {
+    background: rgba(167, 139, 250, 0.12);
+    border-color: rgba(167, 139, 250, 0.35);
+    color: #c4b5fd;
+}
+
+.livelog-count-label {
+    font-size: 11px;
+    color: var(--text-muted);
+    margin-left: auto;
+    font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+}
+
+.livelog-box {
+    height: 240px;
+    min-height: 150px;
+    max-height: 520px;
+    resize: vertical;
+    overflow-y: auto;
+    background: #05050c;
+    border: 1px solid rgba(125, 211, 252, 0.22);
+    border-radius: 10px;
+    padding: 10px 12px;
+    font-family: 'SF Mono', 'Cascadia Mono', Consolas, Menlo, monospace;
+    font-size: 11.5px;
+    line-height: 1.55;
+    white-space: pre-wrap;
+    word-break: break-word;
+}
+
+.livelog-empty {
+    color: #6b7280;
+    font-family: var(--font-body);
+    font-size: 12px;
+    text-align: center;
+    padding: 28px 12px;
+}
+
+.livelog-legend {
+    margin-top: 8px;
+    font-size: 11px;
+    color: var(--text-muted);
+    display: flex;
+    flex-wrap: wrap;
+    gap: 10px;
+}
+
+/* ── Session List Pagination Bar ── */
+.pagination-bar {
+    margin-top: 14px;
+    padding-top: 12px;
+    border-top: 1px solid var(--border-color);
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+    flex-wrap: wrap;
+}
+
+.pagination-bar__info {
+    font-size: 12px;
+    color: var(--text-muted);
+}
+
+.pagination-bar__btn {
+    background: rgba(124, 92, 252, 0.15);
+    border: 1px solid rgba(124, 92, 252, 0.4);
+    color: #ddd6fe;
+    padding: 8px 16px;
+    border-radius: 10px;
+    font-size: 12.5px;
+    font-weight: 600;
+    font-family: var(--font-body);
+    cursor: pointer;
+    transition: all 0.2s ease;
+}
+
+.pagination-bar__btn:hover:not(:disabled) {
+    background: rgba(124, 92, 252, 0.28);
+    border-color: #a78bfa;
+    color: #ffffff;
+    transform: translateY(-1px);
+}
+
+.pagination-bar__btn:disabled {
+    opacity: 0.5;
+    cursor: wait;
+}
+
+/* ── Fast Loading Skeleton Cards ── */
+@keyframes skeletonPulse {
+    0%, 100% { opacity: 0.42; }
+    50% { opacity: 0.78; }
+}
+
+.skeleton-card {
+    height: 112px;
+    border-radius: 16px;
+    border: 1px solid rgba(255, 255, 255, 0.06);
+    background: linear-gradient(135deg, rgba(255, 255, 255, 0.04), rgba(124, 92, 252, 0.06));
+    animation: skeletonPulse 1.3s ease-in-out infinite;
+    list-style: none;
+}
+
+@media (max-width: 768px) {
+    body {
+        padding: 10px;
+    }
+    .header {
+        flex-wrap: wrap;
+        gap: 12px;
+        padding: 12px 14px;
+    }
+    .view-switch {
+        flex-wrap: wrap;
+        width: 100%;
+    }
+    .section-card {
+        padding: 15px;
+        border-radius: 16px;
+    }
+    .livelog-box {
+        height: 200px;
+    }
 }
 

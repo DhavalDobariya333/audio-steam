@@ -71,7 +71,13 @@
                 const total = chunks.length;
                 const results = new Array(total);
                 let completed = 0;
+                let failed = 0;
                 let currentIndex = 0;
+
+                if (total === 0) {
+                    self.postMessage({ type: 'ALL_DONE', payload: { results, filenames: chunks, completed: 0, failed: 0, total: 0 } });
+                    return;
+                }
 
                 return new Promise((resolve) => {
                     const processNext = async () => {
@@ -97,6 +103,7 @@
                                     data,
                                     filename,
                                     completed,
+                                    failed,
                                     total,
                                     size: data.length,
                                     isDirectToDisk,
@@ -108,16 +115,17 @@
                                 results[index] = data;
                             }
                         } catch (err) {
+                            failed++;
                             if (!isCancelled) {
                                 self.postMessage({
                                     type: 'CHUNK_ERROR',
-                                    payload: { index, filename, error: err.message }
+                                    payload: { index, filename, error: err.message, completed, failed, total }
                                 });
                             }
                         }
                         
-                        if (completed === total) {
-                            self.postMessage({ type: 'ALL_DONE', payload: { results, filenames: chunks } });
+                        if (completed + failed === total) {
+                            self.postMessage({ type: 'ALL_DONE', payload: { results, filenames: chunks, completed, failed, total } });
                             resolve();
                         } else {
                             processNext();
@@ -139,6 +147,7 @@
     let worker = null;
     let isDownloading = false;
     let isPaused = false;
+    let isBatchCancelled = false;
     let currentSession = null;
     let batchQueue = [];
     let currentBatchIndex = 0;
@@ -556,19 +565,22 @@
             const { type, payload } = e.data;
 
             if (type === 'CHUNK_DONE') {
-                const { completed, total, size, displayIndex, filename } = payload;
-                const pct = Math.round((completed / total) * 100);
+                const { completed, failed = 0, total, size, displayIndex, filename } = payload;
+                const finished = completed + failed;
+                const pct = total > 0 ? Math.round((finished / total) * 100) : 100;
 
                 ui.barFill.style.width = `${pct}%`;
-                ui.progTxt.textContent = `${completed} / ${total} chunks (${pct}%)`;
+                ui.progTxt.textContent = `${finished} / ${total} chunks (${pct}%)`;
 
-                // Calculate speed
+                // Calculate aggregate speed across parallel workers
+                lastBytes += size;
                 const now = Date.now();
                 const deltaT = (now - lastTime) / 1000;
                 if (deltaT >= 0.5) {
-                    const mbps = (size / 1024 / 1024) / deltaT;
+                    const mbps = (lastBytes / 1024 / 1024) / deltaT;
                     ui.speedTxt.textContent = `⚡ ${mbps.toFixed(1)} MB/s`;
                     ui.pillSpeed.textContent = `${mbps.toFixed(1)} MB/s`;
+                    lastBytes = 0;
                     lastTime = now;
                 }
 
@@ -577,14 +589,24 @@
                 log(`✓ [${displayIndex}/${total}] ${filename} (${(size / 1024).toFixed(1)} KB)`);
             }
 
+            if (type === 'CHUNK_ERROR') {
+                const { completed = 0, failed = 1, total: chunkTotal = total, filename, error } = payload;
+                const finished = completed + failed;
+                const pct = chunkTotal > 0 ? Math.round((finished / chunkTotal) * 100) : 100;
+                ui.barFill.style.width = `${pct}%`;
+                ui.progTxt.textContent = `${finished} / ${chunkTotal} chunks (${pct}%)`;
+                ui.statusMsg.textContent = `Chunk failed: ${filename}`;
+                log(`✗ Failed ${filename}: ${error}`, true);
+            }
+
             if (type === 'ALL_DONE') {
-                log('All chunks downloaded! Packaging output...');
+                log('All chunks processed! Packaging output...');
                 ui.statusMsg.textContent = 'Building final package...';
 
-                const { results, filenames } = payload;
+                const { results, filenames, completed = total, failed = 0 } = payload;
 
                 if (selectedFormat === 'merge') {
-                    // Combine chunks into single audio file
+                    // Combine MPEG-TS segments into a single streamable .ts file
                     const totalBytes = results.reduce((acc, r) => acc + (r ? r.length : 0), 0);
                     const merged = new Uint8Array(totalBytes);
                     let offset = 0;
@@ -594,7 +616,7 @@
                             offset += arr.length;
                         }
                     }
-                    triggerBrowserDownload(new Blob([merged], { type: 'audio/mp4' }), `${finalBaseName}.aac`);
+                    triggerBrowserDownload(new Blob([merged], { type: 'video/MP2T' }), `${finalBaseName}.ts`);
                 } else {
                     // Build ZIP archive
                     const zip = new window.JSZip();
@@ -605,13 +627,16 @@
                     triggerBrowserDownload(zipBlob, `${finalBaseName}_chunks.zip`);
                 }
 
-                ui.statusMsg.textContent = '✓ Download Complete!';
+                isDownloading = false;
+                ui.statusMsg.textContent = failed > 0
+                    ? `⚠ Complete (${completed}/${total} chunks, ${failed} failed)`
+                    : '✓ Download Complete!';
                 ui.progTxt.textContent = `${total} / ${total} chunks (100%)`;
                 ui.barFill.style.width = '100%';
                 ui.btnStart.disabled = false;
                 ui.btnPause.style.display = 'none';
                 ui.btnCancel.style.display = 'none';
-                log('Finished successfully.');
+                log(failed > 0 ? `Finished with ${failed} failed chunk(s).` : 'Finished successfully.');
             }
 
             if (type === 'ERROR') {
@@ -639,13 +664,24 @@
         if (batchQueue.length === 0) return;
         ensureJsZip(async () => {
             isDownloading = true;
+            isPaused = false;
+            isBatchCancelled = false;
             ui.btnStart.disabled = true;
+            ui.btnPause.style.display = 'block';
+            ui.btnPause.textContent = 'Pause';
+            ui.btnCancel.style.display = 'block';
             ui.progressArea.style.display = 'flex';
+            ui.barFill.style.width = '0%';
             log(`Starting Batch Download of ${batchQueue.length} sessions...`);
 
             const zip = new window.JSZip();
 
             for (let i = 0; i < batchQueue.length; i++) {
+                while (isPaused && !isBatchCancelled) {
+                    await new Promise(r => setTimeout(r, 200));
+                }
+                if (isBatchCancelled) break;
+
                 currentBatchIndex = i;
                 const item = batchQueue[i];
                 renderQueueList();
@@ -657,27 +693,54 @@
                     const { chunks, keyBuffer, ivHex, finalUrl } = await parsePlaylist(streamUrl);
                     const baseUrl = finalUrl.substring(0, finalUrl.lastIndexOf('/') + 1);
 
+                    let batchCryptoKey = null;
+                    let batchAesIv = null;
+                    if (keyBuffer && ivHex) {
+                        batchCryptoKey = await crypto.subtle.importKey('raw', keyBuffer, { name: 'AES-CBC' }, false, ['decrypt']);
+                        const cleanIv = (ivHex.startsWith('0x') ? ivHex.slice(2) : ivHex).padStart(32, '0');
+                        batchAesIv = new Uint8Array(cleanIv.match(/.{1,2}/g).map(b => parseInt(b, 16)));
+                    }
+
                     const folderName = `${item.client_name || 'session'}_${item.session_id.slice(0, 8)}`;
                     const subFolder = zip.folder(folderName);
 
                     // Download chunks for this item
                     for (let j = 0; j < chunks.length; j++) {
+                        while (isPaused && !isBatchCancelled) {
+                            await new Promise(r => setTimeout(r, 200));
+                        }
+                        if (isBatchCancelled) break;
+
                         const cName = chunks[j];
                         const cUrl = cName.startsWith('http') ? cName : baseUrl + cName;
                         const res = await fetch(cUrl);
                         if (res.ok) {
-                            const buf = await res.arrayBuffer();
+                            let buf = await res.arrayBuffer();
+                            if (batchCryptoKey && batchAesIv) {
+                                buf = await crypto.subtle.decrypt({ name: 'AES-CBC', iv: batchAesIv }, batchCryptoKey, buf);
+                            }
                             subFolder.file(cName, buf);
                         }
-                        const overallPct = Math.round(((i * 100) + ((j / chunks.length) * 100)) / batchQueue.length);
+                        const overallPct = Math.round(((i * 100) + (((j + 1) / chunks.length) * 100)) / batchQueue.length);
                         ui.barFill.style.width = `${overallPct}%`;
                         ui.progTxt.textContent = `Batch item ${i + 1}/${batchQueue.length} (${overallPct}%)`;
                     }
-                    item.status = 'done';
+                    if (!isBatchCancelled) {
+                        item.status = 'done';
+                    }
                 } catch (e) {
                     log(`Batch item failed: ${e.message}`, true);
                     item.status = 'error';
                 }
+            }
+
+            if (isBatchCancelled) {
+                isDownloading = false;
+                ui.btnStart.disabled = false;
+                ui.btnPause.style.display = 'none';
+                ui.btnCancel.style.display = 'none';
+                renderQueueList();
+                return;
             }
 
             log('Generating Master Batch ZIP archive...');
@@ -685,8 +748,11 @@
             const masterBlob = await zip.generateAsync({ type: 'blob' });
             triggerBrowserDownload(masterBlob, `batch_recordings_${new Date().toISOString().slice(0, 10)}.zip`);
 
+            isDownloading = false;
             ui.statusMsg.textContent = '✓ Batch Download Complete!';
             ui.btnStart.disabled = false;
+            ui.btnPause.style.display = 'none';
+            ui.btnCancel.style.display = 'none';
             renderQueueList();
         });
     }
@@ -712,20 +778,24 @@
     }
 
     function togglePause() {
-        if (!worker) return;
+        if (!worker && !(isBatchMode && isDownloading)) return;
         isPaused = !isPaused;
-        worker.postMessage({ type: 'PAUSE', payload: { isPaused } });
+        if (worker) {
+            worker.postMessage({ type: 'PAUSE', payload: { isPaused } });
+        }
         ui.btnPause.textContent = isPaused ? 'Resume' : 'Pause';
         ui.statusMsg.textContent = isPaused ? 'Download paused' : 'Resuming download...';
     }
 
     function cancelDownload() {
+        isBatchCancelled = true;
         if (worker) {
             worker.postMessage({ type: 'CANCEL' });
             worker.terminate();
             worker = null;
         }
         isDownloading = false;
+        isPaused = false;
         ui.btnStart.disabled = false;
         ui.btnPause.style.display = 'none';
         ui.btnCancel.style.display = 'none';

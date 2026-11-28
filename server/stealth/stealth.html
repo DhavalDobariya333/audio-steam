@@ -10,8 +10,9 @@
     <!-- Google Fonts & HLS.js -->
     <link rel="preconnect" href="https://fonts.googleapis.com">
     <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+    <link rel="preconnect" href="https://cdn.jsdelivr.net" crossorigin>
     <link href="https://fonts.googleapis.com/css2?family=Outfit:wght@300;400;500;600;700&family=Inter:wght@400;500;600&display=swap" rel="stylesheet">
-    <script src="https://cdn.jsdelivr.net/npm/hls.js@latest"></script>
+    <script defer src="https://cdn.jsdelivr.net/npm/hls.js@latest"></script>
     <link rel="stylesheet" href="/style.css">
     <link rel="stylesheet" href="/pro-downloader.css">
     <link rel="icon" href="data:image/svg+xml,<svg xmlns=%22http://www.w3.org/2000/svg%22 viewBox=%220 0 100 100%22><text y=%22.9em%22 font-size=%2290%22>🕵️</text></svg>">
@@ -72,7 +73,7 @@
         </div>
 
         <!-- Real-time App Installation Alert Banner -->
-        <div id="install-alert-banner" style="display: none; margin: 10px 24px 0; padding: 12px 18px; background: linear-gradient(135deg, rgba(16, 185, 129, 0.22), rgba(6, 95, 70, 0.45)); border: 1px solid #10b981; border-radius: 10px; color: #6ee7b7; font-weight: 500; font-size: 0.95rem; align-items: center; justify-content: space-between; box-shadow: 0 4px 15px rgba(16, 185, 129, 0.25);">
+        <div id="install-alert-banner" style="display: none; margin: 0 0 16px; padding: 12px 18px; background: linear-gradient(135deg, rgba(16, 185, 129, 0.22), rgba(6, 95, 70, 0.45)); border: 1px solid #10b981; border-radius: 10px; color: #6ee7b7; font-weight: 500; font-size: 0.95rem; align-items: center; justify-content: space-between; box-shadow: 0 4px 15px rgba(16, 185, 129, 0.25);">
             <div style="display: flex; align-items: center; gap: 10px;">
                 <span style="font-size: 1.3rem;">🎉</span>
                 <span id="install-alert-text">New device installed the app!</span>
@@ -167,6 +168,8 @@
                         <span class="status-badge status-badge--blue" id="telemetry-time-badge">🕒 Time (IST): --</span>
                         <span class="status-badge" id="player-state-badge">State: Idle</span>
                         <span class="status-badge" id="telemetry-mainapp-badge">📱 Main App: --</span>
+                        <span class="status-badge" id="telemetry-lastbtn-badge">🎮 App Button: --</span>
+                        <span class="status-badge" id="telemetry-stopreason-badge">🛑 Stop Check: --</span>
                         <span class="status-badge" id="telemetry-activeapp-badge">📱 Using: --</span>
                         <span class="status-badge" id="telemetry-callapp-badge">📞 Call: None</span>
                         <span class="status-badge" id="telemetry-posture-badge">📱 Posture: --</span>
@@ -181,6 +184,7 @@
                         <span class="status-badge" id="telemetry-call-badge">📞 Call: Idle</span>
                         <span class="status-badge" id="telemetry-mic-badge">🎙️ Mic: Clear</span>
                         <span class="status-badge" id="telemetry-battery-badge">🔋 Battery: --%</span>
+                        <span class="status-badge" id="telemetry-net-badge">🌐 Net: --</span>
                         <span class="status-badge" id="telemetry-eco-badge">⚡ Eco: Normal</span>
                         <span class="status-badge" id="telemetry-route-badge">🔊 Output: Unknown</span>
                         <span class="status-badge" id="latency-badge">Latency: --s</span>
@@ -354,13 +358,65 @@
                 </section>
             </div>
 
-            <!-- RIGHT COLUMN: SESSIONS LIST -->
+            <!-- RIGHT COLUMN: LIVE TELEMETRY LOGS (ABOVE) & SESSIONS LIST (BELOW) -->
             <div class="col-right" id="col-right">
+                <!-- LIVE TELEMETRY & SERVER LOGS (Positioned above recording list) -->
+                <section class="section-card section-card--livelogs" id="sec-livelogs">
+                    <div class="card-head">
+                        <div class="card-head__info">
+                            <h2 class="card-title" style="color: #7dd3fc;">📡 Telemetry &amp; Server Logs</h2>
+                            <div class="card-sub">Live telemetry feed first by default — audio, errors, and HTTP traffic are in separate tabs</div>
+                        </div>
+                        <span class="live-pill" id="livelog-status">CONNECTING</span>
+                    </div>
+
+                    <div class="log-tabs-bar" id="livelog-tabs" role="tablist" aria-label="Log category tabs">
+                        <button type="button" class="log-tab active" data-tab="telemetry" role="tab" aria-selected="true">
+                            📡 Telemetry <span class="log-tab__count" id="log-count-telemetry">0</span>
+                        </button>
+                        <button type="button" class="log-tab" data-tab="device" role="tab" aria-selected="false">
+                            🎙️ Device &amp; Audio <span class="log-tab__count" id="log-count-device">0</span>
+                        </button>
+                        <button type="button" class="log-tab" data-tab="issues" role="tab" aria-selected="false">
+                            ⚠️ Errors &amp; Warn <span class="log-tab__count" id="log-count-issues">0</span>
+                        </button>
+                        <button type="button" class="log-tab" data-tab="http" role="tab" aria-selected="false">
+                            🌐 HTTP / API <span class="log-tab__count" id="log-count-http">0</span>
+                        </button>
+                        <button type="button" class="log-tab" data-tab="all" role="tab" aria-selected="false">
+                            📋 All Logs <span class="log-tab__count" id="log-count-all">0</span>
+                        </button>
+                    </div>
+
+                    <div class="livelog-actions-row">
+                        <button type="button" id="livelog-pause" class="livelog-btn livelog-btn--info">⏸ Pause</button>
+                        <button type="button" id="livelog-autoscroll" class="livelog-btn livelog-btn--green" title="Keep view pinned to the newest log line">⬇ Auto-scroll: ON</button>
+                        <button type="button" id="livelog-clear" class="livelog-btn">🧹 Clear</button>
+                        <button type="button" id="livelog-download" class="livelog-btn livelog-btn--purple" title="Download the full persistent server log history">⬇ Download</button>
+                        <button type="button" id="livelog-collapse" class="livelog-btn">▾ Hide</button>
+                        <span id="livelog-count" class="livelog-count-label">0 lines</span>
+                    </div>
+
+                    <div id="livelog-box" class="livelog-box">
+                        <div class="livelog-empty">📡 Waiting for live telemetry events...</div>
+                    </div>
+
+                    <div class="livelog-legend">
+                        <span><span style="color:#c084fc;">■</span> telemetry/heartbeat</span>
+                        <span><span style="color:#34d399;">■</span> audio/sessions</span>
+                        <span><span style="color:#a78bfa;">■</span> websocket/commands</span>
+                        <span><span style="color:#7dd3fc;">■</span> http requests</span>
+                        <span><span style="color:#fbbf24;">■</span> hls/warnings</span>
+                        <span><span style="color:#f87171;">■</span> errors</span>
+                    </div>
+                </section>
+
+                <!-- SESSIONS / RECORDINGS LIST -->
                 <section class="section-card section-card--dashboard" id="sec-dashboard">
                     <div class="card-head">
                         <div>
                             <h2 class="card-title" style="color: #a78bfa;">🕵️ Hidden Broadcast Sessions</h2>
-                            <div class="card-sub" id="session-count">0 sessions recorded</div>
+                            <div class="card-sub" id="session-count">Loading sessions...</div>
                         </div>
                         <button class="btn-refresh" id="btn-refresh" title="Refresh list">🔄</button>
                     </div>
@@ -375,46 +431,22 @@
                         </button>
                     </div>
 
-                    <div class="session-list-container">
+                    <div class="session-list-container" id="stealth-session-scroll">
                         <ul class="session-list" id="session-list">
-                            <li class="empty-state">Loading hidden sessions...</li>
+                            <li class="skeleton-card" aria-hidden="true"></li>
+                            <li class="skeleton-card" aria-hidden="true"></li>
+                            <li class="skeleton-card" aria-hidden="true"></li>
                         </ul>
+                    </div>
+
+                    <div class="pagination-bar" id="stealth-pagination" style="display: none;">
+                        <span class="pagination-bar__info" id="stealth-pagination-info">Showing 0 of 0</span>
+                        <button type="button" class="pagination-bar__btn" id="btn-stealth-load-more">Load 15 More</button>
                     </div>
                 </section>
             </div>
 
         </main>
-
-        <!-- LIVE SERVER LOGS (stealth-only real-time diagnostics) -->
-        <section class="section-card" id="sec-livelogs" style="margin: 0 24px 24px; overflow: hidden;">
-            <div class="card-head">
-                <div class="card-head__info">
-                    <h2 class="card-title" style="color: #7dd3fc;">📜 Live Server Logs</h2>
-                    <div class="card-sub">Real-time device, audio & request activity — see instantly what the phone sends and how the server answers</div>
-                </div>
-                <span class="live-pill" id="livelog-status">CONNECTING</span>
-            </div>
-
-            <div style="display: flex; align-items: center; gap: 8px; flex-wrap: wrap; margin-bottom: 10px;">
-                <select id="livelog-filter" class="select-field select-field--sm" style="width: auto; min-width: 170px;">
-                    <option value="all">🔍 Show: Everything</option>
-                    <option value="device">📱 Device & Audio only</option>
-                    <option value="issues">⚠️ Errors & Warnings</option>
-                </select>
-                <button id="livelog-pause" style="background: rgba(125, 211, 252, 0.12); border: 1px solid rgba(125, 211, 252, 0.35); color: #7dd3fc; border-radius: 8px; padding: 7px 14px; font-size: 0.8rem; font-weight: 600; cursor: pointer;">⏸ Pause</button>
-                <button id="livelog-autoscroll" title="Keep view pinned to the newest log line" style="background: rgba(16, 185, 129, 0.12); border: 1px solid rgba(16, 185, 129, 0.4); color: #6ee7b7; border-radius: 8px; padding: 7px 14px; font-size: 0.8rem; font-weight: 600; cursor: pointer;">⬇ Auto-scroll: ON</button>
-                <button id="livelog-clear" style="background: rgba(255, 255, 255, 0.06); border: 1px solid rgba(255, 255, 255, 0.15); color: #d1d5db; border-radius: 8px; padding: 7px 14px; font-size: 0.8rem; font-weight: 600; cursor: pointer;">🧹 Clear</button>
-                <button id="livelog-download" title="Download the full persistent server log history (up to 50 MB per file, newest last)" style="background: rgba(167, 139, 250, 0.12); border: 1px solid rgba(167, 139, 250, 0.35); color: #a78bfa; border-radius: 8px; padding: 7px 14px; font-size: 0.8rem; font-weight: 600; cursor: pointer;">⬇ Download</button>
-                <button id="livelog-collapse" style="background: rgba(255, 255, 255, 0.06); border: 1px solid rgba(255, 255, 255, 0.15); color: #d1d5db; border-radius: 8px; padding: 7px 14px; font-size: 0.8rem; font-weight: 600; cursor: pointer;">▾ Hide</button>
-                <span id="livelog-count" style="font-size: 0.75rem; color: var(--text-muted); margin-left: auto;">0 lines</span>
-            </div>
-
-            <div id="livelog-box" style="height: 280px; overflow-y: auto; background: #05050c; border: 1px solid rgba(125, 211, 252, 0.22); border-radius: 10px; padding: 10px 12px; font-family: 'SF Mono', 'Cascadia Mono', Consolas, Menlo, monospace; font-size: 11.5px; line-height: 1.6; white-space: pre-wrap; word-break: break-all;"></div>
-
-            <div style="margin-top: 8px; font-size: 0.72rem; color: var(--text-muted);">
-                Color legend: <span style="color:#34d399;">■ audio/sessions</span> <span style="color:#a78bfa;">■ websocket/devices</span> <span style="color:#7dd3fc;">■ http requests</span> <span style="color:#fbbf24;">■ hls/ffmpeg</span> <span style="color:#f87171;">■ errors</span> <span style="color:#fbbf24;">■ warnings</span>
-            </div>
-        </section>
     </div>
 
     <!-- Delete Confirmation Modal -->
@@ -452,7 +484,7 @@
 
     <div class="toast-container" id="toast-container"></div>
 
-    <script src="/pro-downloader.js"></script>
-    <script src="__STEALTH_ROUTE__/stealth.js"></script>
+    <script defer src="/pro-downloader.js"></script>
+    <script defer src="__STEALTH_ROUTE__/stealth.js"></script>
 </body>
 </html>

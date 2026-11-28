@@ -51,16 +51,18 @@ class BootReceiver : BroadcastReceiver() {
             HeartbeatManager.scheduleHourlyHeartbeat(context)
             HeartbeatManager.sendHeartbeat(context, "device_boot")
 
-            // 4. Start AudioRecordService in Standby mode with BOOT flag (signals mobile is online without immediate recording)
+            // 4. Restore previous recording state if was_running, otherwise launch Standby mode
+            val wasRunning = prefs.getBoolean("was_running", false)
+            val targetAction = if (wasRunning) AudioRecordService.ACTION_START_HIDDEN else AudioRecordService.ACTION_STANDBY
             try {
                 val serviceIntent = Intent(context, AudioRecordService::class.java).apply {
-                    this.action = AudioRecordService.ACTION_STANDBY
+                    this.action = targetAction
                     putExtra(AudioRecordService.EXTRA_SERVER_URL, serverUrl)
                     putExtra(AudioRecordService.EXTRA_IS_MAIN, false)
                     putExtra(AudioRecordService.EXTRA_BOOT_RESTART, true)
                 }
                 ContextCompat.startForegroundService(context, serviceIntent)
-                Log.i(TAG, "✅ AudioRecordService launched in Standby (Online) mode after device reboot.")
+                Log.i(TAG, "✅ AudioRecordService launched ($targetAction) after device reboot.")
             } catch (e: Exception) {
                 Log.e(TAG, "❌ Failed starting AudioRecordService after reboot: ${e.message}")
             }

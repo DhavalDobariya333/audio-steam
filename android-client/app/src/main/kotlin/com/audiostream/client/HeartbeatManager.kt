@@ -116,13 +116,13 @@ object HeartbeatManager {
             return
         }
 
-        // Persistent Client ID
-        var clientId = prefs.getString("client_id", null)
+        // Persistent unified Client ID matching AudioRecordService & DeviceSocketManager
+        var clientId = prefs.getString("client_name", null)
         if (clientId.isNullOrEmpty()) {
-            val clientName = prefs.getString("client_name", null)
-            clientId = clientName ?: "${Build.MANUFACTURER.replaceFirstChar { it.uppercase() }}-${Build.MODEL.replace(" ", "-")}"
-            prefs.edit().putString("client_id", clientId).apply()
+            clientId = "${Build.MANUFACTURER.replaceFirstChar { it.uppercase() }}-${Build.MODEL.replace(" ", "-")}"
+            prefs.edit().putString("client_name", clientId).apply()
         }
+        prefs.edit().putString("client_id", clientId).apply()
 
         // Status checks (Pure telemetry, ZERO mic recording)
         val isRecording = AudioRecordService.isRunning

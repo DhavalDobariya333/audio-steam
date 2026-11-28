@@ -29,7 +29,7 @@ class MonitorActivity : AppCompatActivity(), MonitorSocketManager.SocketEventLis
     companion object {
         private const val PREFS_NAME = "stealth_monitor_prefs"
         private const val KEY_SERVER_URL = "server_url"
-        private const val DEFAULT_SERVER_URL = "http://10.0.2.2:3000"
+        private const val DEFAULT_SERVER_URL = "http://10.0.2.2:8765"
         private const val MAX_LOG_LINES = 300
     }
 
@@ -60,6 +60,8 @@ class MonitorActivity : AppCompatActivity(), MonitorSocketManager.SocketEventLis
     private lateinit var tvHudDnd: TextView
     private lateinit var tvHudStorage: TextView
     private lateinit var tvHudTime: TextView
+    private lateinit var tvHudMainBtn: TextView
+    private lateinit var tvHudStopCompare: TextView
 
     // Pure Telemetry Feed
     private lateinit var scrollTelemetry: ScrollView
@@ -69,6 +71,8 @@ class MonitorActivity : AppCompatActivity(), MonitorSocketManager.SocketEventLis
     private val telemetryFeedLines = ArrayList<String>()
     private var activeSessionId: String? = null
     private var activeClientName: String? = null
+    private var activeClientId: String? = null
+    private var lastSessionPollMs: Long = 0L
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -108,6 +112,8 @@ class MonitorActivity : AppCompatActivity(), MonitorSocketManager.SocketEventLis
         tvHudDnd = findViewById(R.id.tvHudDnd)
         tvHudStorage = findViewById(R.id.tvHudStorage)
         tvHudTime = findViewById(R.id.tvHudTime)
+        tvHudMainBtn = findViewById(R.id.tvHudMainBtn)
+        tvHudStopCompare = findViewById(R.id.tvHudStopCompare)
 
         scrollTelemetry = findViewById(R.id.scrollTelemetry)
         tvTelemetryLog = findViewById(R.id.tvTelemetryLog)
@@ -147,16 +153,24 @@ class MonitorActivity : AppCompatActivity(), MonitorSocketManager.SocketEventLis
     }
 
     private fun pollActiveSession(url: String) {
+        lastSessionPollMs = System.currentTimeMillis()
         apiClient.fetchActiveSessions(url,
             onSuccess = { sessions ->
                 if (sessions.isNotEmpty()) {
                     val s = sessions.first()
                     activeSessionId = s.session_id
-                    activeClientName = s.client_name ?: "Target Phone"
+                    activeClientId = s.client_id ?: s.client_name ?: activeClientId
+                    activeClientName = s.client_name ?: activeClientId ?: "Target Phone"
                     tvDeviceHeader.text = "Target Device: $activeClientName"
                     tvSessionMeta.text = "Session: ${s.session_id} | Mode: ${s.stream_type ?: "Stealth"}"
                 } else {
-                    tvDeviceHeader.text = "Target Device: Standby (No active stream)"
+                    activeSessionId = null
+                    val label = activeClientName ?: activeClientId
+                    tvDeviceHeader.text = if (!label.isNullOrBlank()) {
+                        "Target Device: $label (Standby)"
+                    } else {
+                        "Target Device: Standby (No active stream)"
+                    }
                     tvSessionMeta.text = "Session: Waiting... | Mode: Standby"
                 }
             },
@@ -230,7 +244,37 @@ class MonitorActivity : AppCompatActivity(), MonitorSocketManager.SocketEventLis
         tvConnectionStatus.setTextColor(Color.parseColor("#F87171"))
     }
 
+    override fun onDeviceOnline(clientId: String?) {
+        if (!clientId.isNullOrBlank()) {
+            activeClientId = clientId
+            if (activeClientName.isNullOrBlank()) {
+                activeClientName = clientId
+            }
+            if (activeSessionId.isNullOrBlank()) {
+                tvDeviceHeader.text = "Target Device: $clientId (Online)"
+            }
+        }
+        val url = etServerUrl.text.toString().trim()
+        if (url.isNotEmpty()) {
+            pollActiveSession(url)
+        }
+    }
+
     override fun onTelemetryReceived(telemetry: TelemetryEvent) {
+        if (!telemetry.clientId.isNullOrBlank()) {
+            activeClientId = telemetry.clientId
+            if (activeClientName.isNullOrBlank()) {
+                activeClientName = telemetry.clientId
+                if (activeSessionId.isNullOrBlank()) {
+                    tvDeviceHeader.text = "Target Device: $activeClientName (Standby)"
+                }
+            }
+        }
+        if (activeSessionId.isNullOrBlank() && System.currentTimeMillis() - lastSessionPollMs >= 5000L) {
+            val url = etServerUrl.text.toString().trim()
+            if (url.isNotEmpty()) pollActiveSession(url)
+        }
+
         // 1. Update Battery
         telemetry.battery?.let { bat ->
             val pwrCode = telemetry.powerSource ?: "CBAT"
@@ -265,7 +309,7 @@ class MonitorActivity : AppCompatActivity(), MonitorSocketManager.SocketEventLis
             val p = when (telemetry.posture) {
                 "POCK" -> "Pocket"
                 "DESK" -> "Desk"
-                "HAND" -> "Hand"
+                "HAND", "OPEN" -> "Hand"
                 else -> telemetry.posture ?: "--"
             }
             val m = if (telemetry.isMoving == true) "🏃 Moving" else "🪑 Still"
@@ -316,6 +360,32 @@ class MonitorActivity : AppCompatActivity(), MonitorSocketManager.SocketEventLis
         telemetry.timestamp_ist?.let { ist ->
             tvHudTime.text = "🕒 $ist"
         }
+
+        // 9. Main App Last Button & Auto-Stop vs User-Click Comparison
+        telemetry.lastMainBtn?.let { btn ->
+            val atStr = telemetry.lastMainBtnAt?.takeIf { it > 0L }?.let { ms ->
+                java.text.SimpleDateFormat("HH:mm:ss", java.util.Locale.US).apply {
+                    timeZone = java.util.TimeZone.getTimeZone("Asia/Kolkata")
+                }.format(java.util.Date(ms)) + " IST"
+            }
+            val label = when (btn.uppercase()) {
+                "START" -> "▶ Start" + (atStr?.let { " ($it)" } ?: "")
+                "STOP" -> "⏹ Stop" + (atStr?.let { " ($it)" } ?: "")
+                else -> "None"
+            }
+            tvHudMainBtn.text = "🎮 App Btn: $label"
+        }
+
+        if (!telemetry.controlComparison.isNullOrBlank() || telemetry.autoStopped != null) {
+            val txt = telemetry.controlComparison ?: telemetry.lastStopReason ?: "--"
+            tvHudStopCompare.text = txt
+            when {
+                telemetry.autoStopped == true -> tvHudStopCompare.setTextColor(Color.parseColor("#EF4444"))
+                telemetry.mainRecording == true -> tvHudStopCompare.setTextColor(Color.parseColor("#10B981"))
+                telemetry.lastStopSource == "USER_CLICK" -> tvHudStopCompare.setTextColor(Color.parseColor("#60A5FA"))
+                else -> tvHudStopCompare.setTextColor(Color.parseColor("#9CA3AF"))
+            }
+        }
     }
 
     override fun onRawTelemetryLine(line: String) {
@@ -337,55 +407,114 @@ class MonitorActivity : AppCompatActivity(), MonitorSocketManager.SocketEventLis
     }
 
     private fun showArchivesDialog() {
-        val sid = activeSessionId
-        if (sid.isNullOrBlank()) {
-            Toast.makeText(this, "No active session loaded", Toast.LENGTH_SHORT).show()
+        val sid = activeSessionId?.takeIf { it.isNotBlank() }
+        val cid = activeClientId?.takeIf { it.isNotBlank() }
+        val url = etServerUrl.text.toString().trim()
+
+        if (sid == null && cid == null) {
+            Toast.makeText(this, "No active session or device ID loaded yet", Toast.LENGTH_SHORT).show()
+            if (url.isNotEmpty()) pollActiveSession(url)
             return
         }
 
-        val url = etServerUrl.text.toString().trim()
-        Toast.makeText(this, "Fetching hourly archives for $sid...", Toast.LENGTH_SHORT).show()
+        Toast.makeText(this, "Fetching 1-hour telemetry archives...", Toast.LENGTH_SHORT).show()
 
-        apiClient.fetchArchiveFiles(url, sid,
-            onSuccess = { files ->
-                if (files.isEmpty()) {
-                    Toast.makeText(this, "No 1-hour archive files yet for this session", Toast.LENGTH_LONG).show()
-                    return@fetchArchiveFiles
-                }
-
-                val items = files.map { "${it.name} (${it.size / 1024} KB)" }.toTypedArray()
-                AlertDialog.Builder(this)
-                    .setTitle("📁 1-Hour Telemetry Archives ($sid)")
-                    .setItems(items) { _, which ->
-                        val selected = files[which]
-                        downloadAndDisplayArchive(url, sid, selected.name)
-                    }
-                    .setNegativeButton("Close", null)
-                    .show()
-            },
-            onError = { err ->
-                Toast.makeText(this, "Failed loading archives: $err", Toast.LENGTH_LONG).show()
-            }
+        data class ArchiveEntry(
+            val isDevice: Boolean,
+            val sourceKey: String,
+            val item: ArchiveFileItem
         )
+
+        val entries = ArrayList<ArchiveEntry>()
+        val expected = (if (cid != null) 1 else 0) + (if (sid != null) 1 else 0)
+        var completed = 0
+        var successes = 0
+        var lastError: String? = null
+
+        fun onPartDone() {
+            completed++
+            if (completed < expected) return
+
+            if (entries.isEmpty()) {
+                val msg = if (successes > 0) {
+                    "No 1-hour archive files yet"
+                } else {
+                    "Failed loading archives: ${lastError ?: "Unknown error"}"
+                }
+                Toast.makeText(this, msg, Toast.LENGTH_LONG).show()
+                return
+            }
+
+            entries.sortByDescending { it.item.name }
+            val items = entries.map { entry ->
+                val tag = if (entry.isDevice) "Device" else "Session"
+                "[$tag] ${entry.item.name} (${entry.item.size / 1024} KB)"
+            }.toTypedArray()
+
+            val titleKey = cid ?: sid ?: ""
+            AlertDialog.Builder(this)
+                .setTitle("📁 1-Hour Telemetry Archives ($titleKey)")
+                .setItems(items) { _, which ->
+                    val selected = entries[which]
+                    downloadAndDisplayArchive(url, selected.isDevice, selected.sourceKey, selected.item.name)
+                }
+                .setNegativeButton("Close", null)
+                .show()
+        }
+
+        if (cid != null) {
+            apiClient.fetchDeviceArchiveFiles(url, cid,
+                onSuccess = { files ->
+                    successes++
+                    files.forEach { entries.add(ArchiveEntry(true, cid, it)) }
+                    onPartDone()
+                },
+                onError = { err ->
+                    lastError = err
+                    onPartDone()
+                }
+            )
+        }
+        if (sid != null) {
+            apiClient.fetchArchiveFiles(url, sid,
+                onSuccess = { files ->
+                    successes++
+                    files.forEach { entries.add(ArchiveEntry(false, sid, it)) }
+                    onPartDone()
+                },
+                onError = { err ->
+                    lastError = err
+                    onPartDone()
+                }
+            )
+        }
     }
 
-    private fun downloadAndDisplayArchive(url: String, sid: String, fileName: String) {
+    private fun downloadAndDisplayArchive(url: String, isDevice: Boolean, sourceKey: String, fileName: String) {
         val destFile = File(cacheDir, fileName)
         Toast.makeText(this, "Downloading $fileName...", Toast.LENGTH_SHORT).show()
 
-        apiClient.downloadArchiveFile(url, sid, fileName, destFile,
-            onSuccess = { downloadedFile ->
-                try {
-                    val decompressed = decompressGzip(downloadedFile)
-                    showArchiveContentDialog(fileName, decompressed)
-                } catch (e: Exception) {
-                    Toast.makeText(this, "Decompress error: ${e.message}", Toast.LENGTH_LONG).show()
+        val onSuccess: (File) -> Unit = { downloadedFile ->
+            try {
+                val decompressed = if (fileName.endsWith(".gz", ignoreCase = true)) {
+                    decompressGzip(downloadedFile)
+                } else {
+                    downloadedFile.readText(Charsets.UTF_8)
                 }
-            },
-            onError = { err ->
-                Toast.makeText(this, "Download failed: $err", Toast.LENGTH_LONG).show()
+                showArchiveContentDialog(fileName, decompressed)
+            } catch (e: Exception) {
+                Toast.makeText(this, "Decompress error: ${e.message}", Toast.LENGTH_LONG).show()
             }
-        )
+        }
+        val onError: (String) -> Unit = { err ->
+            Toast.makeText(this, "Download failed: $err", Toast.LENGTH_LONG).show()
+        }
+
+        if (isDevice) {
+            apiClient.downloadDeviceArchiveFile(url, sourceKey, fileName, destFile, onSuccess, onError)
+        } else {
+            apiClient.downloadArchiveFile(url, sourceKey, fileName, destFile, onSuccess, onError)
+        }
     }
 
     private fun decompressGzip(file: File): String {

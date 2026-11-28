@@ -23,20 +23,24 @@ import path from 'path';
 import { LOG_DIR, LOG_FILE_MAX_MB, LOG_MAX_FILES } from './config';
 
 export type LogLevel = 'log' | 'info' | 'warn' | 'error';
+export type LogCategory = 'telemetry' | 'device' | 'http' | 'system';
 
 export interface LogEntry {
     id: number;
     ts: string;      // ISO timestamp
     level: LogLevel;
     tag: string;     // first [bracket] token of the message, or 'system'
+    category: LogCategory;
     message: string;
 }
 
 const MAX_BUFFER = 800;      // entries kept in memory
+const MAX_TELEMETRY_BUFFER = 300; // dedicated telemetry ring buffer so heavy HTTP/chunk traffic never evicts telemetry
 const SSE_REPLAY_COUNT = 300; // entries replayed to a freshly connected viewer
 const MAX_SUBSCRIBERS = 8;    // generous cap for dashboards
 
 const buffer: LogEntry[] = [];
+const telemetryBuffer: LogEntry[] = [];
 let nextId = 1;
 const subscribers = new Set<Response>();
 let captureInstalled = false;
@@ -181,6 +185,36 @@ function classifyTag(text: string): string {
     return m ? m[1] : 'system';
 }
 
+/**
+ * Classify each log entry into a coarse UI tab category so telemetry stays strictly
+ * isolated from HTTP request noise, audio chunk uploads, and general server logs.
+ */
+function classifyCategory(tag: string, message: string): LogCategory {
+    if (tag === 'heartbeat') {
+        return 'telemetry';
+    }
+    if (tag === 'ws') {
+        // Avoid duplicating raw frame arrival line ("[ws] <- <client>: telemetry") when
+        // "[ws] Telemetry from ..." / "[ws] 🎮 Control event ..." prints the full summary.
+        const isTelemetrySummary =
+            message.includes('Telemetry from ') ||
+            message.includes('Control event') ||
+            message.includes('Offline telemetry');
+        return isTelemetrySummary ? 'telemetry' : 'device';
+    }
+    if (tag === 'broadcast') {
+        if (message.includes('offline telemetry')) return 'telemetry';
+        return 'device';
+    }
+    if (tag === 'hls') {
+        return 'device';
+    }
+    if (tag === 'api' || tag === 'req') {
+        return 'http';
+    }
+    return 'system';
+}
+
 function stringifyArg(a: unknown): string {
     if (typeof a === 'string') return a;
     if (a instanceof Error) return a.stack || `${a.name}: ${a.message}`;
@@ -194,17 +228,26 @@ function stringifyArg(a: unknown): string {
 /** Push a structured entry into the ring buffer and fan out to SSE viewers. */
 export function pushLog(level: LogLevel, tagOrMessage: string, ...rest: unknown[]): LogEntry {
     const full = [tagOrMessage, ...rest.map(stringifyArg)].join(' ');
+    const tag = classifyTag(full);
     const entry: LogEntry = {
         id: nextId++,
         ts: new Date().toISOString(),
         level,
-        tag: classifyTag(full),
+        tag,
+        category: classifyCategory(tag, full),
         message: full,
     };
 
     buffer.push(entry);
     if (buffer.length > MAX_BUFFER) {
         buffer.splice(0, buffer.length - MAX_BUFFER);
+    }
+
+    if (entry.category === 'telemetry') {
+        telemetryBuffer.push(entry);
+        if (telemetryBuffer.length > MAX_TELEMETRY_BUFFER) {
+            telemetryBuffer.splice(0, telemetryBuffer.length - MAX_TELEMETRY_BUFFER);
+        }
     }
 
     // Persist EVERY line to the rotating file (50 MB x LOG_MAX_FILES history)
@@ -321,10 +364,21 @@ export async function handleLiveLogDownload(_req: Request, res: Response): Promi
     res.end();
 }
 
-/** Get the most recent entries (for initial replay / manual refresh). */
+/** Get the most recent entries (including dedicated telemetry history so HTTP traffic never drops telemetry on replay). */
 export function getRecentEntries(count: number = SSE_REPLAY_COUNT): LogEntry[] {
-    if (buffer.length <= count) return buffer.slice();
-    return buffer.slice(buffer.length - count);
+    const recentGeneral = buffer.length <= count ? buffer.slice() : buffer.slice(buffer.length - count);
+    if (telemetryBuffer.length === 0) return recentGeneral;
+
+    const seen = new Set<number>();
+    const merged: LogEntry[] = [];
+    for (const entry of [...telemetryBuffer, ...recentGeneral]) {
+        if (!seen.has(entry.id)) {
+            seen.add(entry.id);
+            merged.push(entry);
+        }
+    }
+    merged.sort((a, b) => a.id - b.id);
+    return merged;
 }
 
 /**

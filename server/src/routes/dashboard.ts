@@ -20,13 +20,18 @@ const router = Router();
 
 router.get('/sessions', (req: Request, res: Response) => {
     try {
-        const limit = parseInt(req.query.limit as string || '100', 10);
-        const offset = parseInt(req.query.offset as string || '0', 10);
-        const streamType = req.query.type as string | undefined;
+        const rawLimit = parseInt(req.query.limit as string || '20', 10);
+        const rawOffset = parseInt(req.query.offset as string || '0', 10);
+        const limit = Math.min(Math.max(Number.isFinite(rawLimit) ? rawLimit : 20, 1), 200);
+        const offset = Math.max(Number.isFinite(rawOffset) ? rawOffset : 0, 0);
+        const streamType = typeof req.query.type === 'string' && req.query.type.trim() ? req.query.type.trim() : undefined;
+        const clientName = typeof req.query.client === 'string' && req.query.client.trim() ? req.query.client.trim() : undefined;
+        const includeStorage = req.query.include_storage !== '0';
 
-        const sessions = db.listSessions(limit, offset, streamType);
-        const totalCount = db.getSessionCount(streamType);
-        const storageInfo = storage.getStorageInfo();
+        const sessions = db.listSessions(limit, offset, streamType, clientName);
+        const totalCount = db.getSessionCount(streamType, clientName);
+        const clients = db.getDistinctSessionClients(streamType);
+        const storageInfo = includeStorage ? storage.getStorageInfo() : undefined;
 
         const sanitizedSessions = streamType === 'main'
             ? sessions.map(s => {
@@ -45,7 +50,11 @@ router.get('/sessions', (req: Request, res: Response) => {
             sessions: sanitizedSessions,
             count: sanitizedSessions.length,
             total: totalCount,
-            storage: storageInfo,
+            limit,
+            offset,
+            has_more: offset + sanitizedSessions.length < totalCount,
+            clients,
+            ...(storageInfo ? { storage: storageInfo } : {}),
         });
     } catch (err: any) {
         res.status(500).json({ status: 'error', message: err.message });
@@ -137,7 +146,19 @@ router.get('/stats', (req: Request, res: Response) => {
 
 router.get('/devices', (req: Request, res: Response) => {
     try {
-        const devices = db.getAllDeviceCommands();
+        const rawDevices = db.getAllDeviceCommands();
+        const devices = rawDevices.map((d) => {
+            let lastTelemetry: Record<string, any> | null = null;
+            if (d.last_telemetry_json) {
+                try {
+                    lastTelemetry = JSON.parse(d.last_telemetry_json);
+                } catch { }
+            }
+            return {
+                ...d,
+                last_telemetry: lastTelemetry,
+            };
+        });
         res.json({ devices });
     } catch (err: any) {
         res.status(500).json({ status: 'error', message: err.message });
