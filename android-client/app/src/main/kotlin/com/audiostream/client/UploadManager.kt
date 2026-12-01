@@ -102,11 +102,18 @@ class UploadManager(
         }
     )
 
-    private val httpClient = OkHttpClient.Builder()
-        .connectTimeout(30, TimeUnit.SECONDS)
-        .writeTimeout(UPLOAD_TIMEOUT_SECONDS, TimeUnit.SECONDS)
-        .readTimeout(30, TimeUnit.SECONDS)
-        .build()
+    private val httpClient: OkHttpClient by lazy {
+        HttpClientProvider.base.newBuilder()
+            .connectTimeout(30, TimeUnit.SECONDS)
+            .writeTimeout(UPLOAD_TIMEOUT_SECONDS, TimeUnit.SECONDS)
+            .readTimeout(30, TimeUnit.SECONDS)
+            .build()
+    }
+
+    fun notifyNetworkAvailable() {
+        currentRetryCount.set(0)
+        uploadSignal.trySend(Unit)
+    }
 
     // ══════════════════════════════════════════════════════════════════════
     // START / STOP
@@ -174,7 +181,18 @@ class UploadManager(
                 // When 5 archives accumulate (5 x 100 = 500 chunks), combine into 1 master ZIP and delete the 5 sub-archives.
                 consolidateArchivesIfNeeded()
 
-                // Step 3: Upload Offline Archives When Online.
+                // Step 3: Check network availability before attempting any HTTP uploads.
+                // When completely offline, suspend cleanly until network returns instead of
+                // spinning Room queries + 2-second retry timers in the background.
+                if (!connectionMonitor.isNetworkAvailable()) {
+                    currentRetryCount.set(0)
+                    withTimeoutOrNull(300_000L) {
+                        uploadSignal.receive()
+                    }
+                    continue
+                }
+
+                // Step 4: Upload Offline Archives When Online.
                 // If server is reachable, upload oldest master/archive ZIP first before processing newer loose chunks.
                 if (connectionMonitor.isServerReachable()) {
                     val archiveUploaded = uploadPendingArchive()
@@ -188,7 +206,7 @@ class UploadManager(
                     }
                 }
 
-                // Step 4: Rule 9 & Rule 3: Batch Offline ZIP Upload for remaining loose chunks (10..99 chunks).
+                // Step 5: Rule 9 & Rule 3: Batch Offline ZIP Upload for remaining loose chunks (10..99 chunks).
                 // Runs at full speed when screen is OFF, and throttled with a 10s cooling delay when screen is ON.
                 if (pendingTotal >= 10 && connectionMonitor.isServerReachable()) {
                     val batchSuccess = uploadBatchZip()
@@ -218,7 +236,7 @@ class UploadManager(
 
                 if (chunk == null) {
                     // Nothing to upload or backlog paused due to active screen interaction
-                    withTimeoutOrNull(15_000L) {
+                    withTimeoutOrNull(60_000L) {
                         uploadSignal.receive()
                     }
                     continue
@@ -235,7 +253,7 @@ class UploadManager(
                 if (success) {
                     currentRetryCount.set(0)
                 } else {
-                    // Handle retry logic (will backoff to 60s if unreachable for long enough)
+                    // Handle retry logic with exponential backoff (never spins when offline)
                     handleRetry()
                 }
 
@@ -267,7 +285,7 @@ class UploadManager(
             var validFileCount = 0
 
             ZipOutputStream(FileOutputStream(zipFile)).use { zos ->
-                zos.setLevel(Deflater.BEST_COMPRESSION) // High compression (Level 9)
+                zos.setLevel(Deflater.BEST_SPEED) // Low-CPU ZIP container (AAC audio is already compressed)
                 val manifestArray = JSONArray()
                 for (chunk in streamBatch) {
                     val f = File(chunk.filePath)
@@ -360,7 +378,7 @@ class UploadManager(
             var validFileCount = 0
 
             ZipOutputStream(FileOutputStream(archiveFile)).use { zos ->
-                zos.setLevel(Deflater.BEST_COMPRESSION) // High compression (Level 9)
+                zos.setLevel(Deflater.BEST_SPEED) // Fast ZIP packaging without wasting CPU
                 val manifestArray = JSONArray()
                 for (chunk in streamBatch) {
                     val f = File(chunk.filePath)
@@ -432,7 +450,7 @@ class UploadManager(
                     val masterZip = File(archivesDir, "master_${st}_${System.currentTimeMillis()}_500.zip")
 
                     ZipOutputStream(FileOutputStream(masterZip)).use { zos ->
-                        zos.setLevel(Deflater.BEST_COMPRESSION) // High compression (Level 9)
+                        zos.setLevel(Deflater.BEST_SPEED) // Fast container wrap (sub-archives already packed)
                         for (subZip in fiveZips) {
                             val entry = ZipEntry(subZip.name)
                             zos.putNextEntry(entry)
@@ -779,15 +797,20 @@ class UploadManager(
     // ══════════════════════════════════════════════════════════════════════
 
     private suspend fun handleRetry() {
+        if (!connectionMonitor.isNetworkAvailable()) {
+            currentRetryCount.set(0)
+            withTimeoutOrNull(300_000L) {
+                uploadSignal.receive()
+            }
+            return
+        }
         val retries = currentRetryCount.incrementAndGet()
-
+        val backoffMs = TelemetrySyncPolicy.computeBackoffDelayMs(retries, baseMs = 5_000L, maxMs = 120_000L)
         if (retries >= MAX_QUICK_RETRIES) {
-            // Long wait after 30 failed attempts
-            onLog("$MAX_QUICK_RETRIES retries failed. Waiting 60 seconds...")
-            delay(LONG_WAIT_MS)
-            currentRetryCount.set(0)  // Reset for next cycle
-        } else {
-            delay(RETRY_INTERVAL_MS)
+            currentRetryCount.set(5) // Keep capped at max backoff rather than dropping back to fast polling
+        }
+        withTimeoutOrNull(backoffMs) {
+            uploadSignal.receive()
         }
     }
 

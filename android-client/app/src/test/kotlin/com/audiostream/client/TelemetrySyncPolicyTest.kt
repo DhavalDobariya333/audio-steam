@@ -112,6 +112,36 @@ object TelemetrySyncPolicyTest {
         val formattedCtrl = TelemetrySyncPolicy.formatMainControlLabel(sAutoKill)
         check(formattedCtrl.startsWith("🎮 Btn:▶Start / ") && !formattedCtrl.contains("|"), "main control log column contains no extra pipes")
 
+        // 6. Battery-saving backoff and adaptive telemetry/command polling policies
+        check(TelemetrySyncPolicy.computeBackoffDelayMs(1, 2_000L, 120_000L) == 2_000L, "backoff step 1 -> 2s")
+        check(TelemetrySyncPolicy.computeBackoffDelayMs(2, 2_000L, 120_000L) == 4_000L, "backoff step 2 -> 4s")
+        check(TelemetrySyncPolicy.computeBackoffDelayMs(5, 2_000L, 120_000L) == 32_000L, "backoff step 5 -> 32s")
+        check(TelemetrySyncPolicy.computeBackoffDelayMs(10, 2_000L, 120_000L) == 120_000L, "backoff caps cleanly at 2m")
+
+        check(TelemetrySyncPolicy.computeTelemetryIntervalMs(isRecording = true, isScreenOn = false) == 60_000L, "telemetry 60s when recording")
+        check(TelemetrySyncPolicy.computeTelemetryIntervalMs(isRecording = false, isScreenOn = true) == 180_000L, "telemetry 3m when screen on standby")
+        check(TelemetrySyncPolicy.computeTelemetryIntervalMs(isRecording = false, isScreenOn = false) == 300_000L, "telemetry 5m when screen off standby")
+        check(TelemetrySyncPolicy.computeTelemetryIntervalMs(isRecording = true, isScreenOn = false, batteryPct = 80, isCharging = true) == 30_000L, "telemetry 30s when recording on charger")
+        check(TelemetrySyncPolicy.computeTelemetryIntervalMs(isRecording = true, isScreenOn = false, batteryPct = 35, isCharging = false) == 120_000L, "telemetry 2m when recording at 35% battery")
+        check(TelemetrySyncPolicy.computeTelemetryIntervalMs(isRecording = true, isScreenOn = true, batteryPct = 15, isCharging = false) == 180_000L, "telemetry 3m when recording below 20% battery")
+        check(TelemetrySyncPolicy.computeTelemetryIntervalMs(isRecording = false, isScreenOn = true, batteryPct = 15, isCharging = false) == 600_000L, "telemetry 10m standby below 20% battery")
+
+        check(TelemetrySyncPolicy.computeBatteryAwareChunkSeconds(2, batteryPct = 80, isCharging = true) == 2, "charging keeps configured 2s chunk")
+        check(TelemetrySyncPolicy.computeBatteryAwareChunkSeconds(2, batteryPct = 80, isCharging = false) == 5, "battery >=50% bumps 2s -> 5s")
+        check(TelemetrySyncPolicy.computeBatteryAwareChunkSeconds(2, batteryPct = 35, isCharging = false) == 10, "battery 20-49% bumps 2s -> 10s")
+        check(TelemetrySyncPolicy.computeBatteryAwareChunkSeconds(2, batteryPct = 19, isCharging = false) == 30, "battery <20% sets 30s chunk frequency")
+        check(TelemetrySyncPolicy.computeBatteryAwareChunkSeconds(10, batteryPct = 10, isCharging = false) == 30, "battery <20% upgrades 10s -> 30s")
+        check(TelemetrySyncPolicy.computeBatteryAwareChunkSeconds(45, batteryPct = 10, isCharging = false) == 45, "battery <20% preserves even slower 45s config")
+
+        check(TelemetrySyncPolicy.shouldAutoEnableEco(19, isCharging = false, currentAutoEco = false), "auto-Eco enables below 20% on battery")
+        check(TelemetrySyncPolicy.shouldAutoEnableEco(22, isCharging = false, currentAutoEco = true), "auto-Eco holds in 20-24% hysteresis band")
+        check(!TelemetrySyncPolicy.shouldAutoEnableEco(25, isCharging = false, currentAutoEco = true), "auto-Eco clears at >=25%")
+        check(!TelemetrySyncPolicy.shouldAutoEnableEco(10, isCharging = true, currentAutoEco = true), "auto-Eco clears immediately on charger")
+
+        check(TelemetrySyncPolicy.computeCommandPollDelayMs(hasNetwork = false, isSocketConnected = false) == 300_000L, "command poll sleeps 5m when offline")
+        check(TelemetrySyncPolicy.computeCommandPollDelayMs(hasNetwork = true, isSocketConnected = true) == 300_000L, "command poll 5m safety net when WS connected")
+        check(TelemetrySyncPolicy.computeCommandPollDelayMs(hasNetwork = true, isSocketConnected = false) == 45_000L, "command poll 45s fallback when online without WS")
+
         println("Results: $passed PASSED, $failed FAILED")
         if (failed > 0) System.exit(1)
     }

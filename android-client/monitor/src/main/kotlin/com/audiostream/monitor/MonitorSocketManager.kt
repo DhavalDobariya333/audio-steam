@@ -13,7 +13,8 @@ class MonitorSocketManager(private val gson: Gson = Gson()) {
 
     companion object {
         private const val TAG = "MonitorSocketManager"
-        private const val RECONNECT_DELAY_MS = 3000L
+        private const val BASE_RECONNECT_DELAY_MS = 3_000L
+        private const val MAX_RECONNECT_DELAY_MS = 60_000L
     }
 
     interface SocketEventListener {
@@ -27,11 +28,12 @@ class MonitorSocketManager(private val gson: Gson = Gson()) {
     private val client = OkHttpClient.Builder()
         .connectTimeout(10, TimeUnit.SECONDS)
         .readTimeout(0, TimeUnit.MILLISECONDS)
-        .pingInterval(15, TimeUnit.SECONDS)
+        .pingInterval(45, TimeUnit.SECONDS)
         .build()
 
     private var currentWebSocket: WebSocket? = null
     private var isManuallyClosed = AtomicBoolean(false)
+    private var reconnectAttempt = 0
     private var currentServerUrl: String = ""
     private val mainHandler = Handler(Looper.getMainLooper())
     private var listener: SocketEventListener? = null
@@ -44,6 +46,7 @@ class MonitorSocketManager(private val gson: Gson = Gson()) {
         if (serverUrl.isBlank()) return
         currentServerUrl = serverUrl.trim().removeSuffix("/")
         isManuallyClosed.set(false)
+        reconnectAttempt = 0
         connectInternal()
     }
 
@@ -71,6 +74,7 @@ class MonitorSocketManager(private val gson: Gson = Gson()) {
 
         currentWebSocket = client.newWebSocket(request, object : WebSocketListener() {
             override fun onOpen(webSocket: WebSocket, response: Response) {
+                reconnectAttempt = 0
                 Log.i(TAG, "WebSocket connected successfully to $fullWsUrl")
                 mainHandler.post {
                     listener?.onConnected()
@@ -106,12 +110,18 @@ class MonitorSocketManager(private val gson: Gson = Gson()) {
 
     private fun scheduleReconnect() {
         if (isManuallyClosed.get()) return
+        reconnectAttempt++
+        var delayMs = BASE_RECONNECT_DELAY_MS
+        for (i in 1 until reconnectAttempt.coerceAtMost(10)) {
+            delayMs = minOf(delayMs * 2L, MAX_RECONNECT_DELAY_MS)
+        }
+        mainHandler.removeCallbacksAndMessages(null)
         mainHandler.postDelayed({
             if (!isManuallyClosed.get()) {
-                Log.d(TAG, "Attempting WebSocket reconnect...")
+                Log.d(TAG, "Attempting WebSocket reconnect (attempt=$reconnectAttempt, delay=${delayMs / 1000}s)...")
                 connectInternal()
             }
-        }, RECONNECT_DELAY_MS)
+        }, delayMs)
     }
 
     private fun handleIncomingMessage(jsonText: String) {

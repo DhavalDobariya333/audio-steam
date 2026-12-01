@@ -22,6 +22,100 @@ object TelemetrySyncPolicy {
         return COOLDOWN_STEPS_MS[idx]
     }
 
+    /**
+     * Exponential backoff capped at maxMs for reconnects and upload retries.
+     */
+    fun computeBackoffDelayMs(attempt: Int, baseMs: Long = 2_000L, maxMs: Long = 120_000L): Long {
+        if (attempt <= 1) return baseMs.coerceAtMost(maxMs)
+        var delay = baseMs
+        for (i in 1 until attempt.coerceAtMost(20)) {
+            if (delay >= maxMs / 2) return maxMs
+            delay *= 2L
+        }
+        return delay.coerceAtMost(maxMs)
+    }
+
+    /**
+     * Battery-aware audio chunk / upload frequency (seconds).
+     * Below 20% on battery, enforces at least 30s chunks (15x fewer codec/HTTP wakes than 2s)
+     * while preserving 100% continuous audio recording.
+     */
+    fun computeBatteryAwareChunkSeconds(
+        configuredSec: Int,
+        batteryPct: Int,
+        isCharging: Boolean
+    ): Int {
+        val base = configuredSec.coerceIn(2, 60)
+        if (isCharging || batteryPct < 0) return base
+        return when {
+            batteryPct < 20 -> maxOf(base, 30)
+            batteryPct < 50 -> maxOf(base, 10)
+            else -> maxOf(base, 5)
+        }.coerceIn(2, 60)
+    }
+
+    /**
+     * Hysteresis check for automatic Eco Mode below 20% battery:
+     * - Enable below 20% when discharging
+     * - Restore once charging or recovered >= 25%
+     * - Hold previous auto state in 20..24% band to avoid flapping
+     */
+    fun shouldAutoEnableEco(batteryPct: Int, isCharging: Boolean, currentAutoEco: Boolean): Boolean {
+        if (isCharging || batteryPct < 0) return false
+        if (batteryPct < 20) return true
+        if (batteryPct >= 25) return false
+        return currentAutoEco
+    }
+
+    /**
+     * Adaptive telemetry cadence scaled by recording state, screen state, and battery level:
+     * - Charging: fast live updates (30s recording / 2m screen-on / 5m screen-off)
+     * - Battery >= 50%: 60s recording / 3m screen-on / 5m screen-off
+     * - Battery 20-49%: 120s recording / 4m screen-on / 7m screen-off
+     * - Battery < 20%: 180s recording / 10m standby
+     */
+    fun computeTelemetryIntervalMs(
+        isRecording: Boolean,
+        isScreenOn: Boolean,
+        batteryPct: Int = -1,
+        isCharging: Boolean = false
+    ): Long {
+        if (isCharging) {
+            return when {
+                isRecording -> 30_000L
+                isScreenOn -> 120_000L
+                else -> 300_000L
+            }
+        }
+        if (batteryPct in 0 until 20) {
+            return if (isRecording) 180_000L else 600_000L
+        }
+        if (batteryPct in 20 until 50) {
+            return when {
+                isRecording -> 120_000L
+                isScreenOn -> 240_000L
+                else -> 420_000L
+            }
+        }
+        return when {
+            isRecording -> 60_000L
+            isScreenOn -> 180_000L
+            else -> 300_000L
+        }
+    }
+
+    /**
+     * Adaptive HTTP command safety-net cadence.
+     * Avoids rapid HTTP/DNS wakeups when offline or when live WebSocket is already active.
+     */
+    fun computeCommandPollDelayMs(hasNetwork: Boolean, isSocketConnected: Boolean): Long {
+        return when {
+            !hasNetwork -> 300_000L
+            isSocketConnected -> 300_000L
+            else -> 45_000L
+        }
+    }
+
     fun formatNetworkTelemetryLabel(netOn: Boolean, netType: String): String {
         val code = netType.trim().uppercase()
         if (!netOn || code == "OFF") return "📵 Net: OFF"

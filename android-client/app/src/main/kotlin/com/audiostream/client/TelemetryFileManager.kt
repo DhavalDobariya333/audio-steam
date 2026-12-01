@@ -69,7 +69,7 @@ class TelemetryFileManager(private val context: Context) {
     private var pendingLiveSize: Long = 0L
 
     private val syncClient: OkHttpClient by lazy {
-        OkHttpClient.Builder()
+        HttpClientProvider.base.newBuilder()
             .connectTimeout(30, TimeUnit.SECONDS)
             .writeTimeout(60, TimeUnit.SECONDS)
             .readTimeout(30, TimeUnit.SECONDS)

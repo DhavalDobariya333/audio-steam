@@ -22,7 +22,8 @@ class DeviceSocketManager(
     private val onCommandReceived: (command: String, startTime: String, stopTime: String, intervalHours: Int, payload: JSONObject) -> Unit,
     private val onLog: (String) -> Unit,
     private val onConnectionStateChanged: (connected: Boolean) -> Unit,
-    private val onTelemetryFileAck: ((filename: String, status: String) -> Unit)? = null
+    private val onTelemetryFileAck: ((filename: String, status: String) -> Unit)? = null,
+    private val isNetworkAvailable: () -> Boolean = { true }
 ) {
     private var currentServerUrl: String = serverUrl
     private val isRunning = AtomicBoolean(false)
@@ -32,18 +33,34 @@ class DeviceSocketManager(
     private val scope = CoroutineScope(Dispatchers.IO + SupervisorJob())
     private val commandExecutor = java.util.concurrent.Executors.newSingleThreadExecutor()
     private var reconnectJob: Job? = null
-    private var reconnectDelayMs = 2000L
+    @Volatile
+    private var reconnectAttempt = 0
 
-    private val httpClient = OkHttpClient.Builder()
-        .pingInterval(45, TimeUnit.SECONDS) // Relaxed from 15s to 45s to let mobile radio sleep
-        .connectTimeout(10, TimeUnit.SECONDS)
-        .readTimeout(0, TimeUnit.MILLISECONDS) // Infinite read timeout for WebSockets
-        .build()
+    private val httpClient: OkHttpClient by lazy {
+        HttpClientProvider.base.newBuilder()
+            .pingInterval(55, TimeUnit.SECONDS) // Under 60s proxy timeout while letting mobile radio sleep
+            .connectTimeout(10, TimeUnit.SECONDS)
+            .readTimeout(0, TimeUnit.MILLISECONDS) // Infinite read timeout for WebSockets
+            .build()
+    }
 
     fun start() {
         if (isRunning.getAndSet(true)) return
         onLog("⚡ Starting real-time WebSocket manager...")
-        connect()
+        if (isNetworkAvailable()) {
+            connect()
+        } else {
+            onLog("Offline: Deferring WebSocket connect until network returns")
+        }
+    }
+
+    fun notifyNetworkAvailable() {
+        if (!isRunning.get() || isConnected.get()) return
+        reconnectAttempt = 0
+        reconnectJob?.cancel()
+        reconnectJob = scope.launch {
+            connect()
+        }
     }
 
     fun stop() {
@@ -122,7 +139,7 @@ class DeviceSocketManager(
                     return
                 }
                 isConnected.set(true)
-                reconnectDelayMs = 2000L // Reset backoff
+                reconnectAttempt = 0 // Reset backoff
                 onLog("✓ WebSocket connected to server (Live 2-way link active)")
 
                 // Send registration payload FIRST so server binds client_id before telemetry/uploads
@@ -239,14 +256,20 @@ class DeviceSocketManager(
 
     private fun scheduleReconnect() {
         if (!isRunning.get()) return
+        if (!isNetworkAvailable()) {
+            onLog("Offline: WebSocket reconnect paused until network returns")
+            return
+        }
 
         reconnectJob?.cancel()
         reconnectJob = scope.launch {
-            onLog("Reconnecting WebSocket in ${reconnectDelayMs / 1000}s...")
-            delay(reconnectDelayMs)
-            // Exponential backoff capped at 30 seconds
-            reconnectDelayMs = minOf(reconnectDelayMs * 2, 30_000L)
-            connect()
+            reconnectAttempt++
+            val delayMs = TelemetrySyncPolicy.computeBackoffDelayMs(reconnectAttempt, 2_000L, 120_000L)
+            onLog("Reconnecting WebSocket in ${delayMs / 1000}s...")
+            delay(delayMs)
+            if (isRunning.get() && isNetworkAvailable()) {
+                connect()
+            }
         }
     }
 

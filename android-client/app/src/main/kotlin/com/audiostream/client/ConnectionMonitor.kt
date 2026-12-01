@@ -45,12 +45,17 @@ class ConnectionMonitor(
     private val context: Context,
     private val serverUrl: String,  // Base URL like "https://example.com"
     private val onStateChange: (ConnectionState) -> Unit,
-    private val onLog: (String) -> Unit
+    private val onLog: (String) -> Unit,
+    private val onNetworkRestored: (() -> Unit)? = null
 ) {
     companion object {
-        private const val HEARTBEAT_INTERVAL_MS = 60_000L  // Relaxed to 60s
-        private const val HEALTH_TIMEOUT_MS = 10_000L      // 10 second timeout
+        private const val HEARTBEAT_INTERVAL_MS = 60_000L   // Base health check interval when online
+        private const val MAX_HEARTBEAT_BACKOFF_MS = 300_000L // Cap health checks at 5m when server unreachable
+        private const val HEALTH_TIMEOUT_MS = 10_000L       // 10 second timeout
     }
+
+    @Volatile
+    private var consecutiveHealthFailures = 0
 
     @Volatile
     private var currentServerUrl: String = serverUrl
@@ -75,10 +80,12 @@ class ConnectionMonitor(
 
     // Components
     private val handler = Handler(Looper.getMainLooper())
-    private val httpClient = OkHttpClient.Builder()
-        .connectTimeout(HEALTH_TIMEOUT_MS, TimeUnit.MILLISECONDS)
-        .readTimeout(HEALTH_TIMEOUT_MS, TimeUnit.MILLISECONDS)
-        .build()
+    private val httpClient: OkHttpClient by lazy {
+        HttpClientProvider.base.newBuilder()
+            .connectTimeout(HEALTH_TIMEOUT_MS, TimeUnit.MILLISECONDS)
+            .readTimeout(HEALTH_TIMEOUT_MS, TimeUnit.MILLISECONDS)
+            .build()
+    }
 
     private var networkCallback: ConnectivityManager.NetworkCallback? = null
     private var heartbeatRunnable: Runnable? = null
@@ -137,13 +144,14 @@ class ConnectionMonitor(
         val callback = object : ConnectivityManager.NetworkCallback() {
             override fun onAvailable(network: Network) {
                 hasNetwork.set(true)
+                consecutiveHealthFailures = 0
                 onLog("Network available")
                 if (currentState.get() == ConnectionState.DISCONNECTED ||
                     currentState.get() == ConnectionState.WAITING) {
                     transition(ConnectionState.RECONNECTING)
-                    // Trigger immediate server check
                     checkServerAsync()
                 }
+                handler.post { onNetworkRestored?.invoke() }
             }
 
             override fun onLost(network: Network) {
@@ -160,8 +168,15 @@ class ConnectionMonitor(
             override fun onCapabilitiesChanged(network: Network, caps: NetworkCapabilities) {
                 val hasInternet = caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
                 val validated = caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED)
-                if (hasInternet && validated && !serverReachable.get()) {
-                    checkServerAsync()
+                if (hasInternet && validated) {
+                    val wasOffline = !hasNetwork.getAndSet(true)
+                    if (!serverReachable.get()) {
+                        checkServerAsync()
+                    }
+                    if (wasOffline) {
+                        consecutiveHealthFailures = 0
+                        handler.post { onNetworkRestored?.invoke() }
+                    }
                 }
             }
         }
@@ -236,11 +251,14 @@ class ConnectionMonitor(
             serverReachable.set(reachable)
 
             if (reachable) {
+                consecutiveHealthFailures = 0
                 if (currentState.get() != ConnectionState.CONNECTED) {
                     transition(ConnectionState.CONNECTED)
                     onLog("Server reachable")
+                    handler.post { onNetworkRestored?.invoke() }
                 }
             } else {
+                consecutiveHealthFailures++
                 serverReachable.set(false)
                 if (currentState.get() == ConnectionState.CONNECTED) {
                     transition(ConnectionState.DISCONNECTED)
@@ -249,6 +267,7 @@ class ConnectionMonitor(
             }
             reachable
         } catch (e: Exception) {
+            consecutiveHealthFailures++
             serverReachable.set(false)
             if (currentState.get() == ConnectionState.CONNECTED) {
                 transition(ConnectionState.DISCONNECTED)
@@ -269,13 +288,22 @@ class ConnectionMonitor(
         heartbeatRunnable = object : Runnable {
             override fun run() {
                 if (!isMonitoring) return
-                // Only send HTTP health ping if currently disconnected/reconnecting
-                if (currentState.get() != ConnectionState.CONNECTED) {
+                // Only send HTTP health ping when device actually has network and is disconnected/waiting
+                if (hasNetwork.get() && currentState.get() != ConnectionState.CONNECTED) {
                     heartbeatExecutor.execute {
                         checkServer()
                     }
                 }
-                handler.postDelayed(this, HEARTBEAT_INTERVAL_MS)
+                val nextDelay = if (!hasNetwork.get() || currentState.get() == ConnectionState.CONNECTED) {
+                    HEARTBEAT_INTERVAL_MS
+                } else {
+                    TelemetrySyncPolicy.computeBackoffDelayMs(
+                        attempt = consecutiveHealthFailures + 1,
+                        baseMs = HEARTBEAT_INTERVAL_MS,
+                        maxMs = MAX_HEARTBEAT_BACKOFF_MS
+                    )
+                }
+                handler.postDelayed(this, nextDelay)
             }
         }
         handler.postDelayed(heartbeatRunnable!!, HEARTBEAT_INTERVAL_MS)

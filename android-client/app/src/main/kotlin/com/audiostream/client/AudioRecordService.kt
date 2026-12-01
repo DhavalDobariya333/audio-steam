@@ -124,9 +124,11 @@ class AudioRecordService : Service() {
     private val isRecording = AtomicBoolean(false)
     private val recorderLock = Any()
     private var recordingThread: Thread? = null
+    @Volatile private var configuredChunkDurationSeconds = DEFAULT_CHUNK_SECONDS
     @Volatile private var chunkDurationSeconds = DEFAULT_CHUNK_SECONDS
     @Volatile private var silenceThresholdDb: Double = RemoteConfigManager.DEFAULT_SILENCE_THRESHOLD_DB
     @Volatile private var isEcoModeEnabled: Boolean = RemoteConfigManager.DEFAULT_IS_ECO_MODE
+    @Volatile private var isAutoLowBatteryEco: Boolean = false
     @Volatile private var lastCaptureRestartMs: Long = 0L
     private var totalRecordingSeconds = 0L
 
@@ -151,7 +153,9 @@ class AudioRecordService : Service() {
     private var connectionState = "Idle"
 
     // Telemetry Cache
-    private var currentBatteryPct = -1
+    @Volatile private var currentBatteryPct = -1
+    @Volatile private var isChargingCached = false
+    @Volatile private var lastEventTelemetryMs = 0L
     private var currentStorageMB = -1L
 
     // Rule 1 & 2: Battery & Thermal State
@@ -446,8 +450,8 @@ class AudioRecordService : Service() {
             }
 
             proximitySensor?.let { sensorManager?.registerListener(sensorEventListener, it, SensorManager.SENSOR_DELAY_NORMAL) }
-            lightSensor?.let { sensorManager?.registerListener(sensorEventListener, it, SensorManager.SENSOR_DELAY_NORMAL) }
-            accelerometerSensor?.let { sensorManager?.registerListener(sensorEventListener, it, SensorManager.SENSOR_DELAY_NORMAL) }
+            lightSensor?.let { sensorManager?.registerListener(sensorEventListener, it, SensorManager.SENSOR_DELAY_NORMAL, 2_000_000) }
+            accelerometerSensor?.let { sensorManager?.registerListener(sensorEventListener, it, SensorManager.SENSOR_DELAY_NORMAL, 2_000_000) }
         } catch (e: Exception) {
             sendLog("Sensor listener setup error: ${e.message}")
         }
@@ -966,9 +970,13 @@ class AudioRecordService : Service() {
     private suspend fun syncOfflineTelemetry(includeCurrentHour: Boolean, forceCurrentHour: Boolean) {
         if (!isTelemetrySyncing.compareAndSet(false, true)) return
         try {
+            val socket = socketManager
+            val hasNet = connectionMonitor?.isNetworkAvailable() == true
+            if (socket?.isConnected() != true && !hasNet) {
+                return
+            }
             val sessId = uploadManager?.getActiveSessionId("hidden")
                 ?: uploadManager?.getActiveSessionId("main")
-            val socket = socketManager
             if (socket != null && socket.isConnected()) {
                 val sent = telemetryFileManager?.syncViaSocket(
                     includeCurrentHour = includeCurrentHour,
@@ -979,7 +987,7 @@ class AudioRecordService : Service() {
                 if (sent > 0) {
                     sendLog("📤 Queued $sent offline telemetry file(s) over WebSocket session")
                 }
-            } else if (!sessId.isNullOrEmpty()) {
+            } else if (!sessId.isNullOrEmpty() && hasNet) {
                 val prefs = getSharedPreferences("AudioMonitorPrefs", Context.MODE_PRIVATE)
                 val sUrl = prefs.getString("server_url", "") ?: ""
                 val tok = prefs.getString("auth_token", "") ?: ""
@@ -1030,6 +1038,7 @@ class AudioRecordService : Service() {
         val scale = intent.getIntExtra(android.os.BatteryManager.EXTRA_SCALE, -1)
         val pct = if (level >= 0 && scale > 0) (level * 100 / scale.toFloat()).toInt() else -1
         currentBatteryPct = pct
+        isChargingCached = isCharging
 
         val plugged = intent.getIntExtra(android.os.BatteryManager.EXTRA_PLUGGED, -1)
         currentPowerSource = when (plugged) {
@@ -1041,6 +1050,7 @@ class AudioRecordService : Service() {
 
         val rawTemp = intent.getIntExtra(android.os.BatteryManager.EXTRA_TEMPERATURE, 0)
         currentBatteryTempC = if (rawTemp > 0) rawTemp / 10 else 0
+        refreshBatteryFrequencyProfile()
 
         // Rule 1: Battery Level Tiering
         // Standby Tier (<= 1%): Only pause hardware recording when battery reaches 1% or less to prevent unexpected phone cutoff
@@ -1101,7 +1111,51 @@ class AudioRecordService : Service() {
             uploadManager?.updateDeviceInfo(newDeviceInfo)
         }
         if (batteryTelemetryFilter.shouldEmit(pct, currentPowerSource, currentBatteryTempC, isCharging)) {
-            sendLiveTelemetry(syncAfter = false)
+            val minEmitGapMs = if (!isCharging && pct in 0 until 20) 120_000L else 0L
+            if (minEmitGapMs == 0L || (now - lastEventTelemetryMs) >= minEmitGapMs) {
+                lastEventTelemetryMs = now
+                sendLiveTelemetry(syncAfter = false)
+            }
+        }
+    }
+
+    private fun refreshBatteryFrequencyProfile(logChange: Boolean = true) {
+        val nextChunkSec = TelemetrySyncPolicy.computeBatteryAwareChunkSeconds(
+            configuredSec = configuredChunkDurationSeconds,
+            batteryPct = currentBatteryPct,
+            isCharging = isChargingCached
+        )
+        if (nextChunkSec != chunkDurationSeconds) {
+            chunkDurationSeconds = nextChunkSec
+            if (logChange) {
+                val label = if (isChargingCached) "Charging" else if (currentBatteryPct in 0 until 20) "<20% Battery (30s Save)" else "Battery ${currentBatteryPct}%"
+                sendLog("🔋 Power profile ($label): Audio chunk frequency set to ${nextChunkSec}s")
+            }
+        }
+
+        val shouldAutoEco = TelemetrySyncPolicy.shouldAutoEnableEco(
+            batteryPct = currentBatteryPct,
+            isCharging = isChargingCached,
+            currentAutoEco = isAutoLowBatteryEco
+        )
+        if (shouldAutoEco && !isAutoLowBatteryEco) {
+            isAutoLowBatteryEco = true
+            if (!isEcoModeEnabled) {
+                isEcoModeEnabled = true
+                unregisterSensors()
+                if (logChange) {
+                    sendLog("🌿 Low Battery (<20%): Auto-enabled Eco Mode (sensors suspended)")
+                }
+            }
+        } else if (!shouldAutoEco && isAutoLowBatteryEco) {
+            isAutoLowBatteryEco = false
+            isEcoModeEnabled = RemoteConfigManager.isEcoMode(this)
+            if (!isEcoModeEnabled && isRecording.get()) {
+                registerSensors()
+            }
+            if (logChange) {
+                sendLog("🔋 Battery recovered: Restored configured Eco Mode=$isEcoModeEnabled")
+            }
         }
     }
 
@@ -1134,7 +1188,11 @@ class AudioRecordService : Service() {
             context = this,
             serverUrl = serverUrl,
             onStateChange = { state -> onConnectionStateChanged(state) },
-            onLog = { msg -> sendLog(msg) }
+            onLog = { msg -> sendLog(msg) },
+            onNetworkRestored = {
+                socketManager?.notifyNetworkAvailable()
+                uploadManager?.notifyNetworkAvailable()
+            }
         )
 
         uploadManager = UploadManager(
@@ -1189,7 +1247,8 @@ class AudioRecordService : Service() {
                 } else {
                     sendLog("⚠️ Telemetry upload rejected ($status): $filename")
                 }
-            }
+            },
+            isNetworkAvailable = { connectionMonitor?.isNetworkAvailable() ?: true }
         )
         socketManager?.start()
 
@@ -1200,7 +1259,8 @@ class AudioRecordService : Service() {
         WatchdogScheduler.scheduleRecurringWatchdog(this)
 
         val liveCfg = RemoteConfigManager.getLiveConfig(this)
-        chunkDurationSeconds = liveCfg.chunkDurationSec.coerceIn(2, 60)
+        configuredChunkDurationSeconds = liveCfg.chunkDurationSec.coerceIn(2, 60)
+        refreshBatteryFrequencyProfile(logChange = false)
         silenceThresholdDb = liveCfg.silenceThresholdDb
         isEcoModeEnabled = liveCfg.isEcoMode
         connectionMonitor?.start()
@@ -1235,6 +1295,7 @@ class AudioRecordService : Service() {
             }
         }
         socketManager?.sendStatus(if (isRunning && isRecording.get()) "recording" else "idle")
+        startNotificationUpdater()
         updateNotification()
         broadcastStateUpdate()
         sendLiveTelemetry(syncAfter = false)
@@ -1306,6 +1367,7 @@ class AudioRecordService : Service() {
             return
         }
         socketManager?.sendStatus(if (isRecording.get()) "recording" else "idle")
+        startNotificationUpdater()
         updateNotification()
         broadcastStateUpdate()
         sendLiveTelemetry(syncAfter = false)
@@ -1462,9 +1524,17 @@ class AudioRecordService : Service() {
         telemetryJob?.cancel()
         telemetryJob = serviceScope.launch(Dispatchers.IO) {
             while (isActive) {
+                val intervalMs = TelemetrySyncPolicy.computeTelemetryIntervalMs(
+                    isRecording = isRunning,
+                    isScreenOn = isScreenOn(),
+                    batteryPct = currentBatteryPct,
+                    isCharging = isChargingCached
+                )
+                val canSync = isRunning || (connectionMonitor?.isNetworkAvailable() == true)
                 currentStorageMB = (storageManager?.getAvailableSpace() ?: 0L) / (1024 * 1024)
-                sendLiveTelemetry()
-                delay(60000L) // Poll every 60 seconds
+                lastEventTelemetryMs = System.currentTimeMillis()
+                sendLiveTelemetry(syncAfter = canSync)
+                delay(intervalMs)
             }
         }
     }
@@ -1473,15 +1543,19 @@ class AudioRecordService : Service() {
         if (isPolling) return
         isPolling = true
         serviceScope.launch(Dispatchers.IO) {
-            val httpClient = OkHttpClient.Builder()
+            val httpClient = HttpClientProvider.base.newBuilder()
                 .connectTimeout(10, TimeUnit.SECONDS)
                 .readTimeout(10, TimeUnit.SECONDS)
                 .build()
 
             while (isPolling) {
+                val hasNet = connectionMonitor?.isNetworkAvailable() == true
                 val wsConnected = socketManager?.isConnected() == true
-                // Even when live WebSocket is active, run periodic HTTP command sync as a safety net
-                // so any command queued during brief socket reconnects is never missed.
+                if (!hasNet) {
+                    delay(TelemetrySyncPolicy.computeCommandPollDelayMs(hasNetwork = false, isSocketConnected = false))
+                    continue
+                }
+                // Run periodic HTTP command sync as a safety net when online (5m with live WS, 45s without WS)
                 try {
                     val encodedClientName = java.net.URLEncoder.encode(clientName, "UTF-8")
                     val status = if (isRunning && isRecording.get()) "recording" else "idle"
@@ -1539,7 +1613,7 @@ class AudioRecordService : Service() {
                 } catch (e: Exception) {
                     // Ignore transient network errors
                 }
-                delay(if (socketManager?.isConnected() == true) 45000L else 15000L)
+                delay(TelemetrySyncPolicy.computeCommandPollDelayMs(hasNetwork = hasNet, isSocketConnected = wsConnected))
             }
         }
     }
@@ -1723,6 +1797,7 @@ class AudioRecordService : Service() {
     }
 
     fun setEcoMode(enabled: Boolean) {
+        isAutoLowBatteryEco = false
         RemoteConfigManager.setEcoMode(this, enabled)
         isEcoModeEnabled = enabled
         if (enabled) {
@@ -1813,12 +1888,15 @@ class AudioRecordService : Service() {
         silenceThresholdDb = config.silenceThresholdDb
         setEcoMode(config.isEcoMode)
         var shouldRestartCapture = false
-        if (config.chunkDurationSec in 2..60 && config.chunkDurationSec != chunkDurationSeconds) {
-            chunkDurationSeconds = config.chunkDurationSec
-            shouldRestartCapture = true
-            sendLog("⏱️ Chunk duration updated to: ${chunkDurationSeconds}s (Low-Latency Streaming)")
+        val newBaseSec = config.chunkDurationSec.coerceIn(2, 60)
+        if (newBaseSec != configuredChunkDurationSeconds) {
+            val prevEffective = chunkDurationSeconds
+            configuredChunkDurationSeconds = newBaseSec
+            refreshBatteryFrequencyProfile(logChange = false)
+            shouldRestartCapture = chunkDurationSeconds != prevEffective
+            sendLog("⏱️ Chunk duration configured: ${configuredChunkDurationSeconds}s (effective: ${chunkDurationSeconds}s)")
         }
-        sendLog("⚙️ Live config applied: Silence=${config.silenceThresholdDb}dB, ChunkDuration=${config.chunkDurationSec}s, EcoMode=${config.isEcoMode}")
+        sendLog("⚙️ Live config applied: Silence=${config.silenceThresholdDb}dB, ChunkDuration=${chunkDurationSeconds}s, EcoMode=${config.isEcoMode}")
         sendLiveTelemetry(syncAfter = false)
         if (shouldRestartCapture) {
             restartCaptureIfRecording()
@@ -1979,7 +2057,7 @@ class AudioRecordService : Service() {
         ((silenceThresholdDb + 100.0) - 18.0).toInt().coerceIn(5, 85)
 
     private fun recordingLoop() {
-        val chunkBytes = BYTE_RATE * chunkDurationSeconds  // bytes per chunk
+        var chunkBytes = BYTE_RATE * chunkDurationSeconds  // bytes per chunk
         val readBuffer = ByteArray(4096)
         var chunkBuffer = ByteArray(chunkBytes)
         var chunkPos = 0
@@ -2020,7 +2098,8 @@ class AudioRecordService : Service() {
                         // Rule 5: Continuous 100% audio recording — chunk is NEVER skipped or dropped!
                         dispatchSaveChunk(chunkBuffer, chunkPos)
 
-                        // Start new chunk
+                        // Start new chunk cleanly with current battery-aware duration
+                        chunkBytes = BYTE_RATE * chunkDurationSeconds
                         chunkBuffer = ByteArray(chunkBytes)
                         chunkPos = 0
 
@@ -2498,14 +2577,13 @@ class AudioRecordService : Service() {
     private fun startNotificationUpdater() {
         // Cancel any existing updater before starting a new one
         notificationUpdaterJob?.cancel()
+        if (!isRunning) return
         notificationUpdaterJob = serviceScope.launch {
-            while (isActive && (isRunning || isStandbyMode)) {
-                delay(3000)  // Broadcast live stats to in-app UI every 3 seconds (reduces IPC battery load)
-                if (isRunning) {
-                    val startMs = if (mainRecordingStartTimeMs > 0) mainRecordingStartTimeMs else hiddenRecordingStartTimeMs
-                    if (startMs > 0) {
-                        totalRecordingSeconds = (System.currentTimeMillis() - startMs) / 1000
-                    }
+            while (isActive && isRunning) {
+                delay(3000)  // Broadcast live stats only while recording is active (0 standby wakeups)
+                val startMs = if (mainRecordingStartTimeMs > 0) mainRecordingStartTimeMs else hiddenRecordingStartTimeMs
+                if (startMs > 0) {
+                    totalRecordingSeconds = (System.currentTimeMillis() - startMs) / 1000
                 }
                 withContext(Dispatchers.Main) {
                     broadcastStateUpdate()
