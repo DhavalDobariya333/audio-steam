@@ -1,0 +1,1670 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Audio Chunk Merger &amp; Trimmer</title>
+    <link rel="icon" href="data:image/svg+xml,<svg xmlns=%22http://www.w3.org/2000/svg%22 viewBox=%220 0 100 100%22><text y=%22.9em%22 font-size=%2290%22>🎛️</text></svg>">
+    <style>
+        :root {
+            --bg: #07070e;
+            --surface: #11121e;
+            --surface-2: #171928;
+            --surface-3: #0b0c14;
+            --border: rgba(255, 255, 255, 0.1);
+            --border-accent: rgba(124, 92, 252, 0.45);
+            --text: #f3f4f6;
+            --muted: #9ca3af;
+            --accent: #7c5cfc;
+            --accent-soft: rgba(124, 92, 252, 0.16);
+            --green: #10b981;
+            --green-soft: rgba(16, 185, 129, 0.18);
+            --cyan: #06b6d4;
+            --yellow: #f59e0b;
+            --red: #ef4444;
+            --mono: "SF Mono", "Cascadia Mono", Consolas, Menlo, monospace;
+            --sans: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Inter, sans-serif;
+        }
+        * { box-sizing: border-box; }
+        body {
+            margin: 0;
+            background:
+                radial-gradient(circle at 12% 8%, rgba(124, 92, 252, 0.14), transparent 36%),
+                radial-gradient(circle at 88% 12%, rgba(16, 185, 129, 0.09), transparent 34%),
+                var(--bg);
+            color: var(--text);
+            font-family: var(--sans);
+            line-height: 1.45;
+            min-height: 100vh;
+            padding: 16px;
+        }
+        .container { max-width: 1200px; margin: 0 auto; display: flex; flex-direction: column; gap: 14px; }
+        .card {
+            background: var(--surface);
+            border: 1px solid var(--border);
+            border-radius: 14px;
+            padding: 16px 18px;
+            box-shadow: 0 12px 32px rgba(0, 0, 0, 0.35);
+        }
+        .header {
+            display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap;
+        }
+        .brand { display: flex; align-items: center; gap: 12px; }
+        .brand-icon {
+            width: 42px; height: 42px; border-radius: 11px;
+            background: linear-gradient(135deg, rgba(124,92,252,0.3), rgba(16,185,129,0.22));
+            border: 1px solid var(--border-accent);
+            display: grid; place-items: center; font-size: 21px;
+        }
+        h1 { margin: 0; font-size: 1.15rem; font-weight: 700; letter-spacing: -0.01em; }
+        .sub { color: var(--muted); font-size: 0.8rem; margin-top: 2px; }
+
+        .btn {
+            appearance: none;
+            border: 1px solid var(--border);
+            background: var(--surface-2);
+            color: var(--text);
+            padding: 8px 13px;
+            border-radius: 9px;
+            font-size: 0.82rem;
+            font-weight: 600;
+            font-family: inherit;
+            cursor: pointer;
+            display: inline-flex;
+            align-items: center;
+            gap: 6px;
+            transition: transform 0.1s ease, border-color 0.15s ease, background 0.15s ease;
+            white-space: nowrap;
+        }
+        .btn:hover:not(:disabled) { border-color: rgba(255,255,255,0.26); background: #1e2134; }
+        .btn:active:not(:disabled) { transform: translateY(1px); }
+        .btn:disabled { opacity: 0.42; cursor: not-allowed; }
+        .btn-primary {
+            background: linear-gradient(135deg, var(--accent), #6246ea);
+            border-color: rgba(124,92,252,0.7);
+            color: #fff;
+        }
+        .btn-primary:hover:not(:disabled) { background: linear-gradient(135deg, #8b6eff, #6d52f5); border-color: #a18aff; }
+        .btn-green {
+            background: linear-gradient(135deg, #10b981, #059669);
+            border-color: rgba(16,185,129,0.65);
+            color: #04130d;
+        }
+        .btn-green:hover:not(:disabled) { background: linear-gradient(135deg, #1ad195, #08ad78); }
+        .btn-sm { padding: 5px 9px; font-size: 0.75rem; border-radius: 7px; }
+        .btn.active-mode {
+            border-color: var(--green);
+            box-shadow: 0 0 0 1px var(--green-soft);
+            background: rgba(16, 185, 129, 0.16);
+            color: #a7f3d0;
+        }
+
+        /* Drop Zone */
+        .drop-zone {
+            border: 2px dashed rgba(124, 92, 252, 0.35);
+            border-radius: 12px;
+            padding: 28px 20px;
+            text-align: center;
+            background: rgba(124, 92, 252, 0.04);
+            cursor: pointer;
+            transition: border-color 0.18s ease, background 0.18s ease;
+        }
+        .drop-zone:hover, .drop-zone.dragover {
+            border-color: var(--green);
+            background: rgba(16, 185, 129, 0.08);
+        }
+        .drop-zone strong { display: block; font-size: 1rem; margin-bottom: 4px; }
+        .drop-zone span { color: var(--muted); font-size: 0.83rem; }
+        .file-bar {
+            display: none;
+            align-items: center;
+            justify-content: space-between;
+            gap: 12px;
+            flex-wrap: wrap;
+        }
+        .file-bar.visible { display: flex; }
+        .file-meta { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
+        .pill {
+            font-family: var(--mono);
+            font-size: 0.75rem;
+            padding: 3px 9px;
+            border-radius: 999px;
+            background: var(--surface-3);
+            border: 1px solid var(--border);
+            color: var(--muted);
+        }
+        .pill.accent { color: #c4b5fd; border-color: var(--border-accent); background: var(--accent-soft); }
+        .pill.green { color: #6ee7b7; border-color: rgba(16,185,129,0.4); background: var(--green-soft); }
+        .pill.warn { color: #fcd34d; border-color: rgba(245,158,11,0.4); background: rgba(245,158,11,0.12); }
+
+        .progress-wrap { display: none; margin-top: 12px; }
+        .progress-wrap.visible { display: block; }
+        .progress-head { display: flex; justify-content: space-between; font-size: 0.78rem; color: var(--muted); margin-bottom: 6px; }
+        .progress-track { width: 100%; height: 7px; border-radius: 999px; background: var(--surface-3); overflow: hidden; border: 1px solid var(--border); }
+        .progress-fill { height: 100%; width: 0%; background: linear-gradient(90deg, var(--accent), var(--green)); transition: width 0.12s linear; }
+
+        .error-banner {
+            display: none;
+            margin-top: 10px;
+            padding: 10px 12px;
+            border-radius: 9px;
+            background: rgba(239, 68, 68, 0.12);
+            border: 1px solid rgba(239, 68, 68, 0.45);
+            color: #fecaca;
+            font-size: 0.83rem;
+        }
+        .error-banner.visible { display: block; }
+
+        /* Player & Waveform */
+        .workspace { display: none; flex-direction: column; gap: 14px; }
+        .workspace.visible { display: flex; }
+
+        .wave-header {
+            display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap;
+            margin-bottom: 10px;
+        }
+        .time-readout {
+            font-family: var(--mono);
+            font-size: 0.9rem;
+            background: var(--surface-3);
+            border: 1px solid var(--border);
+            padding: 5px 10px;
+            border-radius: 8px;
+        }
+        .wave-stage {
+            position: relative;
+            background: var(--surface-3);
+            border: 1px solid var(--border);
+            border-radius: 12px;
+            padding: 10px 10px 6px 10px;
+            user-select: none;
+            touch-action: none;
+        }
+        #waveform-canvas {
+            width: 100%;
+            height: 150px;
+            display: block;
+            cursor: crosshair;
+            border-radius: 8px;
+        }
+        .wave-tooltip {
+            position: absolute;
+            top: 8px;
+            transform: translateX(-50%);
+            background: rgba(11, 12, 20, 0.94);
+            border: 1px solid var(--border-accent);
+            color: var(--text);
+            font-family: var(--mono);
+            font-size: 0.72rem;
+            padding: 3px 7px;
+            border-radius: 6px;
+            pointer-events: none;
+            display: none;
+            white-space: nowrap;
+            z-index: 5;
+        }
+        .wave-hint {
+            display: flex; justify-content: space-between; font-size: 0.72rem; color: var(--muted);
+            margin-top: 6px; padding: 0 2px; flex-wrap: wrap; gap: 6px;
+        }
+
+        .controls-grid {
+            display: flex;
+            flex-wrap: wrap;
+            align-items: center;
+            justify-content: space-between;
+            gap: 12px;
+            margin-top: 12px;
+        }
+        .control-group { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+        .trim-box {
+            display: flex; align-items: center; gap: 8px; flex-wrap: wrap;
+            background: var(--surface-3);
+            border: 1px solid var(--border);
+            padding: 6px 10px;
+            border-radius: 9px;
+            font-size: 0.78rem;
+        }
+        .trim-box label { color: var(--muted); font-weight: 600; }
+        .time-input {
+            width: 84px;
+            background: var(--surface-2);
+            border: 1px solid var(--border);
+            color: var(--text);
+            border-radius: 6px;
+            padding: 4px 7px;
+            font-family: var(--mono);
+            font-size: 0.8rem;
+            text-align: center;
+        }
+        .time-input:focus { outline: none; border-color: var(--accent); }
+        select.select-input, input.search-input {
+            background: var(--surface-3);
+            border: 1px solid var(--border);
+            color: var(--text);
+            border-radius: 8px;
+            padding: 7px 10px;
+            font-size: 0.8rem;
+            font-family: inherit;
+        }
+        select.select-input:focus, input.search-input:focus { outline: none; border-color: var(--accent); }
+
+        /* Chunk List */
+        .chunk-toolbar {
+            display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap;
+            margin-bottom: 10px;
+        }
+        .chunk-list-wrap {
+            border: 1px solid var(--border);
+            border-radius: 10px;
+            background: var(--surface-3);
+            max-height: 410px;
+            overflow-y: auto;
+        }
+        table.chunk-table {
+            width: 100%;
+            border-collapse: collapse;
+            font-size: 0.8rem;
+        }
+        .chunk-table thead th {
+            position: sticky;
+            top: 0;
+            background: #141624;
+            color: var(--muted);
+            font-weight: 600;
+            text-align: left;
+            padding: 9px 10px;
+            border-bottom: 1px solid var(--border);
+            z-index: 2;
+        }
+        .chunk-table tbody tr {
+            border-bottom: 1px solid rgba(255,255,255,0.05);
+            transition: background 0.1s ease;
+        }
+        .chunk-table tbody tr:hover { background: rgba(255,255,255,0.04); }
+        .chunk-table tbody tr.excluded { opacity: 0.48; }
+        .chunk-table tbody tr.playing-now {
+            background: rgba(16, 185, 129, 0.14);
+            box-shadow: inset 3px 0 0 var(--green);
+        }
+        .chunk-table td { padding: 7px 10px; vertical-align: middle; }
+        .mono { font-family: var(--mono); }
+        .db-badge {
+            display: inline-block;
+            font-family: var(--mono);
+            font-size: 0.72rem;
+            padding: 2px 6px;
+            border-radius: 6px;
+            background: rgba(6, 182, 212, 0.14);
+            color: #67e8f9;
+            border: 1px solid rgba(6, 182, 212, 0.3);
+        }
+        .db-badge.loud { background: rgba(245, 158, 11, 0.15); color: #fcd34d; border-color: rgba(245, 158, 11, 0.35); }
+        .tag-v1 { color: #6ee7b7; font-weight: 600; font-family: var(--mono); font-size: 0.72rem; }
+        .tag-v0 { color: var(--muted); font-family: var(--mono); font-size: 0.72rem; }
+        input[type="checkbox"] { accent-color: var(--green); width: 15px; height: 15px; cursor: pointer; }
+        @media (max-width: 720px) {
+            body { padding: 10px; }
+            .hide-sm { display: none; }
+        }
+    </style>
+</head>
+<body>
+<div class="container">
+    <div class="card header">
+        <div class="brand">
+            <div class="brand-icon">🎛️</div>
+            <div>
+                <h1>Audio Chunk Merger &amp; Trimmer</h1>
+                <div class="sub">100% offline browser tool — unzip .ts/.aac chunks, merge, play whole or trimmed, and export</div>
+            </div>
+        </div>
+        <div class="control-group">
+            <span class="pill" id="codec-pill">Ready</span>
+        </div>
+    </div>
+
+    <div class="card">
+        <div class="drop-zone" id="drop-zone">
+            <strong>Drop your chunks .zip file here, or click to choose</strong>
+            <span>Supports ProDownloader Chunks ZIP (.ts MPEG-TS AAC segments) as well as .aac / .wav / .mp3 chunks</span>
+            <input type="file" id="zip-input" accept=".zip,application/zip,application/x-zip-compressed" hidden>
+        </div>
+
+        <div class="file-bar" id="file-bar">
+            <div class="file-meta">
+                <strong id="zip-name">—</strong>
+                <span class="pill accent" id="chunk-count-pill">0 chunks</span>
+                <span class="pill green" id="duration-pill">00:00</span>
+                <span class="pill" id="format-pill">—</span>
+            </div>
+            <div class="control-group">
+                <button class="btn btn-sm" id="change-zip-btn">📂 Change ZIP</button>
+            </div>
+        </div>
+
+        <div class="progress-wrap" id="progress-wrap">
+            <div class="progress-head">
+                <span id="progress-label">Reading ZIP...</span>
+                <span class="mono" id="progress-pct">0%</span>
+            </div>
+            <div class="progress-track"><div class="progress-fill" id="progress-fill"></div></div>
+        </div>
+
+        <div class="error-banner" id="error-banner"></div>
+    </div>
+
+    <div class="workspace" id="workspace">
+        <div class="card">
+            <div class="wave-header">
+                <div class="control-group">
+                    <div class="time-readout" id="playhead-readout">00:00.0 / 00:00.0</div>
+                    <span class="pill green" id="trim-dur-pill">Trim: 00:00.0</span>
+                </div>
+                <div class="control-group">
+                    <label style="font-size:0.78rem; color:var(--muted);">Zoom:</label>
+                    <select class="select-input" id="zoom-select">
+                        <option value="1">1x (Full)</option>
+                        <option value="2">2x</option>
+                        <option value="5">5x</option>
+                        <option value="10">10x</option>
+                    </select>
+                    <label style="font-size:0.78rem; color:var(--muted);">Speed:</label>
+                    <select class="select-input" id="speed-select">
+                        <option value="0.75">0.75x</option>
+                        <option value="1" selected>1x</option>
+                        <option value="1.25">1.25x</option>
+                        <option value="1.5">1.5x</option>
+                        <option value="2">2x</option>
+                    </select>
+                </div>
+            </div>
+
+            <div class="wave-stage" id="wave-stage">
+                <canvas id="waveform-canvas"></canvas>
+                <div class="wave-tooltip" id="wave-tooltip">00:00.0</div>
+                <div class="wave-hint">
+                    <span>Click to seek · Drag purple/green handles to set Trim Start / End · Shift+drag inside selection to slide</span>
+                    <span id="active-chunk-hint">Chunk: —</span>
+                </div>
+            </div>
+
+            <div class="controls-grid">
+                <div class="control-group">
+                    <button class="btn btn-primary" id="play-whole-btn">▶ Play Whole</button>
+                    <button class="btn" id="play-trim-btn">▶ Play Trim</button>
+                    <button class="btn" id="pause-btn" disabled>⏸ Pause</button>
+                    <label style="display:inline-flex; align-items:center; gap:5px; font-size:0.78rem; color:var(--muted); cursor:pointer;">
+                        <input type="checkbox" id="loop-trim-chk"> Loop Trim
+                    </label>
+                </div>
+
+                <div class="trim-box">
+                    <label for="trim-start-input">Start</label>
+                    <input type="text" class="time-input" id="trim-start-input" value="00:00.0" title="MM:SS.d or HH:MM:SS.d">
+                    <button class="btn btn-sm" id="set-start-btn" title="Set Start to current playhead">[ Set</button>
+                    <label for="trim-end-input">End</label>
+                    <input type="text" class="time-input" id="trim-end-input" value="00:00.0" title="MM:SS.d or HH:MM:SS.d">
+                    <button class="btn btn-sm" id="set-end-btn" title="Set End to current playhead">Set ]</button>
+                    <button class="btn btn-sm" id="reset-trim-btn">Reset</button>
+                </div>
+
+                <div class="control-group">
+                    <select class="select-input" id="export-format">
+                        <option value="wav">WAV (Universal · Sample-exact)</option>
+                        <option value="aac">AAC (Lossless original · Tiny)</option>
+                    </select>
+                    <button class="btn btn-green" id="download-trim-btn">⬇ Download Trim</button>
+                    <button class="btn" id="download-full-btn">⬇ Download Full</button>
+                </div>
+            </div>
+        </div>
+
+        <div class="card">
+            <div class="chunk-toolbar">
+                <div class="control-group">
+                    <strong style="font-size:0.95rem;">Chunks</strong>
+                    <span class="pill" id="selected-chunks-pill">0 / 0 included</span>
+                </div>
+                <div class="control-group">
+                    <input type="text" class="search-input" id="chunk-search" placeholder="Filter (#, time, V1, POPEN, dB...)" style="width:210px;">
+                    <button class="btn btn-sm" id="sel-all-btn">All</button>
+                    <button class="btn btn-sm" id="sel-none-btn">None</button>
+                    <button class="btn btn-sm" id="sel-voice-btn">Voice Only (V1)</button>
+                    <button class="btn btn-sm" id="sel-loud-btn">dB ≥ 60</button>
+                </div>
+            </div>
+
+            <div class="chunk-list-wrap">
+                <table class="chunk-table">
+                    <thead>
+                        <tr>
+                            <th style="width:36px;"><input type="checkbox" id="master-chk" checked title="Toggle all visible"></th>
+                            <th>#</th>
+                            <th>Timestamp</th>
+                            <th>Duration</th>
+                            <th>dB</th>
+                            <th class="hide-sm">Voice</th>
+                            <th class="hide-sm">Tags / File</th>
+                            <th style="text-align:right;">Actions</th>
+                        </tr>
+                    </thead>
+                    <tbody id="chunk-tbody"></tbody>
+                </table>
+            </div>
+        </div>
+    </div>
+</div>
+
+<audio id="audio-player" hidden></audio>
+
+<script>
+(() => {
+    'use strict';
+
+    // ==================== DOM REFS ====================
+    const dropZone = document.getElementById('drop-zone');
+    const zipInput = document.getElementById('zip-input');
+    const fileBar = document.getElementById('file-bar');
+    const changeZipBtn = document.getElementById('change-zip-btn');
+    const zipNameEl = document.getElementById('zip-name');
+    const chunkCountPill = document.getElementById('chunk-count-pill');
+    const durationPill = document.getElementById('duration-pill');
+    const formatPill = document.getElementById('format-pill');
+    const codecPill = document.getElementById('codec-pill');
+    const progressWrap = document.getElementById('progress-wrap');
+    const progressLabel = document.getElementById('progress-label');
+    const progressPct = document.getElementById('progress-pct');
+    const progressFill = document.getElementById('progress-fill');
+    const errorBanner = document.getElementById('error-banner');
+    const workspace = document.getElementById('workspace');
+
+    const canvas = document.getElementById('waveform-canvas');
+    const ctx = canvas.getContext('2d');
+    const waveTooltip = document.getElementById('wave-tooltip');
+    const playheadReadout = document.getElementById('playhead-readout');
+    const trimDurPill = document.getElementById('trim-dur-pill');
+    const activeChunkHint = document.getElementById('active-chunk-hint');
+    const zoomSelect = document.getElementById('zoom-select');
+    const speedSelect = document.getElementById('speed-select');
+
+    const playWholeBtn = document.getElementById('play-whole-btn');
+    const playTrimBtn = document.getElementById('play-trim-btn');
+    const pauseBtn = document.getElementById('pause-btn');
+    const loopTrimChk = document.getElementById('loop-trim-chk');
+    const trimStartInput = document.getElementById('trim-start-input');
+    const trimEndInput = document.getElementById('trim-end-input');
+    const setStartBtn = document.getElementById('set-start-btn');
+    const setEndBtn = document.getElementById('set-end-btn');
+    const resetTrimBtn = document.getElementById('reset-trim-btn');
+    const exportFormat = document.getElementById('export-format');
+    const downloadTrimBtn = document.getElementById('download-trim-btn');
+    const downloadFullBtn = document.getElementById('download-full-btn');
+
+    const selectedChunksPill = document.getElementById('selected-chunks-pill');
+    const chunkSearch = document.getElementById('chunk-search');
+    const selAllBtn = document.getElementById('sel-all-btn');
+    const selNoneBtn = document.getElementById('sel-none-btn');
+    const selVoiceBtn = document.getElementById('sel-voice-btn');
+    const selLoudBtn = document.getElementById('sel-loud-btn');
+    const masterChk = document.getElementById('master-chk');
+    const chunkTbody = document.getElementById('chunk-tbody');
+    const audioPlayer = document.getElementById('audio-player');
+
+    // ==================== STATE ====================
+    const ADTS_SAMPLE_RATES = [96000, 88200, 64000, 48000, 44100, 32000, 24000, 22050, 16000, 12000, 11025, 8000, 7350];
+    let state = {
+        zipBaseName: 'merged_audio',
+        chunks: [],          // { id, name, seq, timestamp, db, voice, tags, pcm, sampleRate, duration, adtsBytes, adtsFrames, included, startTime, endTime }
+        sampleRate: 16000,
+        mergedPcm: new Float32Array(0),
+        totalDuration: 0,
+        mergedUrl: null,
+        hasAdts: false,
+        peaks: [],
+        trimStart: 0,
+        trimEnd: 0,
+        playMode: 'whole',   // 'whole' | 'trim'
+        zoom: 1,
+        viewStart: 0,
+        dragMode: null,      // 'start' | 'end' | 'window' | 'seek'
+        dragOffsetSec: 0,
+        rafId: null,
+        lastActiveChunkId: null
+    };
+
+    // ==================== UTILITIES ====================
+    function showError(msg) {
+        errorBanner.textContent = msg;
+        errorBanner.classList.add('visible');
+    }
+    function clearError() {
+        errorBanner.textContent = '';
+        errorBanner.classList.remove('visible');
+    }
+    function setProgress(label, frac) {
+        progressWrap.classList.add('visible');
+        progressLabel.textContent = label;
+        const pct = Math.max(0, Math.min(100, Math.round(frac * 100)));
+        progressPct.textContent = pct + '%';
+        progressFill.style.width = pct + '%';
+    }
+    function hideProgress() {
+        progressWrap.classList.remove('visible');
+    }
+
+    function formatTime(sec, withTenths = true) {
+        if (!Number.isFinite(sec) || sec < 0) sec = 0;
+        const h = Math.floor(sec / 3600);
+        const m = Math.floor((sec % 3600) / 60);
+        const s = Math.floor(sec % 60);
+        const tenth = Math.floor((sec - Math.floor(sec)) * 10);
+        const base = h > 0
+            ? `${String(h).padStart(2, '0')}:${String(m).padStart(2, '0')}:${String(s).padStart(2, '0')}`
+            : `${String(m).padStart(2, '0')}:${String(s).padStart(2, '0')}`;
+        return withTenths ? `${base}.${tenth}` : base;
+    }
+
+    function formatTimeForFilename(sec) {
+        const m = Math.floor(sec / 60);
+        const s = Math.floor(sec % 60);
+        return `${String(m).padStart(2, '0')}m${String(s).padStart(2, '0')}s`;
+    }
+
+    function parseTimeInput(str) {
+        const clean = String(str || '').trim();
+        if (!clean) return NaN;
+        if (/^\d+(\.\d+)?$/.test(clean)) return parseFloat(clean);
+        const parts = clean.split(':').map(Number);
+        if (parts.some(n => !Number.isFinite(n) || n < 0)) return NaN;
+        if (parts.length === 2) return parts[0] * 60 + parts[1];
+        if (parts.length === 3) return parts[0] * 3600 + parts[1] * 60 + parts[2];
+        return NaN;
+    }
+
+    function escapeHtml(str) {
+        return String(str).replace(/[&<>"']/g, ch => ({
+            '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;'
+        }[ch]));
+    }
+
+    // ==================== PURE-JS ZIP UNPACKER ====================
+    async function unpackZip(arrayBuffer) {
+        const bytes = new Uint8Array(arrayBuffer);
+        const view = new DataView(arrayBuffer);
+
+        // Locate End of Central Directory (0x06054b50)
+        const minOffset = Math.max(0, bytes.length - 65557);
+        let eocdOff = -1;
+        for (let i = bytes.length - 22; i >= minOffset; i--) {
+            if (view.getUint32(i, true) === 0x06054b50) {
+                eocdOff = i;
+                break;
+            }
+        }
+        if (eocdOff < 0) throw new Error('Not a valid ZIP archive (EOCD header not found).');
+
+        const totalEntries = view.getUint16(eocdOff + 10, true);
+        const cdSize = view.getUint32(eocdOff + 12, true);
+        const cdOffset = view.getUint32(eocdOff + 16, true);
+        if (cdOffset + cdSize > bytes.length) {
+            throw new Error('ZIP central directory is truncated or uses unsupported ZIP64 offsets.');
+        }
+
+        const decoder = new TextDecoder('utf-8');
+        const entries = [];
+        let ptr = cdOffset;
+        for (let n = 0; n < totalEntries && ptr + 46 <= cdOffset + cdSize; n++) {
+            if (view.getUint32(ptr, true) !== 0x02014b50) break;
+            const method = view.getUint16(ptr + 10, true);
+            const compSize = view.getUint32(ptr + 20, true);
+            const uncompSize = view.getUint32(ptr + 24, true);
+            const nameLen = view.getUint16(ptr + 28, true);
+            const extraLen = view.getUint16(ptr + 30, true);
+            const commentLen = view.getUint16(ptr + 32, true);
+            const localHeaderOff = view.getUint32(ptr + 42, true);
+            const name = decoder.decode(bytes.subarray(ptr + 46, ptr + 46 + nameLen));
+            ptr += 46 + nameLen + extraLen + commentLen;
+
+            if (name.endsWith('/') || name.startsWith('__MACOSX/')) continue;
+            if (!/\.(ts|aac|wav|mp3|m4a|ogg|opus)$/i.test(name)) continue;
+
+            if (view.getUint32(localHeaderOff, true) !== 0x04034b50) {
+                throw new Error(`Corrupt local header for ${name}`);
+            }
+            const lNameLen = view.getUint16(localHeaderOff + 26, true);
+            const lExtraLen = view.getUint16(localHeaderOff + 28, true);
+            const dataStart = localHeaderOff + 30 + lNameLen + lExtraLen;
+            const compSlice = bytes.subarray(dataStart, dataStart + compSize);
+
+            entries.push({ name, method, compSlice, uncompSize });
+        }
+
+        // Inflate entries
+        const out = [];
+        for (let i = 0; i < entries.length; i++) {
+            const e = entries[i];
+            let data;
+            if (e.method === 0) {
+                data = e.compSlice;
+            } else if (e.method === 8) {
+                if (typeof DecompressionStream === 'undefined') {
+                    throw new Error('This browser does not support DecompressionStream for deflated ZIPs. Please use Chrome/Edge/Firefox.');
+                }
+                const ds = new DecompressionStream('deflate-raw');
+                const inflated = await new Response(new Blob([e.compSlice]).stream().pipeThrough(ds)).arrayBuffer();
+                data = new Uint8Array(inflated);
+            } else {
+                throw new Error(`Unsupported ZIP compression method (${e.method}) on ${e.name}`);
+            }
+            out.push({ name: e.name, data });
+            if (i % 10 === 0) setProgress(`Unpacking ZIP (${i + 1}/${entries.length})...`, ((i + 1) / entries.length) * 0.25);
+        }
+        return out;
+    }
+
+    // ==================== MPEG-TS -> ADTS AAC DEMUXER ====================
+    function extractAdtsFromTs(tsBytes) {
+        // Find initial 0x47 sync byte
+        let start = 0;
+        while (start + 188 < tsBytes.length && !(tsBytes[start] === 0x47 && tsBytes[start + 188] === 0x47)) {
+            start++;
+        }
+        if (tsBytes[start] !== 0x47) return { adtsBytes: new Uint8Array(0), frames: [], sampleRate: 16000 };
+
+        let pmtPid = -1;
+        let audioPid = -1;
+        const pesChunks = [];
+        let collectingPes = false;
+
+        for (let off = start; off + 188 <= tsBytes.length; off += 188) {
+            if (tsBytes[off] !== 0x47) continue;
+            const pusi = (tsBytes[off + 1] & 0x40) !== 0;
+            const pid = ((tsBytes[off + 1] & 0x1f) << 8) | tsBytes[off + 2];
+            const afc = (tsBytes[off + 3] >> 4) & 0x03;
+
+            let idx = off + 4;
+            if (afc === 2) continue; // adaptation field only, no payload
+            if (afc === 3) {
+                const adaptLen = tsBytes[idx];
+                idx += 1 + adaptLen;
+            }
+            if (idx >= off + 188) continue;
+
+            // PAT (PID 0x0000) -> discover PMT PID
+            if (pid === 0x0000 && pusi) {
+                const ptrField = tsBytes[idx];
+                const sec = idx + 1 + ptrField;
+                if (sec + 12 <= off + 188 && tsBytes[sec] === 0x00) {
+                    const secLen = ((tsBytes[sec + 1] & 0x0f) << 8) | tsBytes[sec + 2];
+                    const end = Math.min(off + 188, sec + 3 + secLen - 4);
+                    for (let p = sec + 8; p + 4 <= end; p += 4) {
+                        const progNum = (tsBytes[p] << 8) | tsBytes[p + 1];
+                        const pPid = ((tsBytes[p + 2] & 0x1f) << 8) | tsBytes[p + 3];
+                        if (progNum !== 0) {
+                            pmtPid = pPid;
+                            break;
+                        }
+                    }
+                }
+                continue;
+            }
+
+            // PMT -> discover AAC ADTS PID (stream_type 0x0f)
+            if (pid === pmtPid && pusi) {
+                const ptrField = tsBytes[idx];
+                const sec = idx + 1 + ptrField;
+                if (sec + 12 <= off + 188 && tsBytes[sec] === 0x02) {
+                    const secLen = ((tsBytes[sec + 1] & 0x0f) << 8) | tsBytes[sec + 2];
+                    const progInfoLen = ((tsBytes[sec + 10] & 0x0f) << 8) | tsBytes[sec + 11];
+                    const end = Math.min(off + 188, sec + 3 + secLen - 4);
+                    let p = sec + 12 + progInfoLen;
+                    while (p + 5 <= end) {
+                        const streamType = tsBytes[p];
+                        const elemPid = ((tsBytes[p + 1] & 0x1f) << 8) | tsBytes[p + 2];
+                        const esInfoLen = ((tsBytes[p + 3] & 0x0f) << 8) | tsBytes[p + 4];
+                        if (streamType === 0x0f || streamType === 0x11) {
+                            audioPid = elemPid;
+                            break;
+                        }
+                        p += 5 + esInfoLen;
+                    }
+                }
+                continue;
+            }
+
+            // Fallback: accept audio stream_id (0xC0..0xDF) if PMT wasn't seen yet
+            if (audioPid === -1 && pusi && idx + 4 <= off + 188) {
+                if (tsBytes[idx] === 0x00 && tsBytes[idx + 1] === 0x00 && tsBytes[idx + 2] === 0x01 &&
+                    tsBytes[idx + 3] >= 0xc0 && tsBytes[idx + 3] <= 0xdf) {
+                    audioPid = pid;
+                }
+            }
+
+            if (pid !== audioPid) continue;
+
+            if (pusi) {
+                if (idx + 9 <= off + 188 && tsBytes[idx] === 0x00 && tsBytes[idx + 1] === 0x00 && tsBytes[idx + 2] === 0x01) {
+                    const pesHdrLen = tsBytes[idx + 8];
+                    idx += 9 + pesHdrLen;
+                    collectingPes = true;
+                }
+            }
+            if (collectingPes && idx < off + 188) {
+                pesChunks.push(tsBytes.subarray(idx, off + 188));
+            }
+        }
+
+        const totalPes = pesChunks.reduce((acc, c) => acc + c.length, 0);
+        const pes = new Uint8Array(totalPes);
+        let pOff = 0;
+        for (const c of pesChunks) {
+            pes.set(c, pOff);
+            pOff += c.length;
+        }
+        return parseAdtsStream(pes);
+    }
+
+    function parseAdtsStream(bytes) {
+        const frames = [];
+        let sampleRate = 16000;
+        let totalLen = 0;
+        let i = 0;
+        while (i + 7 <= bytes.length) {
+            if (bytes[i] === 0xff && (bytes[i + 1] & 0xf0) === 0xf0) {
+                const srIdx = (bytes[i + 2] >> 2) & 0x0f;
+                const frameLen = ((bytes[i + 3] & 0x03) << 11) | (bytes[i + 4] << 3) | ((bytes[i + 5] >> 5) & 0x07);
+                if (frameLen >= 7 && i + frameLen <= bytes.length) {
+                    if (srIdx < ADTS_SAMPLE_RATES.length) sampleRate = ADTS_SAMPLE_RATES[srIdx];
+                    const frame = bytes.subarray(i, i + frameLen);
+                    frames.push(frame);
+                    totalLen += frameLen;
+                    i += frameLen;
+                    continue;
+                }
+            }
+            i++;
+        }
+        const adtsBytes = new Uint8Array(totalLen);
+        let off = 0;
+        for (const f of frames) {
+            adtsBytes.set(f, off);
+            off += f.length;
+        }
+        return { adtsBytes, frames, sampleRate };
+    }
+
+    // ==================== FILENAME METADATA PARSER ====================
+    function parseChunkMeta(filepath, fallbackIdx) {
+        const base = filepath.split('/').pop().split('\\').pop();
+        const segMatch = base.match(/seg[_-]?(\d+)/i) || base.match(/(\d+)/);
+        const seq = segMatch ? parseInt(segMatch[1], 10) : fallbackIdx;
+
+        const tsMatch = base.match(/(\d{4}-\d{2}-\d{2})[_T](\d{2})-(\d{2})-(\d{2})/);
+        const timestamp = tsMatch ? `${tsMatch[2]}:${tsMatch[3]}:${tsMatch[4]}` : '—';
+
+        const dbMatch = base.match(/_dB(\d+)/i);
+        const db = dbMatch ? parseInt(dbMatch[1], 10) : null;
+
+        const vMatch = base.match(/_V([01])/);
+        const voice = vMatch ? parseInt(vMatch[1], 10) : null;
+
+        const tags = [];
+        const pMatch = base.match(/_(PPOCK|POPEN)/);
+        if (pMatch) tags.push(pMatch[1]);
+        const sMatch = base.match(/_(SIL[01])/);
+        if (sMatch && sMatch[1] === 'SIL1') tags.push('SIL1');
+        const mMatch = base.match(/_M([01])/);
+        if (mMatch) tags.push('M' + mMatch[1]);
+
+        return { base, seq, timestamp, db, voice, tags: tags.join(' · ') };
+    }
+
+    // ==================== AUDIO DECODING & WAV ENCODING ====================
+    function createDecodeContext(sampleRate) {
+        try {
+            return new AudioContext({ sampleRate });
+        } catch (_) {
+            return new AudioContext();
+        }
+    }
+
+    async function decodeChunkAudio(audioCtx, bytes) {
+        // decodeAudioData detaches the passed ArrayBuffer, so always pass a copy
+        const copy = bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength);
+        const audioBuf = await audioCtx.decodeAudioData(copy);
+        // Downmix to mono if stereo so all chunks align cleanly
+        if (audioBuf.numberOfChannels === 1) {
+            return { pcm: new Float32Array(audioBuf.getChannelData(0)), sampleRate: audioBuf.sampleRate };
+        }
+        const len = audioBuf.length;
+        const mono = new Float32Array(len);
+        const chCount = audioBuf.numberOfChannels;
+        for (let c = 0; c < chCount; c++) {
+            const ch = audioBuf.getChannelData(c);
+            for (let i = 0; i < len; i++) mono[i] += ch[i] / chCount;
+        }
+        return { pcm: mono, sampleRate: audioBuf.sampleRate };
+    }
+
+    function encodeWavBlob(floatSamples, sampleRate) {
+        const numSamples = floatSamples.length;
+        const dataBytes = numSamples * 2;
+        const buf = new ArrayBuffer(44 + dataBytes);
+        const view = new DataView(buf);
+
+        const writeStr = (off, s) => {
+            for (let i = 0; i < s.length; i++) view.setUint8(off + i, s.charCodeAt(i));
+        };
+        writeStr(0, 'RIFF');
+        view.setUint32(4, 36 + dataBytes, true);
+        writeStr(8, 'WAVE');
+        writeStr(12, 'fmt ');
+        view.setUint32(16, 16, true);           // PCM chunk size
+        view.setUint16(20, 1, true);            // PCM format
+        view.setUint16(22, 1, true);            // mono
+        view.setUint32(24, sampleRate, true);
+        view.setUint32(28, sampleRate * 2, true);
+        view.setUint16(32, 2, true);
+        view.setUint16(34, 16, true);
+        writeStr(36, 'data');
+        view.setUint32(40, dataBytes, true);
+
+        let off = 44;
+        for (let i = 0; i < numSamples; i++) {
+            let s = floatSamples[i];
+            if (s > 1) s = 1;
+            else if (s < -1) s = -1;
+            view.setInt16(off, s < 0 ? s * 0x8000 : s * 0x7fff, true);
+            off += 2;
+        }
+        return new Blob([buf], { type: 'audio/wav' });
+    }
+
+    // ==================== LOAD ZIP PIPELINE ====================
+    async function handleZipFile(file) {
+        if (!file) return;
+        clearError();
+        stopPlayback();
+        workspace.classList.remove('visible');
+        dropZone.style.display = 'none';
+        fileBar.classList.add('visible');
+
+        state.zipBaseName = file.name.replace(/\.zip$/i, '') || 'merged_audio';
+        zipNameEl.textContent = file.name;
+        codecPill.textContent = 'Processing...';
+
+        let audioCtx = null;
+        try {
+            setProgress('Reading ZIP file...', 0.05);
+            const buf = await file.arrayBuffer();
+            const entries = await unpackZip(buf);
+            if (!entries.length) {
+                throw new Error('No audio or .ts chunk files found inside this ZIP.');
+            }
+
+            // Parse metadata & sort numerically by segment index
+            const prepared = entries.map((e, idx) => ({
+                ...e,
+                meta: parseChunkMeta(e.name, idx)
+            }));
+            prepared.sort((a, b) => a.meta.seq - b.meta.seq || a.name.localeCompare(b.name));
+
+            // Demux first chunk to detect sample rate
+            let detectedRate = 16000;
+            const firstIsTs = /\.ts$/i.test(prepared[0].name);
+            if (firstIsTs) {
+                const probe = extractAdtsFromTs(prepared[0].data);
+                if (probe.sampleRate) detectedRate = probe.sampleRate;
+            }
+            audioCtx = createDecodeContext(detectedRate);
+
+            const chunks = [];
+            let allHaveAdts = true;
+
+            for (let i = 0; i < prepared.length; i++) {
+                const item = prepared[i];
+                const isTs = /\.ts$/i.test(item.name);
+                const isAac = /\.aac$/i.test(item.name);
+                let adtsBytes = null;
+                let adtsFrames = [];
+                let decodeInput = item.data;
+
+                if (isTs) {
+                    const demuxed = extractAdtsFromTs(item.data);
+                    adtsBytes = demuxed.adtsBytes;
+                    adtsFrames = demuxed.frames;
+                    decodeInput = adtsBytes;
+                } else if (isAac) {
+                    const parsed = parseAdtsStream(item.data);
+                    adtsBytes = parsed.adtsBytes;
+                    adtsFrames = parsed.frames;
+                    decodeInput = adtsBytes.length ? adtsBytes : item.data;
+                } else {
+                    allHaveAdts = false;
+                }
+
+                let pcm = new Float32Array(0);
+                let sr = audioCtx.sampleRate;
+                if (decodeInput && decodeInput.length > 0) {
+                    try {
+                        const dec = await decodeChunkAudio(audioCtx, decodeInput);
+                        pcm = dec.pcm;
+                        sr = dec.sampleRate;
+                    } catch (err) {
+                        console.warn('Decode failed for', item.name, err);
+                    }
+                }
+                if (!adtsBytes || adtsBytes.length === 0) allHaveAdts = false;
+
+                chunks.push({
+                    id: i,
+                    name: item.meta.base,
+                    seq: item.meta.seq,
+                    timestamp: item.meta.timestamp,
+                    db: item.meta.db,
+                    voice: item.meta.voice,
+                    tags: item.meta.tags,
+                    pcm,
+                    sampleRate: sr,
+                    duration: pcm.length / sr,
+                    adtsBytes,
+                    adtsFrames,
+                    included: true,
+                    startTime: 0,
+                    endTime: 0
+                });
+
+                if (i % 4 === 0 || i === prepared.length - 1) {
+                    setProgress(`Demuxing & decoding chunks (${i + 1}/${prepared.length})...`, 0.25 + ((i + 1) / prepared.length) * 0.70);
+                }
+            }
+
+            state.chunks = chunks;
+            state.sampleRate = chunks.find(c => c.pcm.length > 0)?.sampleRate || audioCtx.sampleRate;
+            state.hasAdts = allHaveAdts;
+            exportFormat.querySelector('option[value="aac"]').disabled = !allHaveAdts;
+            if (!allHaveAdts && exportFormat.value === 'aac') exportFormat.value = 'wav';
+
+            setProgress('Building merged audio track...', 0.97);
+            rebuildMergedAudio(true);
+
+            hideProgress();
+            workspace.classList.add('visible');
+            codecPill.textContent = `${state.sampleRate} Hz · Mono · ${allHaveAdts ? 'AAC/WAV' : 'WAV'}`;
+            formatPill.textContent = `${state.sampleRate} Hz`;
+        } catch (err) {
+            hideProgress();
+            showError(err?.message || String(err));
+            codecPill.textContent = 'Error';
+            dropZone.style.display = 'block';
+            fileBar.classList.remove('visible');
+        } finally {
+            if (audioCtx) audioCtx.close().catch(() => {});
+        }
+    }
+
+    // ==================== MERGE SELECTED CHUNKS ====================
+    function rebuildMergedAudio(resetTrim = false) {
+        stopPlayback();
+        const prevDur = state.totalDuration;
+        const included = state.chunks.filter(c => c.included && c.pcm.length > 0);
+        const totalSamples = included.reduce((acc, c) => acc + c.pcm.length, 0);
+        const merged = new Float32Array(totalSamples);
+
+        let sampleCursor = 0;
+        for (const c of state.chunks) {
+            if (c.included && c.pcm.length > 0) {
+                merged.set(c.pcm, sampleCursor);
+                c.startTime = sampleCursor / state.sampleRate;
+                sampleCursor += c.pcm.length;
+                c.endTime = sampleCursor / state.sampleRate;
+            } else {
+                c.startTime = sampleCursor / state.sampleRate;
+                c.endTime = sampleCursor / state.sampleRate;
+            }
+        }
+
+        state.mergedPcm = merged;
+        state.totalDuration = totalSamples / state.sampleRate;
+
+        if (state.mergedUrl) {
+            URL.revokeObjectURL(state.mergedUrl);
+            state.mergedUrl = null;
+        }
+        if (totalSamples > 0) {
+            const wavBlob = encodeWavBlob(merged, state.sampleRate);
+            state.mergedUrl = URL.createObjectURL(wavBlob);
+            audioPlayer.src = state.mergedUrl;
+            audioPlayer.playbackRate = parseFloat(speedSelect.value) || 1;
+        } else {
+            audioPlayer.removeAttribute('src');
+            audioPlayer.load();
+        }
+
+        if (resetTrim || prevDur === 0 || state.trimEnd > state.totalDuration) {
+            state.trimStart = 0;
+            state.trimEnd = state.totalDuration;
+        }
+        if (state.trimStart >= state.trimEnd) {
+            state.trimStart = 0;
+            state.trimEnd = state.totalDuration;
+        }
+        state.viewStart = 0;
+        computeWaveformPeaks();
+        syncTrimInputs();
+        updateHeaderPills();
+        renderChunkTable();
+        drawWaveform();
+        updatePlaybackUI();
+    }
+
+    function computeWaveformPeaks() {
+        const pcm = state.mergedPcm;
+        const bucketCount = 1600;
+        const peaks = new Float32Array(bucketCount);
+        if (!pcm.length) {
+            state.peaks = peaks;
+            return;
+        }
+        const step = pcm.length / bucketCount;
+        let maxPeak = 0.001;
+        for (let b = 0; b < bucketCount; b++) {
+            const s = Math.floor(b * step);
+            const e = Math.min(pcm.length, Math.floor((b + 1) * step) + 1);
+            let m = 0;
+            // Sample stride for huge buffers so peak scan stays instantaneous
+            const stride = Math.max(1, Math.floor((e - s) / 64));
+            for (let i = s; i < e; i += stride) {
+                const v = Math.abs(pcm[i]);
+                if (v > m) m = v;
+            }
+            peaks[b] = m;
+            if (m > maxPeak) maxPeak = m;
+        }
+        // Gentle normalization so quiet speech remains visible
+        const norm = Math.min(4, 0.92 / maxPeak);
+        for (let b = 0; b < bucketCount; b++) peaks[b] = Math.min(1, peaks[b] * norm);
+        state.peaks = peaks;
+    }
+
+    function updateHeaderPills() {
+        const incCount = state.chunks.filter(c => c.included).length;
+        chunkCountPill.textContent = `${incCount}/${state.chunks.length} chunks`;
+        selectedChunksPill.textContent = `${incCount} / ${state.chunks.length} included`;
+        durationPill.textContent = formatTime(state.totalDuration, false);
+        const hasAudio = state.totalDuration > 0;
+        playWholeBtn.disabled = !hasAudio;
+        playTrimBtn.disabled = !hasAudio;
+        downloadTrimBtn.disabled = !hasAudio;
+        downloadFullBtn.disabled = !hasAudio;
+    }
+
+    function syncTrimInputs() {
+        trimStartInput.value = formatTime(state.trimStart, true);
+        trimEndInput.value = formatTime(state.trimEnd, true);
+        const span = Math.max(0, state.trimEnd - state.trimStart);
+        trimDurPill.textContent = `Trim: ${formatTime(span, true)}`;
+    }
+
+    // ==================== WAVEFORM RENDERING & INTERACTION ====================
+    function getViewWindow() {
+        const total = state.totalDuration || 1;
+        const span = total / state.zoom;
+        const maxStart = Math.max(0, total - span);
+        const vStart = Math.max(0, Math.min(maxStart, state.viewStart));
+        state.viewStart = vStart;
+        return { vStart, vEnd: vStart + span, span };
+    }
+
+    function timeToX(t, width) {
+        const { vStart, span } = getViewWindow();
+        return ((t - vStart) / span) * width;
+    }
+
+    function xToTime(x, width) {
+        const { vStart, span } = getViewWindow();
+        const t = vStart + (x / width) * span;
+        return Math.max(0, Math.min(state.totalDuration, t));
+    }
+
+    function drawWaveform() {
+        const dpr = window.devicePixelRatio || 1;
+        const rect = canvas.getBoundingClientRect();
+        if (!rect.width || !rect.height) return;
+        const w = Math.round(rect.width * dpr);
+        const h = Math.round(rect.height * dpr);
+        if (canvas.width !== w || canvas.height !== h) {
+            canvas.width = w;
+            canvas.height = h;
+        }
+        ctx.save();
+        ctx.scale(dpr, dpr);
+        const cw = rect.width;
+        const ch = rect.height;
+
+        ctx.clearRect(0, 0, cw, ch);
+        ctx.fillStyle = '#0b0c14';
+        ctx.fillRect(0, 0, cw, ch);
+
+        if (!state.totalDuration || !state.peaks.length) {
+            ctx.fillStyle = '#6b7280';
+            ctx.font = '13px sans-serif';
+            ctx.textAlign = 'center';
+            ctx.fillText('No chunks selected — check at least one chunk below', cw / 2, ch / 2);
+            ctx.restore();
+            return;
+        }
+
+        const { vStart, vEnd } = getViewWindow();
+        const xTrimA = timeToX(state.trimStart, cw);
+        const xTrimB = timeToX(state.trimEnd, cw);
+        const playhead = audioPlayer.currentTime || 0;
+        const xPlay = timeToX(playhead, cw);
+
+        // Selected trim shading
+        const shadeL = Math.max(0, xTrimA);
+        const shadeR = Math.min(cw, xTrimB);
+        if (shadeR > shadeL) {
+            ctx.fillStyle = 'rgba(16, 185, 129, 0.13)';
+            ctx.fillRect(shadeL, 0, shadeR - shadeL, ch);
+        }
+
+        // Chunk boundaries
+        ctx.strokeStyle = 'rgba(255, 255, 255, 0.08)';
+        ctx.lineWidth = 1;
+        for (const c of state.chunks) {
+            if (!c.included || c.startTime <= vStart || c.startTime >= vEnd) continue;
+            const cx = timeToX(c.startTime, cw);
+            ctx.beginPath();
+            ctx.moveTo(cx, 0);
+            ctx.lineTo(cx, ch);
+            ctx.stroke();
+        }
+
+        // Waveform bars
+        const totalBars = Math.max(80, Math.floor(cw / 3));
+        const barW = cw / totalBars;
+        const midY = ch / 2;
+        for (let i = 0; i < totalBars; i++) {
+            const t = vStart + (i / totalBars) * (vEnd - vStart);
+            const pIdx = Math.min(state.peaks.length - 1, Math.floor((t / state.totalDuration) * state.peaks.length));
+            const amp = Math.max(0.03, state.peaks[pIdx] || 0);
+            const barH = amp * (ch - 26);
+            const x = i * barW;
+            const inTrim = t >= state.trimStart && t <= state.trimEnd;
+            const played = t <= playhead;
+
+            if (inTrim) {
+                ctx.fillStyle = played ? '#34d399' : '#10b981';
+            } else {
+                ctx.fillStyle = played ? 'rgba(124, 92, 252, 0.6)' : 'rgba(148, 163, 184, 0.28)';
+            }
+            ctx.fillRect(x, midY - barH / 2, Math.max(1.4, barW - 1), barH);
+        }
+
+        // Trim handles
+        drawHandle(xTrimA, ch, '#a78bfa', 'START');
+        drawHandle(xTrimB, ch, '#10b981', 'END');
+
+        // Playhead
+        if (xPlay >= 0 && xPlay <= cw) {
+            ctx.strokeStyle = '#ffffff';
+            ctx.lineWidth = 2;
+            ctx.beginPath();
+            ctx.moveTo(xPlay, 0);
+            ctx.lineTo(xPlay, ch);
+            ctx.stroke();
+        }
+
+        ctx.restore();
+    }
+
+    function drawHandle(x, ch, color, label) {
+        if (x < -12 || x > canvas.getBoundingClientRect().width + 12) return;
+        ctx.strokeStyle = color;
+        ctx.lineWidth = 2.5;
+        ctx.beginPath();
+        ctx.moveTo(x, 0);
+        ctx.lineTo(x, ch);
+        ctx.stroke();
+
+        ctx.fillStyle = color;
+        ctx.beginPath();
+        ctx.roundRect(x - 18, 3, 36, 15, 4);
+        ctx.fill();
+        ctx.fillStyle = '#07070e';
+        ctx.font = 'bold 9px monospace';
+        ctx.textAlign = 'center';
+        ctx.fillText(label, x, 13);
+    }
+
+    function pointerPos(e) {
+        const rect = canvas.getBoundingClientRect();
+        return { x: e.clientX - rect.left, y: e.clientY - rect.top, w: rect.width };
+    }
+
+    canvas.addEventListener('pointerdown', (e) => {
+        if (!state.totalDuration) return;
+        canvas.setPointerCapture(e.pointerId);
+        const { x, w } = pointerPos(e);
+        const xA = timeToX(state.trimStart, w);
+        const xB = timeToX(state.trimEnd, w);
+        const t = xToTime(x, w);
+
+        if (Math.abs(x - xA) <= 12) {
+            state.dragMode = 'start';
+        } else if (Math.abs(x - xB) <= 12) {
+            state.dragMode = 'end';
+        } else if (e.shiftKey && x > xA && x < xB) {
+            state.dragMode = 'window';
+            state.dragOffsetSec = t - state.trimStart;
+        } else if (e.altKey) {
+            state.dragMode = 'window';
+            state.dragOffsetSec = t - state.trimStart;
+        } else {
+            state.dragMode = 'seek';
+            seekTo(t);
+        }
+    });
+
+    canvas.addEventListener('pointermove', (e) => {
+        if (!state.totalDuration) return;
+        const { x, w } = pointerPos(e);
+        const t = xToTime(x, w);
+        const xA = timeToX(state.trimStart, w);
+        const xB = timeToX(state.trimEnd, w);
+
+        waveTooltip.style.display = 'block';
+        waveTooltip.style.left = `${Math.max(24, Math.min(w - 24, x))}px`;
+        waveTooltip.textContent = formatTime(t, true);
+
+        if (!state.dragMode) {
+            if (Math.abs(x - xA) <= 12 || Math.abs(x - xB) <= 12) {
+                canvas.style.cursor = 'ew-resize';
+            } else {
+                canvas.style.cursor = 'crosshair';
+            }
+            return;
+        }
+
+        if (state.dragMode === 'start') {
+            state.trimStart = Math.max(0, Math.min(state.trimEnd - 0.1, t));
+            syncTrimInputs();
+            drawWaveform();
+        } else if (state.dragMode === 'end') {
+            state.trimEnd = Math.min(state.totalDuration, Math.max(state.trimStart + 0.1, t));
+            syncTrimInputs();
+            drawWaveform();
+        } else if (state.dragMode === 'window') {
+            const span = state.trimEnd - state.trimStart;
+            let ns = t - state.dragOffsetSec;
+            ns = Math.max(0, Math.min(state.totalDuration - span, ns));
+            state.trimStart = ns;
+            state.trimEnd = ns + span;
+            syncTrimInputs();
+            drawWaveform();
+        } else if (state.dragMode === 'seek') {
+            seekTo(t);
+        }
+    });
+
+    canvas.addEventListener('pointerup', (e) => {
+        state.dragMode = null;
+        if (canvas.hasPointerCapture(e.pointerId)) canvas.releasePointerCapture(e.pointerId);
+    });
+    canvas.addEventListener('pointerleave', () => {
+        if (!state.dragMode) waveTooltip.style.display = 'none';
+    });
+
+    // ==================== PLAYBACK ====================
+    function seekTo(sec) {
+        if (!state.totalDuration) return;
+        const clamped = Math.max(0, Math.min(state.totalDuration, sec));
+        audioPlayer.currentTime = clamped;
+        ensurePlayheadVisible(clamped);
+        updatePlaybackUI();
+        drawWaveform();
+    }
+
+    function ensurePlayheadVisible(t) {
+        if (state.zoom <= 1) return;
+        const { vStart, vEnd, span } = getViewWindow();
+        if (t < vStart || t > vEnd) {
+            state.viewStart = Math.max(0, Math.min(state.totalDuration - span, t - span * 0.2));
+        }
+    }
+
+    function startPlay(mode) {
+        if (!state.mergedUrl) return;
+        state.playMode = mode;
+        if (mode === 'trim') {
+            if (audioPlayer.currentTime < state.trimStart || audioPlayer.currentTime >= state.trimEnd - 0.05) {
+                audioPlayer.currentTime = state.trimStart;
+            }
+        }
+        audioPlayer.play().catch(err => showError('Playback blocked: ' + err.message));
+        startRaf();
+        updatePlaybackUI();
+    }
+
+    function stopPlayback() {
+        audioPlayer.pause();
+        if (state.rafId) {
+            cancelAnimationFrame(state.rafId);
+            state.rafId = null;
+        }
+        updatePlaybackUI();
+    }
+
+    function startRaf() {
+        if (state.rafId) cancelAnimationFrame(state.rafId);
+        const tick = () => {
+            if (!audioPlayer.paused) {
+                const cur = audioPlayer.currentTime;
+                if (state.playMode === 'trim' && cur >= state.trimEnd) {
+                    if (loopTrimChk.checked) {
+                        audioPlayer.currentTime = state.trimStart;
+                    } else {
+                        audioPlayer.currentTime = state.trimEnd;
+                        stopPlayback();
+                        drawWaveform();
+                        return;
+                    }
+                }
+                ensurePlayheadVisible(cur);
+                updatePlaybackUI();
+                drawWaveform();
+                state.rafId = requestAnimationFrame(tick);
+            }
+        };
+        state.rafId = requestAnimationFrame(tick);
+    }
+
+    function findChunkAtTime(t) {
+        for (const c of state.chunks) {
+            if (c.included && t >= c.startTime && t <= c.endTime) return c;
+        }
+        return null;
+    }
+
+    function updatePlaybackUI() {
+        const cur = audioPlayer.currentTime || 0;
+        const playing = !audioPlayer.paused;
+        playheadReadout.textContent = `${formatTime(cur, true)} / ${formatTime(state.totalDuration, true)}`;
+        pauseBtn.disabled = !playing;
+        playWholeBtn.classList.toggle('active-mode', playing && state.playMode === 'whole');
+        playTrimBtn.classList.toggle('active-mode', playing && state.playMode === 'trim');
+
+        const activeChunk = findChunkAtTime(cur);
+        activeChunkHint.textContent = activeChunk
+            ? `Chunk: #${String(activeChunk.seq).padStart(4, '0')} (${activeChunk.timestamp}${activeChunk.db != null ? `, ${activeChunk.db} dB` : ''})`
+            : 'Chunk: —';
+
+        const activeId = activeChunk ? activeChunk.id : null;
+        if (activeId !== state.lastActiveChunkId) {
+            if (state.lastActiveChunkId !== null) {
+                const prevRow = chunkTbody.querySelector(`tr[data-id="${state.lastActiveChunkId}"]`);
+                if (prevRow) prevRow.classList.remove('playing-now');
+            }
+            if (activeId !== null) {
+                const nextRow = chunkTbody.querySelector(`tr[data-id="${activeId}"]`);
+                if (nextRow) nextRow.classList.add('playing-now');
+            }
+            state.lastActiveChunkId = activeId;
+        }
+    }
+
+    audioPlayer.addEventListener('ended', () => {
+        stopPlayback();
+        drawWaveform();
+    });
+
+    // ==================== DOWNLOAD EXPORT ====================
+    function triggerDownload(blob, filename) {
+        const url = URL.createObjectURL(blob);
+        const a = document.createElement('a');
+        a.href = url;
+        a.download = filename;
+        document.body.appendChild(a);
+        a.click();
+        a.remove();
+        setTimeout(() => URL.revokeObjectURL(url), 4000);
+    }
+
+    function exportAudio(isTrim) {
+        const startSec = isTrim ? state.trimStart : 0;
+        const endSec = isTrim ? state.trimEnd : state.totalDuration;
+        if (endSec <= startSec) {
+            showError('Trim End must be greater than Trim Start.');
+            return;
+        }
+        clearError();
+        const fmt = exportFormat.value;
+        const suffix = isTrim
+            ? `_trim_${formatTimeForFilename(startSec)}-${formatTimeForFilename(endSec)}`
+            : '_merged';
+
+        if (fmt === 'wav') {
+            const sIdx = Math.max(0, Math.floor(startSec * state.sampleRate));
+            const eIdx = Math.min(state.mergedPcm.length, Math.ceil(endSec * state.sampleRate));
+            const slice = state.mergedPcm.subarray(sIdx, eIdx);
+            const blob = encodeWavBlob(slice, state.sampleRate);
+            triggerDownload(blob, `${state.zipBaseName}${suffix}.wav`);
+            return;
+        }
+
+        // Lossless ADTS AAC export: slice exact ADTS frames mapped to selected chunks
+        if (!state.hasAdts) {
+            showError('AAC export is only available when all chunks are MPEG-TS / ADTS AAC.');
+            return;
+        }
+        const selectedFrames = [];
+        const frameSec = 1024 / state.sampleRate;
+        for (const c of state.chunks) {
+            if (!c.included || !c.adtsFrames?.length) continue;
+            if (c.endTime < startSec || c.startTime > endSec) continue;
+            const cDur = Math.max(0.001, c.endTime - c.startTime);
+            const actualFrameSec = cDur / c.adtsFrames.length || frameSec;
+            for (let f = 0; f < c.adtsFrames.length; f++) {
+                const ft = c.startTime + f * actualFrameSec;
+                if (ft + actualFrameSec >= startSec && ft <= endSec) {
+                    selectedFrames.push(c.adtsFrames[f]);
+                }
+            }
+        }
+        const totalBytes = selectedFrames.reduce((a, f) => a + f.length, 0);
+        const out = new Uint8Array(totalBytes);
+        let off = 0;
+        for (const f of selectedFrames) {
+            out.set(f, off);
+            off += f.length;
+        }
+        triggerDownload(new Blob([out], { type: 'audio/aac' }), `${state.zipBaseName}${suffix}.aac`);
+    }
+
+    // ==================== CHUNK TABLE & FILTERS ====================
+    function getFilteredChunks() {
+        const q = chunkSearch.value.trim().toLowerCase();
+        if (!q) return state.chunks;
+        return state.chunks.filter(c =>
+            c.name.toLowerCase().includes(q) ||
+            String(c.seq).includes(q) ||
+            c.timestamp.toLowerCase().includes(q) ||
+            (c.db !== null && (`db${c.db}`).includes(q)) ||
+            (c.voice !== null && (`v${c.voice}`).includes(q)) ||
+            c.tags.toLowerCase().includes(q)
+        );
+    }
+
+    function renderChunkTable() {
+        const rows = getFilteredChunks();
+        chunkTbody.innerHTML = rows.map(c => {
+            const dbHtml = c.db !== null
+                ? `<span class="db-badge ${c.db >= 70 ? 'loud' : ''}">${c.db} dB</span>`
+                : '<span style="color:var(--muted)">—</span>';
+            const voiceHtml = c.voice === 1
+                ? '<span class="tag-v1">V1</span>'
+                : (c.voice === 0 ? '<span class="tag-v0">V0</span>' : '—');
+            const extra = c.tags ? `${escapeHtml(c.tags)}` : escapeHtml(c.name);
+            return `
+                <tr data-id="${c.id}" class="${c.included ? '' : 'excluded'}">
+                    <td><input type="checkbox" class="row-chk" data-id="${c.id}" ${c.included ? 'checked' : ''}></td>
+                    <td class="mono">#${String(c.seq).padStart(4, '0')}</td>
+                    <td class="mono">${escapeHtml(c.timestamp)}</td>
+                    <td class="mono">${c.duration.toFixed(1)}s</td>
+                    <td>${dbHtml}</td>
+                    <td class="hide-sm">${voiceHtml}</td>
+                    <td class="hide-sm mono" style="color:var(--muted); max-width:260px; overflow:hidden; text-overflow:ellipsis; white-space:nowrap;" title="${escapeHtml(c.name)}">${extra}</td>
+                    <td style="text-align:right; white-space:nowrap;">
+                        <button class="btn btn-sm row-play-btn" data-id="${c.id}" ${c.included ? '' : 'disabled'} title="Jump and play from this chunk">▶ Jump</button>
+                        <button class="btn btn-sm row-trim-btn" data-id="${c.id}" ${c.included ? '' : 'disabled'} title="Set trim handles to this chunk">✂ Trim</button>
+                    </td>
+                </tr>
+            `;
+        }).join('');
+
+        const visibleAllChecked = rows.length > 0 && rows.every(c => c.included);
+        masterChk.checked = visibleAllChecked;
+    }
+
+    chunkTbody.addEventListener('change', (e) => {
+        if (!e.target.classList.contains('row-chk')) return;
+        const id = Number(e.target.dataset.id);
+        const chunk = state.chunks.find(c => c.id === id);
+        if (!chunk) return;
+        chunk.included = e.target.checked;
+        rebuildMergedAudio(false);
+    });
+
+    chunkTbody.addEventListener('click', (e) => {
+        const playBtn = e.target.closest('.row-play-btn');
+        if (playBtn) {
+            const c = state.chunks.find(x => x.id === Number(playBtn.dataset.id));
+            if (c && c.included) {
+                seekTo(c.startTime);
+                startPlay('whole');
+            }
+            return;
+        }
+        const trimBtn = e.target.closest('.row-trim-btn');
+        if (trimBtn) {
+            const c = state.chunks.find(x => x.id === Number(trimBtn.dataset.id));
+            if (c && c.included && c.endTime > c.startTime) {
+                state.trimStart = c.startTime;
+                state.trimEnd = c.endTime;
+                syncTrimInputs();
+                drawWaveform();
+                seekTo(c.startTime);
+            }
+        }
+    });
+
+    masterChk.addEventListener('change', () => {
+        const visible = getFilteredChunks();
+        for (const c of visible) c.included = masterChk.checked;
+        rebuildMergedAudio(false);
+    });
+
+    selAllBtn.addEventListener('click', () => {
+        state.chunks.forEach(c => { c.included = true; });
+        rebuildMergedAudio(false);
+    });
+    selNoneBtn.addEventListener('click', () => {
+        state.chunks.forEach(c => { c.included = false; });
+        rebuildMergedAudio(false);
+    });
+    selVoiceBtn.addEventListener('click', () => {
+        state.chunks.forEach(c => { c.included = (c.voice === 1); });
+        rebuildMergedAudio(true);
+    });
+    selLoudBtn.addEventListener('click', () => {
+        state.chunks.forEach(c => { c.included = (c.db !== null && c.db >= 60); });
+        rebuildMergedAudio(true);
+    });
+    chunkSearch.addEventListener('input', renderChunkTable);
+
+    // ==================== EVENT WIRING ====================
+    dropZone.addEventListener('click', () => zipInput.click());
+    changeZipBtn.addEventListener('click', () => zipInput.click());
+    zipInput.addEventListener('change', (e) => {
+        if (e.target.files?.[0]) handleZipFile(e.target.files[0]);
+        zipInput.value = '';
+    });
+
+    ['dragenter', 'dragover'].forEach(ev => {
+        dropZone.addEventListener(ev, (e) => { e.preventDefault(); dropZone.classList.add('dragover'); });
+    });
+    ['dragleave', 'drop'].forEach(ev => {
+        dropZone.addEventListener(ev, (e) => { e.preventDefault(); dropZone.classList.remove('dragover'); });
+    });
+    dropZone.addEventListener('drop', (e) => {
+        const file = e.dataTransfer?.files?.[0];
+        if (file) handleZipFile(file);
+    });
+
+    playWholeBtn.addEventListener('click', () => startPlay('whole'));
+    playTrimBtn.addEventListener('click', () => startPlay('trim'));
+    pauseBtn.addEventListener('click', stopPlayback);
+
+    zoomSelect.addEventListener('change', () => {
+        state.zoom = Math.max(1, Number(zoomSelect.value) || 1);
+        ensurePlayheadVisible(audioPlayer.currentTime || state.trimStart);
+        drawWaveform();
+    });
+    speedSelect.addEventListener('change', () => {
+        audioPlayer.playbackRate = parseFloat(speedSelect.value) || 1;
+    });
+
+    setStartBtn.addEventListener('click', () => {
+        const cur = audioPlayer.currentTime || 0;
+        state.trimStart = Math.max(0, Math.min(state.trimEnd - 0.1, cur));
+        syncTrimInputs();
+        drawWaveform();
+    });
+    setEndBtn.addEventListener('click', () => {
+        const cur = audioPlayer.currentTime || state.totalDuration;
+        state.trimEnd = Math.min(state.totalDuration, Math.max(state.trimStart + 0.1, cur));
+        syncTrimInputs();
+        drawWaveform();
+    });
+    resetTrimBtn.addEventListener('click', () => {
+        state.trimStart = 0;
+        state.trimEnd = state.totalDuration;
+        syncTrimInputs();
+        drawWaveform();
+    });
+
+    trimStartInput.addEventListener('change', () => {
+        const v = parseTimeInput(trimStartInput.value);
+        if (Number.isFinite(v)) {
+            state.trimStart = Math.max(0, Math.min(state.trimEnd - 0.1, v));
+        }
+        syncTrimInputs();
+        drawWaveform();
+    });
+    trimEndInput.addEventListener('change', () => {
+        const v = parseTimeInput(trimEndInput.value);
+        if (Number.isFinite(v)) {
+            state.trimEnd = Math.min(state.totalDuration, Math.max(state.trimStart + 0.1, v));
+        }
+        syncTrimInputs();
+        drawWaveform();
+    });
+
+    downloadTrimBtn.addEventListener('click', () => exportAudio(true));
+    downloadFullBtn.addEventListener('click', () => exportAudio(false));
+
+    window.addEventListener('resize', drawWaveform);
+    window.addEventListener('keydown', (e) => {
+        if (e.code === 'Space' && !['INPUT', 'SELECT', 'TEXTAREA'].includes(document.activeElement?.tagName)) {
+            if (!state.totalDuration) return;
+            e.preventDefault();
+            if (audioPlayer.paused) startPlay(state.playMode);
+            else stopPlayback();
+        }
+    });
+})();
+</script>
+</body>
+</html>
