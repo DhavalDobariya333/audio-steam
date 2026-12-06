@@ -700,11 +700,16 @@ class UploadManager(
     private suspend fun uploadChunk(chunk: AudioChunk): Boolean {
         val file = File(chunk.filePath)
 
-        // Check if file still exists
-        if (!file.exists()) {
-            onLog("Chunk file missing: ${file.name}, removing from queue")
+        // Check if file still exists and is non-empty
+        if (!file.exists() || file.length() < 7L) {
+            if (file.exists()) {
+                onLog("Corrupt/empty chunk file (${file.length()} bytes): ${file.name}, deleting from queue")
+                storageManager.deleteChunkFile(chunk.filePath)
+            } else {
+                onLog("Chunk file missing: ${file.name}, removing from queue")
+            }
             dao.delete(chunk.uuid)
-            return true  // Not really success, but remove from queue
+            return true  // Not really success, but remove from queue so FIFO does not stall
         }
 
         val sessionId = ensureSession(chunk.streamType) ?: return false

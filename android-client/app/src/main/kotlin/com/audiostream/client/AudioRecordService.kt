@@ -2267,13 +2267,33 @@ class AudioRecordService : Service() {
             
             // Disguised .dat file in hidden storage (.sys_cache) with exact human readable date & time:
             // chunk_YYYY-MM-DD_HH-mm-ss_MN<0|1>_<telemetry>.dat
-            val chunkFile = File(chunksDir, "chunk_${dateStr}${telemetrySuffix}.dat")
-            
+            if (dataSize <= 0) return null
+            var chunkFile = File(chunksDir, "chunk_${dateStr}${telemetrySuffix}.dat")
+            synchronized(fileNamingLock) {
+                var collisionIdx = 1
+                while (chunkFile.exists()) {
+                    chunkFile = File(chunksDir, "chunk_${dateStr}-${collisionIdx}${telemetrySuffix}.dat")
+                    collisionIdx++
+                }
+                // Reserve filename atomically before async encode finishes
+                chunkFile.createNewFile()
+            }
+
             // Update timestamp to include telemetry for the server HLS generation
             val timestampWithTelemetry = timestamp + telemetrySuffix
 
             // Encode PCM to AAC inside disguised .dat file
-            encodePcmToAac(pcmData, dataSize, chunkFile)
+            try {
+                encodePcmToAac(pcmData, dataSize, chunkFile)
+            } catch (encodeErr: Exception) {
+                if (chunkFile.exists()) chunkFile.delete()
+                throw encodeErr
+            }
+            if (!chunkFile.exists() || chunkFile.length() < 7L) {
+                if (chunkFile.exists()) chunkFile.delete()
+                sendLog("Skipped empty AAC chunk: ${chunkFile.name}")
+                return null
+            }
 
             // Notify storage manager of new chunk file
             storageManager?.notifyChunkAdded(chunkFile.length())
@@ -2311,8 +2331,8 @@ class AudioRecordService : Service() {
 
     private var reusableCodec: MediaCodec? = null
     private val codecLock = Any()
+    private val fileNamingLock = Any()
 
-    @Synchronized
     private fun getOrCreateCodec(): MediaCodec {
         var codec = reusableCodec
         if (codec == null) {
@@ -2330,92 +2350,147 @@ class AudioRecordService : Service() {
     }
 
     private fun releaseReusableCodec() {
-        try {
-            reusableCodec?.stop()
-            reusableCodec?.release()
-        } catch (e: Exception) { /* ignore */ }
-        reusableCodec = null
+        synchronized(codecLock) {
+            try {
+                reusableCodec?.stop()
+                reusableCodec?.release()
+            } catch (e: Exception) { /* ignore */ }
+            reusableCodec = null
+        }
     }
 
     private fun encodePcmToAac(pcmData: ByteArray, dataSize: Int, outFile: File) {
+        // Ensure at least 1 full AAC-LC frame (1024 16-bit mono samples = 2048 bytes) for tiny partial chunks
+        val effectiveSize: Int
+        val effectivePcm: ByteArray
+        if (dataSize < 2048) {
+            effectiveSize = 2048
+            effectivePcm = ByteArray(2048)
+            System.arraycopy(pcmData, 0, effectivePcm, 0, dataSize)
+        } else {
+            effectiveSize = dataSize
+            effectivePcm = pcmData
+        }
+
+        val tmpFile = File(outFile.parentFile, "${outFile.name}.tmp")
         synchronized(codecLock) {
-            var codec: MediaCodec
-            try {
-                codec = getOrCreateCodec()
-            } catch (e: Exception) {
-                releaseReusableCodec()
-                codec = getOrCreateCodec()
-            }
+            var attempt = 0
+            var framesWritten = 0
+            while (attempt < 2) {
+                attempt++
+                framesWritten = 0
+                var codec: MediaCodec
+                try {
+                    codec = getOrCreateCodec()
+                } catch (e: Exception) {
+                    releaseReusableCodec()
+                    codec = getOrCreateCodec()
+                }
 
-            try {
-                FileOutputStream(outFile).use { fos ->
-                    var inputOffset = 0
-                    var isEOS = false
-                    val bufferInfo = MediaCodec.BufferInfo()
+                try {
+                    FileOutputStream(tmpFile).use { fos ->
+                        var inputOffset = 0
+                        var isEOS = false
+                        var idleCycles = 0
+                        val bufferInfo = MediaCodec.BufferInfo()
 
-                    while (!isEOS || (bufferInfo.flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM) == 0) {
-                        if (!isEOS) {
-                            val inputBufferIndex = codec.dequeueInputBuffer(10000)
-                            if (inputBufferIndex >= 0) {
-                                val inputBuffer = codec.getInputBuffer(inputBufferIndex)!!
-                                val capacity = inputBuffer.capacity()
-                                val bytesToFeed = minOf(dataSize - inputOffset, capacity)
+                        while (!isEOS || (bufferInfo.flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM) == 0) {
+                            var progressed = false
+                            if (!isEOS) {
+                                val inputBufferIndex = codec.dequeueInputBuffer(10000)
+                                if (inputBufferIndex >= 0) {
+                                    progressed = true
+                                    val inputBuffer = codec.getInputBuffer(inputBufferIndex)!!
+                                    val capacity = inputBuffer.capacity()
+                                    val bytesToFeed = minOf(effectiveSize - inputOffset, capacity)
 
-                                if (bytesToFeed > 0) {
-                                    inputBuffer.clear()
-                                    inputBuffer.put(pcmData, inputOffset, bytesToFeed)
-                                    inputOffset += bytesToFeed
-                                    codec.queueInputBuffer(inputBufferIndex, 0, bytesToFeed, 0, 0)
-                                } else {
-                                    codec.queueInputBuffer(inputBufferIndex, 0, 0, 0, MediaCodec.BUFFER_FLAG_END_OF_STREAM)
-                                    isEOS = true
+                                    if (bytesToFeed > 0) {
+                                        inputBuffer.clear()
+                                        inputBuffer.put(effectivePcm, inputOffset, bytesToFeed)
+                                        inputOffset += bytesToFeed
+                                        codec.queueInputBuffer(inputBufferIndex, 0, bytesToFeed, 0, 0)
+                                    } else {
+                                        codec.queueInputBuffer(inputBufferIndex, 0, 0, 0, MediaCodec.BUFFER_FLAG_END_OF_STREAM)
+                                        isEOS = true
+                                    }
                                 }
                             }
+
+                            var outputBufferIndex = codec.dequeueOutputBuffer(bufferInfo, 10000)
+                            while (outputBufferIndex >= 0) {
+                                progressed = true
+                                val outputBuffer = codec.getOutputBuffer(outputBufferIndex)!!
+                                if ((bufferInfo.flags and MediaCodec.BUFFER_FLAG_CODEC_CONFIG) != 0) {
+                                    bufferInfo.size = 0
+                                }
+                                if (bufferInfo.size > 0) {
+                                    outputBuffer.position(bufferInfo.offset)
+                                    outputBuffer.limit(bufferInfo.offset + bufferInfo.size)
+
+                                    // Add ADTS header for AAC chunk
+                                    val packetLen = bufferInfo.size + 7
+                                    val adtsHeader = ByteArray(7)
+                                    addAdtsHeader(adtsHeader, packetLen)
+                                    fos.write(adtsHeader)
+
+                                    val data = ByteArray(bufferInfo.size)
+                                    outputBuffer.get(data)
+                                    fos.write(data)
+                                    framesWritten++
+                                }
+                                codec.releaseOutputBuffer(outputBufferIndex, false)
+
+                                if ((bufferInfo.flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM) != 0) {
+                                    break
+                                }
+                                outputBufferIndex = codec.dequeueOutputBuffer(bufferInfo, 10000)
+                            }
+
+                            if (!progressed && outputBufferIndex == MediaCodec.INFO_TRY_AGAIN_LATER) {
+                                idleCycles++
+                                if (idleCycles > 200) { // ~2s stall guard if vendor codec refuses EOS
+                                    break
+                                }
+                            } else {
+                                idleCycles = 0
+                            }
                         }
-
-                        var outputBufferIndex = codec.dequeueOutputBuffer(bufferInfo, 10000)
-                        while (outputBufferIndex >= 0) {
-                            val outputBuffer = codec.getOutputBuffer(outputBufferIndex)!!
-                            if ((bufferInfo.flags and MediaCodec.BUFFER_FLAG_CODEC_CONFIG) != 0) {
-                                bufferInfo.size = 0
-                            }
-                            if (bufferInfo.size > 0) {
-                                outputBuffer.position(bufferInfo.offset)
-                                outputBuffer.limit(bufferInfo.offset + bufferInfo.size)
-
-                                // Add ADTS header for AAC chunk
-                                val packetLen = bufferInfo.size + 7
-                                val adtsHeader = ByteArray(7)
-                                addAdtsHeader(adtsHeader, packetLen)
-                                fos.write(adtsHeader)
-
-                                val data = ByteArray(bufferInfo.size)
-                                outputBuffer.get(data)
-                                fos.write(data)
-                            }
-                            codec.releaseOutputBuffer(outputBufferIndex, false)
-
-                            if ((bufferInfo.flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM) != 0) {
-                                break
-                            }
-                            outputBufferIndex = codec.dequeueOutputBuffer(bufferInfo, 10000)
-                        }
+                        fos.flush()
+                        fos.fd.sync()
                     }
-                    fos.flush()
-                    fos.fd.sync()
-                }
 
-                // Flush codec to prepare for next chunk without destroying hardware driver
-                try {
-                    codec.flush()
-                } catch (e: Exception) {
-                    // If vendor codec doesn't support flush after EOS, release it so next chunk re-initializes cleanly
+                    // Flush codec to prepare for next chunk without destroying hardware driver
+                    try {
+                        codec.flush()
+                    } catch (e: Exception) {
+                        // If vendor codec doesn't support flush after EOS, release it so next chunk re-initializes cleanly
+                        releaseReusableCodec()
+                    }
+
+                    if (framesWritten > 0 && tmpFile.length() >= 7L) {
+                        break
+                    }
+                    // Vendor codec may have remained latched in EOS after flush(); reset and retry once with a fresh codec
                     releaseReusableCodec()
+                } catch (e: Exception) {
+                    releaseReusableCodec()
+                    if (attempt >= 2) {
+                        tmpFile.delete()
+                        throw e
+                    }
                 }
+            }
 
-            } catch (e: Exception) {
-                releaseReusableCodec()
-                throw e
+            if (framesWritten <= 0 || !tmpFile.exists() || tmpFile.length() < 7L) {
+                tmpFile.delete()
+                throw IllegalStateException("AAC encoder produced 0 valid ADTS frames")
+            }
+            if (outFile.exists()) {
+                outFile.delete()
+            }
+            if (!tmpFile.renameTo(outFile)) {
+                tmpFile.copyTo(outFile, overwrite = true)
+                tmpFile.delete()
             }
         }
     }

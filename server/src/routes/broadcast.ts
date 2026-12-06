@@ -208,6 +208,22 @@ router.post('/:session_id/chunk', chunkUpload.any(), async (req: Request, res: R
 
         console.log(`[broadcast] Chunk incoming: session=${session_id} ip=${getClientIp(req)} name="${file.originalname}" bytes=${file.size} mimetype=${file.mimetype}`);
 
+        const chunkCheck = storage.validateAudioChunkBuffer(file.buffer, file.originalname);
+        if (!chunkCheck.valid) {
+            console.warn(`[broadcast] Skipping invalid/corrupt chunk (not saved): session=${session_id} name="${file.originalname}" bytes=${file.size} reason=${chunkCheck.reason}`);
+            // Return confirmed+skipped so older client builds do not stall their strict FIFO upload queue forever.
+            res.json({
+                status: 'confirmed',
+                session_id,
+                chunk_id: req.body?.chunk_id || uuidv4(),
+                sequence_num: null,
+                file_size: 0,
+                skipped: true,
+                message: `Skipped invalid audio chunk (${chunkCheck.reason}).`,
+            });
+            return;
+        }
+
         // Verify session exists or auto-recover if missing (e.g. after server restart)
         let session = db.getSession(session_id);
         if (!session) {
@@ -499,6 +515,11 @@ router.post('/:session_id/upload-zip', zipUpload.single('file'), async (req: Req
 
                 const buffer = entry.getData();
                 if (buffer.length === 0) continue;
+                const entryCheck = storage.validateAudioChunkBuffer(buffer, basename);
+                if (!entryCheck.valid) {
+                    console.warn(`[broadcast] Skipping invalid/corrupt zip chunk entry "${basename}" (${buffer.length} bytes): ${entryCheck.reason}`);
+                    continue;
+                }
 
                 const meta = manifestMap.get(basename);
                 const chunkIdMatch = basename.match(/^([a-f0-9-]{36})/i);
@@ -879,12 +900,19 @@ router.get('/:session_id/export-channel', exportRateLimit, (req: Request, res: R
 
         const formatParam = (req.query.format as string || 'aac').toLowerCase();
         const resolvedRawDir = path.resolve(rawDir);
-        const getSafeChunkFiles = (): string[] => db.getSessionChunks(session_id)
+        const getSafeChunkFiles = (minBytes: number = 0): string[] => db.getSessionChunks(session_id)
             .map(c => path.resolve(c.filepath))
-            .filter(filePath =>
-                (filePath === resolvedRawDir || filePath.startsWith(`${resolvedRawDir}${path.sep}`))
-                && fs.existsSync(filePath)
-            );
+            .filter(filePath => {
+                if (!(filePath === resolvedRawDir || filePath.startsWith(`${resolvedRawDir}${path.sep}`))) {
+                    return false;
+                }
+                try {
+                    const st = fs.statSync(filePath);
+                    return st.isFile() && st.size >= minBytes;
+                } catch {
+                    return false;
+                }
+            });
 
         if (formatParam === 'zip') {
             const chunkFiles = getSafeChunkFiles();
@@ -943,7 +971,7 @@ router.get('/:session_id/export-channel', exportRateLimit, (req: Request, res: R
         if (hasVodPlaylist) {
             inputArgs = ['-i', vodM3u8];
         } else {
-            const chunkFiles = getSafeChunkFiles();
+            const chunkFiles = getSafeChunkFiles(7);
             if (chunkFiles.length === 0) {
                 res.status(404).json({ status: 'error', message: 'No recordings available for this session' });
                 return;

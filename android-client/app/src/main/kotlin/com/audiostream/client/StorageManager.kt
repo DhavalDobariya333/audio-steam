@@ -200,8 +200,9 @@ class StorageManager(private val context: Context) {
     fun cleanupTempFiles(): Int {
         var count = 0
         try {
+            val cutoffMs = System.currentTimeMillis() - 60_000L
             chunksDir.listFiles()
-                ?.filter { it.isFile && it.extension == "tmp" }
+                ?.filter { it.isFile && it.extension == "tmp" && it.lastModified() < cutoffMs }
                 ?.forEach {
                     if (it.delete()) count++
                 }

@@ -158,8 +158,59 @@ export function resolveTelemetryFilePath(telemetryDir: string, rawFilename: stri
 }
 
 // ════════════════════════════════════════════════════════════════════════════
-// CHUNK STORAGE
+// CHUNK STORAGE & AUDIO HEADER VALIDATION
 // ════════════════════════════════════════════════════════════════════════════
+
+/**
+ * Validate that a raw audio chunk buffer is non-empty and begins with a
+ * recognizable audio container or valid ADTS AAC frame.
+ */
+export function validateAudioChunkBuffer(buffer: Buffer, _filename: string = ''): { valid: boolean; reason?: string } {
+    if (!buffer || buffer.length === 0) {
+        return { valid: false, reason: 'empty buffer (0 bytes)' };
+    }
+    if (buffer.length < 7) {
+        return { valid: false, reason: `buffer too small (${buffer.length} bytes)` };
+    }
+
+    // Known container magic headers (WAV, OGG, ID3-tagged MP3/AAC, MP4/M4A)
+    const head4 = buffer.subarray(0, 4).toString('ascii');
+    if (head4 === 'RIFF') {
+        return buffer.length >= 44 ? { valid: true } : { valid: false, reason: 'truncated WAV header' };
+    }
+    if (head4 === 'OggS') {
+        return { valid: true };
+    }
+    if (buffer.subarray(0, 3).toString('ascii') === 'ID3') {
+        return { valid: true };
+    }
+    if (buffer.length >= 12 && buffer.subarray(4, 8).toString('ascii') === 'ftyp') {
+        return { valid: true };
+    }
+
+    // Scan the leading bytes for an ADTS AAC (layer == 00) or MPEG audio syncword
+    const scanLimit = Math.min(buffer.length - 2, 64);
+    for (let i = 0; i <= scanLimit; i++) {
+        if (buffer[i] === 0xFF && (buffer[i + 1] & 0xF0) === 0xF0) {
+            const layer = (buffer[i + 1] & 0x06) >> 1;
+            if (layer === 0) {
+                if (i + 7 > buffer.length) continue;
+                const frameLen =
+                    ((buffer[i + 3] & 0x03) << 11) |
+                    (buffer[i + 4] << 3) |
+                    ((buffer[i + 5] & 0xE0) >> 5);
+                if (frameLen >= 7 && i + frameLen <= buffer.length) {
+                    return { valid: true };
+                }
+            } else if (buffer.length >= 16) {
+                // Non-ADTS MPEG audio frame (e.g. MP3)
+                return { valid: true };
+            }
+        }
+    }
+
+    return { valid: false, reason: 'no valid ADTS or audio container header found' };
+}
 
 /**
  * Save an audio chunk to the session's raw directory.
@@ -190,12 +241,19 @@ export function saveChunk(
         const rawBase = path.basename(originalFilename, path.extname(originalFilename));
         const base = rawBase.replace(/[^A-Za-z0-9._-]/g, '_').slice(0, 150) || `chunk_${sequenceNum}`;
         filename = `${base}${ext}`;
+        // Prevent same-second filename collisions from overwriting an existing chunk file
+        if (fs.existsSync(path.join(rawDir, filename))) {
+            filename = `${sequenceNum.toString().padStart(6, '0')}_${base}${ext}`;
+        }
     } else {
         filename = `chunk_${sequenceNum.toString().padStart(6, '0')}${ext}`;
     }
     const filepath = path.join(rawDir, filename);
 
-    fs.writeFileSync(filepath, buffer);
+    // Atomic write so concurrent FFmpeg / export readers never observe a half-written file
+    const tmpPath = `${filepath}.tmp.${process.pid}.${Date.now()}`;
+    fs.writeFileSync(tmpPath, buffer);
+    fs.renameSync(tmpPath, filepath);
 
     return {
         filepath,
