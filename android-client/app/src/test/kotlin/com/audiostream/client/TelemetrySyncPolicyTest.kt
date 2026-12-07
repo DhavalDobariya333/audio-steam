@@ -54,14 +54,20 @@ object TelemetrySyncPolicyTest {
         backoff.clearAll()
         check(backoff.shouldSend(f, 105_000L), "clearAll on reconnect resets backoff")
 
-        // 3. Battery change filter suppresses duplicate voltage-only ACTION_BATTERY_CHANGED broadcasts
+        // 3. Battery change filter suppresses duplicate voltage-only & ±1°C jitter broadcasts
         val filter = BatteryTelemetryFilter()
-        check(filter.shouldEmit(50, "CBAT", 32, false), "first battery state emits")
-        check(!filter.shouldEmit(50, "CBAT", 32, false), "identical battery state suppressed")
-        check(filter.shouldEmit(49, "CBAT", 32, false), "battery % drop emits")
-        check(!filter.shouldEmit(49, "CBAT", 32, false), "repeat of 49% suppressed")
-        check(filter.shouldEmit(49, "CAC", 32, true), "power source/charging change emits")
-        check(filter.shouldEmit(49, "CAC", 33, true), "temperature change emits")
+        val t0 = 1_000_000L
+        check(filter.shouldEmit(50, "CBAT", 32, false, nowMs = t0), "first battery state emits")
+        check(!filter.shouldEmit(50, "CBAT", 32, false, nowMs = t0 + 5_000L), "identical battery state suppressed")
+        check(!filter.shouldEmit(50, "CBAT", 31, false, nowMs = t0 + 10_000L), "1C temp jitter suppressed")
+        check(!filter.shouldEmit(50, "CBAT", 32, false, nowMs = t0 + 15_000L), "1C temp bounce back suppressed")
+        check(!filter.shouldEmit(50, "CBAT", 34, false, nowMs = t0 + 70_000L), "temp change suppressed before 2m cadence")
+        check(filter.shouldEmit(50, "CBAT", 34, false, nowMs = t0 + 125_000L), ">=2C temp shift emits at 2m cadence")
+        check(filter.shouldEmit(50, "CBAT", 35, false, nowMs = t0 + 250_000L), "1C temp drift emits at 2m cadence")
+        check(filter.shouldEmit(50, "CBAT", 42, false, nowMs = t0 + 255_000L), "thermal threshold >=42C emits immediately")
+        check(filter.shouldEmit(49, "CBAT", 42, false, nowMs = t0 + 256_000L), "battery % drop emits")
+        check(!filter.shouldEmit(49, "CBAT", 42, false, nowMs = t0 + 260_000L), "repeat of 49% suppressed")
+        check(filter.shouldEmit(49, "CAC", 42, true, nowMs = t0 + 261_000L), "power source/charging change emits immediately")
 
         // 4. Network ON/OFF formatting and change deduplication
         check(TelemetrySyncPolicy.formatNetworkTelemetryLabel(false, "OFF") == "📵 Net: OFF", "net off label")
@@ -112,6 +118,14 @@ object TelemetrySyncPolicyTest {
         val formattedCtrl = TelemetrySyncPolicy.formatMainControlLabel(sAutoKill)
         check(formattedCtrl.startsWith("🎮 Btn:▶Start / ") && !formattedCtrl.contains("|"), "main control log column contains no extra pipes")
 
+        val sHiddenActiveAfterOldAuto = TelemetrySyncPolicy.evaluateMainControlSnapshot(
+            isMainRecording = false, isHiddenRecording = true,
+            lastMainButton = "NONE", lastMainButtonAt = 0L,
+            lastStopSource = "AUTO_HW_ERROR", lastStopReason = "Old mic error", lastStopAt = 1000L
+        )
+        check(!sHiddenActiveAfterOldAuto.isAutoStopped && sHiddenActiveAfterOldAuto.comparisonLabel.contains("Hidden Active"),
+            "active hidden recording clears stale auto-stop warning when main wasn't started")
+
         // 6. Battery-saving backoff and adaptive telemetry/command polling policies
         check(TelemetrySyncPolicy.computeBackoffDelayMs(1, 2_000L, 120_000L) == 2_000L, "backoff step 1 -> 2s")
         check(TelemetrySyncPolicy.computeBackoffDelayMs(2, 2_000L, 120_000L) == 4_000L, "backoff step 2 -> 4s")
@@ -120,11 +134,20 @@ object TelemetrySyncPolicyTest {
 
         check(TelemetrySyncPolicy.computeTelemetryIntervalMs(isRecording = true, isScreenOn = false) == 60_000L, "telemetry 60s when recording")
         check(TelemetrySyncPolicy.computeTelemetryIntervalMs(isRecording = false, isScreenOn = true) == 180_000L, "telemetry 3m when screen on standby")
-        check(TelemetrySyncPolicy.computeTelemetryIntervalMs(isRecording = false, isScreenOn = false) == 300_000L, "telemetry 5m when screen off standby")
+        check(TelemetrySyncPolicy.computeTelemetryIntervalMs(isRecording = false, isScreenOn = false) == 300_000L, "telemetry 5m when screen off standby moving")
+        check(TelemetrySyncPolicy.computeTelemetryIntervalMs(isRecording = false, isScreenOn = false, isMoving = false) == 450_000L, "telemetry 7.5m when stationary screen off standby")
         check(TelemetrySyncPolicy.computeTelemetryIntervalMs(isRecording = true, isScreenOn = false, batteryPct = 80, isCharging = true) == 30_000L, "telemetry 30s when recording on charger")
         check(TelemetrySyncPolicy.computeTelemetryIntervalMs(isRecording = true, isScreenOn = false, batteryPct = 35, isCharging = false) == 120_000L, "telemetry 2m when recording at 35% battery")
         check(TelemetrySyncPolicy.computeTelemetryIntervalMs(isRecording = true, isScreenOn = true, batteryPct = 15, isCharging = false) == 180_000L, "telemetry 3m when recording below 20% battery")
-        check(TelemetrySyncPolicy.computeTelemetryIntervalMs(isRecording = false, isScreenOn = true, batteryPct = 15, isCharging = false) == 600_000L, "telemetry 10m standby below 20% battery")
+        check(TelemetrySyncPolicy.computeTelemetryIntervalMs(isRecording = false, isScreenOn = true, batteryPct = 15, isCharging = false) == 600_000L, "telemetry 10m screen-on standby below 20% battery")
+        check(TelemetrySyncPolicy.computeTelemetryIntervalMs(isRecording = false, isScreenOn = false, batteryPct = 15, isCharging = false, isMoving = false) == 900_000L, "telemetry 15m screen-off standby below 20% battery")
+        check(TelemetrySyncPolicy.computeTelemetryIntervalMs(isRecording = true, isScreenOn = false, batteryPct = 80, isCharging = false, isInCall = true) == 30_000L, "telemetry boosts to 30s during active call")
+        check(TelemetrySyncPolicy.computeTelemetryIntervalMs(isRecording = true, isScreenOn = false, batteryPct = 35, isCharging = false, isInCall = true) == 45_000L, "telemetry boosts to 45s during call at 35% battery")
+
+        check(TelemetrySyncPolicy.computeBatteryEventMinGapMs(batteryPct = 80, isCharging = true) == 30_000L, "charging battery event gap 30s")
+        check(TelemetrySyncPolicy.computeBatteryEventMinGapMs(batteryPct = 80, isCharging = false) == 60_000L, "healthy battery event gap 60s")
+        check(TelemetrySyncPolicy.computeBatteryEventMinGapMs(batteryPct = 35, isCharging = false) == 90_000L, "mid battery event gap 90s")
+        check(TelemetrySyncPolicy.computeBatteryEventMinGapMs(batteryPct = 15, isCharging = false) == 180_000L, "low battery event gap 180s")
 
         check(TelemetrySyncPolicy.computeBatteryAwareChunkSeconds(2, batteryPct = 80, isCharging = true) == 2, "charging keeps configured 2s chunk")
         check(TelemetrySyncPolicy.computeBatteryAwareChunkSeconds(2, batteryPct = 80, isCharging = false) == 5, "battery >=50% bumps 2s -> 5s")
@@ -138,9 +161,39 @@ object TelemetrySyncPolicyTest {
         check(!TelemetrySyncPolicy.shouldAutoEnableEco(25, isCharging = false, currentAutoEco = true), "auto-Eco clears at >=25%")
         check(!TelemetrySyncPolicy.shouldAutoEnableEco(10, isCharging = true, currentAutoEco = true), "auto-Eco clears immediately on charger")
 
-        check(TelemetrySyncPolicy.computeCommandPollDelayMs(hasNetwork = false, isSocketConnected = false) == 300_000L, "command poll sleeps 5m when offline")
-        check(TelemetrySyncPolicy.computeCommandPollDelayMs(hasNetwork = true, isSocketConnected = true) == 300_000L, "command poll 5m safety net when WS connected")
-        check(TelemetrySyncPolicy.computeCommandPollDelayMs(hasNetwork = true, isSocketConnected = false) == 45_000L, "command poll 45s fallback when online without WS")
+        // 8. 2-stage dynamic thermal protection (mitigate at 42-45C, pause only at >=46C / >=47C charging)
+        check(TelemetrySyncPolicy.evaluateThermalStage(41, isCharging = false, ThermalStage.NORMAL) == ThermalStage.NORMAL, "41C on battery stays NORMAL (no false shutoff)")
+        check(TelemetrySyncPolicy.evaluateThermalStage(42, isCharging = false, ThermalStage.NORMAL) == ThermalStage.MITIGATE, "42C on battery enters MITIGATE (keeps recording)")
+        check(TelemetrySyncPolicy.evaluateThermalStage(41, isCharging = false, ThermalStage.MITIGATE) == ThermalStage.MITIGATE, "41C holds MITIGATE hysteresis")
+        check(TelemetrySyncPolicy.evaluateThermalStage(40, isCharging = false, ThermalStage.MITIGATE) == ThermalStage.NORMAL, "40C clears MITIGATE back to NORMAL")
+        check(TelemetrySyncPolicy.evaluateThermalStage(45, isCharging = false, ThermalStage.MITIGATE) == ThermalStage.MITIGATE, "45C on battery still mitigates without killing mic")
+        check(TelemetrySyncPolicy.evaluateThermalStage(46, isCharging = false, ThermalStage.MITIGATE) == ThermalStage.PAUSE, "46C on battery enters PAUSE")
+        check(TelemetrySyncPolicy.evaluateThermalStage(46, isCharging = true, ThermalStage.MITIGATE) == ThermalStage.MITIGATE, "46C while fast-charging stays MITIGATE (pauses at 47C)")
+        check(TelemetrySyncPolicy.evaluateThermalStage(47, isCharging = true, ThermalStage.MITIGATE) == ThermalStage.PAUSE, "47C while charging enters PAUSE")
+        check(TelemetrySyncPolicy.evaluateThermalStage(42, isCharging = false, ThermalStage.PAUSE) == ThermalStage.MITIGATE, "42C resumes from PAUSE into MITIGATE")
+        check(TelemetrySyncPolicy.computeBatteryAwareChunkSeconds(2, batteryPct = 80, isCharging = true, tempC = 43) == 30, "43C bumps chunk duration to 30s to cool down")
+        check(TelemetrySyncPolicy.computeBatteryAwareChunkSeconds(2, batteryPct = 80, isCharging = true, tempC = 44) == 60, "44C bumps chunk duration to 60s to cool down")
+
+        check(TelemetrySyncPolicy.computeCommandPollDelayMs(hasNetwork = false, isSocketConnected = false) == 600_000L, "command poll sleeps 10m when offline")
+        check(TelemetrySyncPolicy.computeCommandPollDelayMs(hasNetwork = true, isSocketConnected = true) == 900_000L, "command poll 15m safety net when WS connected")
+        check(TelemetrySyncPolicy.computeCommandPollDelayMs(hasNetwork = true, isSocketConnected = false, consecutiveFailures = 0) == 60_000L, "command poll 60s fallback step 1 when online without WS")
+        check(TelemetrySyncPolicy.computeCommandPollDelayMs(hasNetwork = true, isSocketConnected = false, consecutiveFailures = 2) == 240_000L, "command poll backs off to 4m on repeated empty/error polls without WS")
+
+        // 7. Live telemetry payload burst deduplication
+        val dedup = LiveTelemetryDeduplicator()
+        val s1 = LiveTelemetryDeduplicator.StateKey(
+            batteryPct = 49, powerSource = "CBAT", batteryTemp = 31,
+            screenOn = true, isUnlocked = true, route = "SPK", ringerMode = "RS",
+            dnd = true, dndMode = "PRIORITY", netOn = true, netType = "CELL",
+            posture = "OPEN", isMoving = false, callCode = "AIDLE",
+            mainRecording = false, hiddenRecording = false, lastStopSource = "NONE", ecoMode = false
+        )
+        check(dedup.shouldSend(s1, nowMs = 10_000L, minRepeatMs = 60_000L), "first live telemetry emits")
+        check(!dedup.shouldSend(s1, nowMs = 11_000L, minRepeatMs = 60_000L), "duplicate burst within 1s suppressed")
+        check(!dedup.shouldSend(s1, nowMs = 35_000L, minRepeatMs = 60_000L), "identical state within repeat window suppressed")
+        check(dedup.shouldSend(s1, nowMs = 75_000L, minRepeatMs = 60_000L), "identical state emits after dynamic interval elapses")
+        val s2 = s1.copy(screenOn = false, isUnlocked = false)
+        check(dedup.shouldSend(s2, nowMs = 76_000L, minRepeatMs = 60_000L), "meaningful state change emits immediately")
 
         println("Results: $passed PASSED, $failed FAILED")
         if (failed > 0) System.exit(1)

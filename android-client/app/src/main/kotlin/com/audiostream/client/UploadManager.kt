@@ -823,7 +823,13 @@ class UploadManager(
     // STATS
     // ══════════════════════════════════════════════════════════════════════
 
-    private suspend fun updateStats() {
+    @Volatile
+    private var lastStatsUpdateMs: Long = 0L
+
+    private suspend fun updateStats(force: Boolean = false) {
+        val now = System.currentTimeMillis()
+        if (!force && (now - lastStatsUpdateMs) < 2_000L) return
+        lastStatsUpdateMs = now
         try {
             val pendingLoose = dao.getPendingCount()
             val archives = storageManager.getArchivesDirectory().listFiles()?.filter { it.isFile && it.name.endsWith(".zip") } ?: emptyList()

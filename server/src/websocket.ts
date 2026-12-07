@@ -37,13 +37,15 @@ export function isViewerSocket(role: unknown, clientId: string): boolean {
 }
 
 const activeDevices = new Map<string, DeviceSocketMeta>();
+const lastSlowMetricsLogAt = new Map<string, number>();
+const SLOW_METRICS_LOG_INTERVAL_MS = 120 * 1000; // 2-minute cadence for storage & battery temperature in log lines
 let wss: WebSocketServer | null = null;
 
 // ── Stale socket detection (fixes the "delivered_via_socket: true" lie) ──
 // A half-dead TCP connection still reports readyState=OPEN, so remote commands
 // were reported as delivered even though the phone never received them.
-const STALE_SOCKET_MS = 90 * 1000;   // no activity for 90s -> considered dead
-const PROBE_AFTER_MS = 45 * 1000;    // send a protocol ping probe after 45s idle
+const STALE_SOCKET_MS = 120 * 1000;  // no activity for 120s -> considered dead
+const PROBE_AFTER_MS = 65 * 1000;    // probe only if client missed its 55s keepalive ping
 const SWEEP_INTERVAL_MS = 30 * 1000; // sweep the device map every 30s
 let sweepTimer: ReturnType<typeof setInterval> | null = null;
 
@@ -57,6 +59,7 @@ function startStaleSocketSweep(): void {
             if (idleMs > STALE_SOCKET_MS) {
                 console.warn(`[ws] ⚠️ Stale socket detected for ${clientId} (no activity for ${Math.round(idleMs / 1000)}s) — terminating and marking OFFLINE`);
                 activeDevices.delete(clientId);
+                lastSlowMetricsLogAt.delete(clientId);
                 try { db.updateDeviceStatus(clientId, 'offline'); } catch { }
                 broadcastLiveEvent({ type: 'device_status_updated', clientId, status: 'offline' });
                 try { meta.ws.terminate(); } catch { }
@@ -138,6 +141,7 @@ export function initWebSocketServer(server: http.Server): WebSocketServer {
         ws.on('close', () => {
             if (!meta.isViewer && meta.clientId && activeDevices.get(meta.clientId)?.ws === ws) {
                 activeDevices.delete(meta.clientId);
+                lastSlowMetricsLogAt.delete(meta.clientId);
                 console.log(`[ws] Device disconnected: ${meta.clientId}`);
                 try {
                     db.updateDeviceStatus(meta.clientId, 'offline');
@@ -281,50 +285,60 @@ function handleDeviceMessage(meta: DeviceSocketMeta, msg: any) {
                     ? msg.net_type.toUpperCase()
                     : (netOn === false ? 'OFF' : (netOn === true ? 'ON' : undefined));
 
-                let routeStr = '';
-                if (route === 'JCK') routeStr = ' | 🎧 Jack';
-                else if (route === 'BLU') routeStr = ' | 🦷 Bluetooth';
-                else if (route === 'SPK') routeStr = ' | 🔊 Speaker';
+                const summaryParts: string[] = [];
 
-                let screenStr = '';
+                // 1. First: Screen ON/OFF, Silent/Ringer, DND, Vibrator, Auto-Stop
                 if (screenOn === true || screenOn === 1) {
-                    screenStr = isUnlocked ? ' | 📱 Screen ON (Unlocked)' : ' | 📱 Screen ON (Locked)';
+                    summaryParts.push(isUnlocked ? '📱 Screen ON (Unlocked)' : '📱 Screen ON (Locked)');
                 } else if (screenOn === false || screenOn === 0) {
-                    screenStr = ' | 🌑 Screen OFF';
+                    summaryParts.push('🌑 Screen OFF');
                 }
+                if (ringerMode === 'RS') summaryParts.push('🔇 Silent');
+                else if (ringerMode === 'RV') summaryParts.push('📳 Vibrate');
+                if (dnd) summaryParts.push(`🔕 DND (${dndMode})`);
+                if (isVibrating) summaryParts.push('📳 Vibrating');
+                if (controlComparison) summaryParts.push(controlComparison);
 
-                let powerStr = '';
-                if (powerSource === 'CUSB') powerStr = ' | 💻 PC (USB)';
-                else if (powerSource === 'CAC') powerStr = ' | ⚡ Wall AC';
-                else if (powerSource === 'CWIR') powerStr = ' | 🛜 Wireless';
-
-                let ringerStr = '';
-                if (ringerMode === 'RS') ringerStr = ' | 🔇 Silent';
-                else if (ringerMode === 'RV') ringerStr = ' | 📳 Vibrate';
-
-                let audioStr = '';
-                if (isSpeech) audioStr = ` | 🗣️ Speech (${audioDb || 0}dB)`;
-
-                let tempStr = batteryTemp ? ` | 🌡️ ${batteryTemp}°C` : '';
-                let motionStr = isMoving ? ' | 🏃 Moving' : ' | 🪑 Still';
-                let postureStr = posture === 'POCK' ? ' | 👖 Pocket' : (posture === 'DESK' ? ' | 🪵 Desk' : (posture === 'OPEN' ? ' | ✋ Hand' : ''));
-                let callStr = (callCode && callCode !== 'AIDLE') ? ` | 📞 ${callApp || 'Call'} (${callCode})` : '';
-                let activeStr = (callPkg && (screenOn === true || screenOn === 1)) ? ` | 📱 Using: ${callPkg}` : '';
-                let dndStr = dnd ? ` | 🔕 DND (${dndMode})` : '';
-                let vibStr = isVibrating ? ' | 📳 Vibrating' : '';
-                let ecoStr = ecoMode ? ' | ⚡ Eco Mode (Sensors Off)' : '';
-                let netStr = '';
+                // 2. All other live telemetry
+                summaryParts.push(`🔋 ${battery}%`);
+                if (powerSource === 'CUSB') summaryParts.push('💻 PC (USB)');
+                else if (powerSource === 'CAC') summaryParts.push('⚡ Wall AC');
+                else if (powerSource === 'CWIR') summaryParts.push('🛜 Wireless');
+                if (callCode && callCode !== 'AIDLE') summaryParts.push(`📞 ${callApp || 'Call'} (${callCode})`);
+                if (callPkg && (screenOn === true || screenOn === 1)) summaryParts.push(`📱 Using: ${callPkg}`);
+                if (isSpeech) summaryParts.push(`🗣️ Speech (${audioDb || 0}dB)`);
+                if (route === 'JCK') summaryParts.push('🎧 Jack');
+                else if (route === 'BLU') summaryParts.push('🦷 Bluetooth');
+                else if (route === 'SPK') summaryParts.push('🔊 Speaker');
+                summaryParts.push(isMoving ? '🏃 Moving' : '🪑 Still');
+                if (posture === 'POCK') summaryParts.push('👖 Pocket');
+                else if (posture === 'DESK') summaryParts.push('🪵 Desk');
+                else if (posture === 'OPEN') summaryParts.push('✋ Hand');
                 if (netOn !== undefined || netType !== undefined) {
-                    if (netOn === false || netType === 'OFF') netStr = ' | 📵 Net: OFF';
-                    else if (netType === 'WIFI') netStr = ' | 📶 Net: WiFi';
-                    else if (netType === 'CELL') netStr = ' | 📱 Net: Mobile';
-                    else if (netType === 'ETH') netStr = ' | 🌐 Net: Ethernet';
-                    else if (netType === 'VPN') netStr = ' | 🔒 Net: VPN';
-                    else netStr = ' | 🌐 Net: ON';
+                    if (netOn === false || netType === 'OFF') summaryParts.push('📵 Net: OFF');
+                    else if (netType === 'WIFI') summaryParts.push('📶 Net: WiFi');
+                    else if (netType === 'CELL') summaryParts.push('📱 Net: Mobile');
+                    else if (netType === 'ETH') summaryParts.push('🌐 Net: Ethernet');
+                    else if (netType === 'VPN') summaryParts.push('🔒 Net: VPN');
+                    else summaryParts.push('🌐 Net: ON');
+                }
+                if (ecoMode) summaryParts.push('⚡ Eco Mode (Sensors Off)');
+
+                // 3. Last (2-minute cadence, or immediate when thermal >= 42C): Storage & Battery Temp
+                const nowLogMs = Date.now();
+                const lastSlowAt = lastSlowMetricsLogAt.get(clientId) || 0;
+                const thermalHot = typeof batteryTemp === 'number' && batteryTemp >= 42;
+                if (thermalHot || (nowLogMs - lastSlowAt) >= SLOW_METRICS_LOG_INTERVAL_MS) {
+                    lastSlowMetricsLogAt.set(clientId, nowLogMs);
+                    if (storageMb !== '' && storageMb !== undefined && storageMb !== null) {
+                        summaryParts.push(`💾 ${storageMb}MB free`);
+                    }
+                    if (batteryTemp) {
+                        summaryParts.push(`🌡️ ${batteryTemp}°C`);
+                    }
                 }
 
-                const ctrlStr = controlComparison ? ` | ${controlComparison}` : '';
-                const telemetrySummary = `🔋 ${battery}% | 💾 ${storageMb}MB free${routeStr}${screenStr}${powerStr}${ringerStr}${audioStr}${tempStr}${motionStr}${postureStr}${callStr}${activeStr}${dndStr}${vibStr}${netStr}${ecoStr}${ctrlStr}`;
+                const telemetrySummary = summaryParts.join(' | ');
                 console.log(`[ws] Telemetry from ${clientId}: ${telemetrySummary}`);
 
                 const liveTelemetryPayload = {

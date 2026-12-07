@@ -34,20 +34,32 @@ class StorageManager(private val context: Context) {
             return File(context.filesDir, ".sys_cache/archives").also { it.mkdirs() }
         }
 
+    @Volatile
+    private var lastTempCleanupMs: Long = 0L
+    @Volatile
+    private var lastStatCheckMs: Long = 0L
+    @Volatile
+    private var cachedAvailableBytes: Long = -1L
+
     /**
      * Enforce a safe minimum free space limit (50MB emergency threshold).
-     * First purges temporary crash leftovers.
+     * Periodically purges temporary crash leftovers without scanning disk on every chunk.
      * If space is still critically low, reclaims space by purging oldest archives first,
      * maintaining local cache synchronization.
      */
     fun enforceStorageLimit() {
-        // Clean orphaned crash temps first
-        cleanupTempFiles()
+        val now = System.currentTimeMillis()
+        if (now - lastTempCleanupMs >= 300_000L) {
+            lastTempCleanupMs = now
+            cleanupTempFiles()
+        }
 
         val emergencyThresholdMB = 50L
+        var forceStatRefresh = false
         while (true) {
-            val availableMB = getAvailableSpace() / (1024 * 1024)
+            val availableMB = getAvailableSpace(forceRefresh = forceStatRefresh) / (1024 * 1024)
             if (availableMB >= emergencyThresholdMB) break
+            forceStatRefresh = true
 
             // If space is critically exhausted, delete oldest archive zip first
             val oldestArchive = archivesDir.listFiles()
@@ -85,12 +97,22 @@ class StorageManager(private val context: Context) {
     fun getArchivesDirectory(): File = archivesDir
 
     /**
-     * Get available storage space in bytes.
+     * Get available storage space in bytes (briefly cached when healthy to reduce StatFs churn).
      */
-    fun getAvailableSpace(): Long {
+    fun getAvailableSpace(forceRefresh: Boolean = false): Long {
+        val now = System.currentTimeMillis()
+        val cached = cachedAvailableBytes
+        if (!forceRefresh && cached >= 0L && (now - lastStatCheckMs) < 15_000L &&
+            cached >= WARNING_THRESHOLD_MB * 1024 * 1024
+        ) {
+            return cached
+        }
         return try {
             val stat = StatFs(context.filesDir.absolutePath)
-            stat.availableBlocksLong * stat.blockSizeLong
+            val bytes = stat.availableBlocksLong * stat.blockSizeLong
+            cachedAvailableBytes = bytes
+            lastStatCheckMs = now
+            bytes
         } catch (e: Exception) {
             0L
         }

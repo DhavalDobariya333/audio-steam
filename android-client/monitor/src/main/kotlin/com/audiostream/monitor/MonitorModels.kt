@@ -112,25 +112,44 @@ data class TelemetryEvent(
             else -> "🔊 ${route ?: "--"}"
         }
 
+        val ringerStr = when (ringerMode) {
+            "RS" -> "🔇 Silent"
+            "RV" -> "📳 Vibrate"
+            else -> null
+        }
+
         val dndStr = if (dnd == true) "🔕 DND (${dndMode ?: "ON"})" else "🔔 DND:OFF"
-        val vibStr = if (isVibrating == true) " | 📳 Vib:ACTIVE" else ""
-        val tempStr = batteryTemp?.let { " | 🌡️ ${it.toInt()}°C" } ?: ""
-        val storeStr = storageMb?.let { " | 💾 ${it}MB" } ?: ""
+        val vibStr = if (isVibrating == true) "📳 Vib:ACTIVE" else null
+        val ctrlStr = controlComparison?.takeIf { it.isNotBlank() }
         val netStr = if (netOn != null || netType != null) {
             val nt = netType?.uppercase() ?: ""
             when {
-                netOn == false || nt == "OFF" -> " | 📵 Net: OFF"
-                nt == "WIFI" -> " | 📶 Net: WiFi"
-                nt == "CELL" -> " | 📱 Net: Mobile"
-                nt == "ETH" -> " | 🌐 Net: Ethernet"
-                nt == "VPN" -> " | 🔒 Net: VPN"
-                else -> " | 🌐 Net: ON"
+                netOn == false || nt == "OFF" -> "📵 Net: OFF"
+                nt == "WIFI" -> "📶 Net: WiFi"
+                nt == "CELL" -> "📱 Net: Mobile"
+                nt == "ETH" -> "🌐 Net: Ethernet"
+                nt == "VPN" -> "🔒 Net: VPN"
+                else -> "🌐 Net: ON"
             }
         } else {
-            ""
+            null
         }
-        val ctrlStr = controlComparison?.takeIf { it.isNotBlank() }?.let { " | $it" } ?: ""
+        val storeStr = storageMb?.let { "💾 ${it}MB" }
+        val tempStr = batteryTemp?.let { "🌡️ ${it.toInt()}°C" }
 
-        return "$time | $bat | $scr | $postureMot | $call | $rt | $dndStr$vibStr$tempStr$storeStr$netStr$ctrlStr"
+        val parts = mutableListOf(time, scr)
+        ringerStr?.let { parts.add(it) }
+        parts.add(dndStr)
+        vibStr?.let { parts.add(it) }
+        ctrlStr?.let { parts.add(it) }
+        parts.add(bat)
+        parts.add(call)
+        parts.add(rt)
+        parts.add(postureMot)
+        netStr?.let { parts.add(it) }
+        storeStr?.let { parts.add(it) }
+        tempStr?.let { parts.add(it) }
+
+        return parts.joinToString(" | ")
     }
 }

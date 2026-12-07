@@ -101,6 +101,11 @@ class ConnectionMonitor(
             onLog("State: $old → $newState")
             handler.post { onStateChange(newState) }
         }
+        if (newState == ConnectionState.CONNECTED || newState == ConnectionState.STOPPED) {
+            cancelHeartbeat()
+        } else if (isMonitoring && hasNetwork.get()) {
+            scheduleNextHealthCheck()
+        }
     }
 
     // ══════════════════════════════════════════════════════════════════════
@@ -115,10 +120,7 @@ class ConnectionMonitor(
         // Register network callback
         registerNetworkCallback()
 
-        // Start heartbeat loop
-        startHeartbeat()
-
-        // Initial check
+        // Initial check (schedules backoff health-check only if needed)
         checkNetworkNow()
     }
 
@@ -130,8 +132,7 @@ class ConnectionMonitor(
         unregisterNetworkCallback()
 
         // Stop heartbeat
-        heartbeatRunnable?.let { handler.removeCallbacks(it) }
-        heartbeatRunnable = null
+        cancelHeartbeat()
     }
 
     // ══════════════════════════════════════════════════════════════════════
@@ -281,32 +282,39 @@ class ConnectionMonitor(
     }
 
     // ══════════════════════════════════════════════════════════════════════
-    // HEARTBEAT
+    // HEARTBEAT (On-demand only when online & not yet connected)
     // ══════════════════════════════════════════════════════════════════════
 
-    private fun startHeartbeat() {
-        heartbeatRunnable = object : Runnable {
-            override fun run() {
-                if (!isMonitoring) return
-                // Only send HTTP health ping when device actually has network and is disconnected/waiting
-                if (hasNetwork.get() && currentState.get() != ConnectionState.CONNECTED) {
-                    heartbeatExecutor.execute {
-                        checkServer()
-                    }
+    private fun cancelHeartbeat() {
+        heartbeatRunnable?.let { handler.removeCallbacks(it) }
+        heartbeatRunnable = null
+    }
+
+    private fun scheduleNextHealthCheck() {
+        if (!isMonitoring || !hasNetwork.get() || currentState.get() == ConnectionState.CONNECTED) {
+            cancelHeartbeat()
+            return
+        }
+        cancelHeartbeat()
+        val nextDelay = TelemetrySyncPolicy.computeBackoffDelayMs(
+            attempt = consecutiveHealthFailures + 1,
+            baseMs = HEARTBEAT_INTERVAL_MS,
+            maxMs = MAX_HEARTBEAT_BACKOFF_MS
+        )
+        val runnable = Runnable {
+            heartbeatRunnable = null
+            if (!isMonitoring || !hasNetwork.get() || currentState.get() == ConnectionState.CONNECTED) {
+                return@Runnable
+            }
+            heartbeatExecutor.execute {
+                val ok = checkServer()
+                if (!ok && isMonitoring && hasNetwork.get() && currentState.get() != ConnectionState.CONNECTED) {
+                    handler.post { scheduleNextHealthCheck() }
                 }
-                val nextDelay = if (!hasNetwork.get() || currentState.get() == ConnectionState.CONNECTED) {
-                    HEARTBEAT_INTERVAL_MS
-                } else {
-                    TelemetrySyncPolicy.computeBackoffDelayMs(
-                        attempt = consecutiveHealthFailures + 1,
-                        baseMs = HEARTBEAT_INTERVAL_MS,
-                        maxMs = MAX_HEARTBEAT_BACKOFF_MS
-                    )
-                }
-                handler.postDelayed(this, nextDelay)
             }
         }
-        handler.postDelayed(heartbeatRunnable!!, HEARTBEAT_INTERVAL_MS)
+        heartbeatRunnable = runnable
+        handler.postDelayed(runnable, nextDelay)
     }
 
     // ══════════════════════════════════════════════════════════════════════

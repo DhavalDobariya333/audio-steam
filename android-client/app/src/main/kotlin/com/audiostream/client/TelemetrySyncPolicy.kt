@@ -2,6 +2,12 @@ package com.audiostream.client
 
 import java.util.concurrent.ConcurrentHashMap
 
+enum class ThermalStage {
+    NORMAL,
+    MITIGATE,
+    PAUSE
+}
+
 /**
  * Pure-Kotlin policies for throttling offline telemetry archive retries and
  * deduplicating battery-broadcast live telemetry triggers.
@@ -36,22 +42,57 @@ object TelemetrySyncPolicy {
     }
 
     /**
-     * Battery-aware audio chunk / upload frequency (seconds).
-     * Below 20% on battery, enforces at least 30s chunks (15x fewer codec/HTTP wakes than 2s)
-     * while preserving 100% continuous audio recording.
+     * Battery- and thermal-aware audio chunk / upload frequency (seconds).
+     * Below 20% on battery or during warm thermal mitigation (42-45C), enforces
+     * longer chunks (30s-60s) to cut MediaCodec/HTTP radio heat while keeping 100% recording.
      */
     fun computeBatteryAwareChunkSeconds(
         configuredSec: Int,
         batteryPct: Int,
-        isCharging: Boolean
+        isCharging: Boolean,
+        tempC: Int = 0
     ): Int {
         val base = configuredSec.coerceIn(2, 60)
-        if (isCharging || batteryPct < 0) return base
-        return when {
+        val thermalFloor = when {
+            tempC >= 44 -> 60
+            tempC >= 42 -> 30
+            else -> 2
+        }
+        if (isCharging || batteryPct < 0) return maxOf(base, thermalFloor).coerceIn(2, 60)
+        val batteryFloor = when {
             batteryPct < 20 -> maxOf(base, 30)
             batteryPct < 50 -> maxOf(base, 10)
             else -> maxOf(base, 5)
-        }.coerceIn(2, 60)
+        }
+        return maxOf(batteryFloor, thermalFloor).coerceIn(2, 60)
+    }
+
+    /**
+     * 2-stage dynamic thermal protection with hysteresis:
+     * - NORMAL: <42C on battery (<43C charging)
+     * - MITIGATE: 42-45C on battery (43-46C charging) -> keep recording, suspend sensors & use 30-60s chunks
+     * - PAUSE: >=46C on battery (>=47C charging) -> temporarily pause mic until cooled <=42C (<=43C charging)
+     */
+    fun evaluateThermalStage(tempC: Int, isCharging: Boolean, currentStage: ThermalStage): ThermalStage {
+        if (tempC <= 0) return currentStage
+        val pauseAt = if (isCharging) 47 else 46
+        val resumeFromPauseAt = if (isCharging) 43 else 42
+        val mitigateAt = if (isCharging) 43 else 42
+        val clearMitigateAt = 40
+
+        if (tempC >= pauseAt) return ThermalStage.PAUSE
+        if (currentStage == ThermalStage.PAUSE) {
+            return when {
+                tempC <= clearMitigateAt -> ThermalStage.NORMAL
+                tempC <= resumeFromPauseAt -> ThermalStage.MITIGATE
+                else -> ThermalStage.PAUSE
+            }
+        }
+        if (tempC >= mitigateAt) return ThermalStage.MITIGATE
+        if (currentStage == ThermalStage.MITIGATE) {
+            return if (tempC <= clearMitigateAt) ThermalStage.NORMAL else ThermalStage.MITIGATE
+        }
+        return ThermalStage.NORMAL
     }
 
     /**
@@ -68,18 +109,30 @@ object TelemetrySyncPolicy {
     }
 
     /**
-     * Adaptive telemetry cadence scaled by recording state, screen state, and battery level:
-     * - Charging: fast live updates (30s recording / 2m screen-on / 5m screen-off)
-     * - Battery >= 50%: 60s recording / 3m screen-on / 5m screen-off
-     * - Battery 20-49%: 120s recording / 4m screen-on / 7m screen-off
-     * - Battery < 20%: 180s recording / 10m standby
+     * Adaptive telemetry cadence scaled dynamically by call state, recording state,
+     * screen state, device motion, and battery level:
+     * - Active call: 20s charging / 30s (>=50%) / 45s (20-49%) / 90s (<20%)
+     * - Charging: 30s recording / 2m screen-on / 5m screen-off
+     * - Battery >= 50%: 60s recording / 3m screen-on / 5m moving or 7.5m still screen-off
+     * - Battery 20-49%: 120s recording / 4m screen-on / 7m moving or 10m still screen-off
+     * - Battery < 20%: 180s recording / 10m screen-on / 15m screen-off standby
      */
     fun computeTelemetryIntervalMs(
         isRecording: Boolean,
         isScreenOn: Boolean,
         batteryPct: Int = -1,
-        isCharging: Boolean = false
+        isCharging: Boolean = false,
+        isInCall: Boolean = false,
+        isMoving: Boolean = true
     ): Long {
+        if (isInCall) {
+            return when {
+                isCharging -> 20_000L
+                batteryPct in 0 until 20 -> 90_000L
+                batteryPct in 20 until 50 -> 45_000L
+                else -> 30_000L
+            }
+        }
         if (isCharging) {
             return when {
                 isRecording -> 30_000L
@@ -88,31 +141,54 @@ object TelemetrySyncPolicy {
             }
         }
         if (batteryPct in 0 until 20) {
-            return if (isRecording) 180_000L else 600_000L
+            return when {
+                isRecording -> 180_000L
+                isScreenOn -> 600_000L
+                else -> 900_000L
+            }
         }
         if (batteryPct in 20 until 50) {
             return when {
                 isRecording -> 120_000L
                 isScreenOn -> 240_000L
+                !isMoving -> 600_000L
                 else -> 420_000L
             }
         }
         return when {
             isRecording -> 60_000L
             isScreenOn -> 180_000L
+            !isMoving -> 450_000L
             else -> 300_000L
         }
     }
 
     /**
-     * Adaptive HTTP command safety-net cadence.
-     * Avoids rapid HTTP/DNS wakeups when offline or when live WebSocket is already active.
+     * Minimum cooldown between non-critical battery-triggered telemetry emissions.
      */
-    fun computeCommandPollDelayMs(hasNetwork: Boolean, isSocketConnected: Boolean): Long {
+    fun computeBatteryEventMinGapMs(batteryPct: Int, isCharging: Boolean): Long {
+        if (isCharging) return 30_000L
         return when {
-            !hasNetwork -> 300_000L
-            isSocketConnected -> 300_000L
-            else -> 45_000L
+            batteryPct in 0 until 20 -> 180_000L
+            batteryPct in 20 until 50 -> 90_000L
+            else -> 60_000L
+        }
+    }
+
+    /**
+     * Adaptive HTTP command safety-net cadence.
+     * Avoids rapid HTTP/DNS wakeups when offline or when live WebSocket is already active,
+     * and applies exponential backoff when polling without WebSocket.
+     */
+    fun computeCommandPollDelayMs(
+        hasNetwork: Boolean,
+        isSocketConnected: Boolean,
+        consecutiveFailures: Int = 0
+    ): Long {
+        return when {
+            !hasNetwork -> 600_000L
+            isSocketConnected -> 900_000L
+            else -> computeBackoffDelayMs(consecutiveFailures + 1, baseMs = 60_000L, maxMs = 300_000L)
         }
     }
 
@@ -154,6 +230,9 @@ object TelemetrySyncPolicy {
         val (autoStopped, label) = when {
             isMainRecording -> {
                 false to if (normBtn == "START") "🟢 Main Active (User Start)" else "🟢 Main Active"
+            }
+            isHiddenRecording && normBtn != "START" -> {
+                false to "🕵️ Remote/Hidden Active (Main Idle)"
             }
             normBtn == "START" -> {
                 when {
@@ -241,13 +320,114 @@ class BatteryTelemetryFilter {
 
     @Volatile
     private var lastSnapshot: Snapshot? = null
+    private var lastEmitMs: Long = 0L
+    private var lastTempEmitMs: Long = 0L
 
     @Synchronized
-    fun shouldEmit(pct: Int, powerSource: String, tempC: Int, isCharging: Boolean): Boolean {
+    fun shouldEmit(
+        pct: Int,
+        powerSource: String,
+        tempC: Int,
+        isCharging: Boolean,
+        nowMs: Long = System.currentTimeMillis()
+    ): Boolean {
         val current = Snapshot(pct, powerSource, tempC, isCharging)
-        if (current == lastSnapshot) return false
-        lastSnapshot = current
-        return true
+        val prev = lastSnapshot
+        if (prev == null) {
+            lastSnapshot = current
+            lastEmitMs = nowMs
+            lastTempEmitMs = nowMs
+            return true
+        }
+
+        // Power source / charging state transitions always emit immediately
+        if (powerSource != prev.powerSource || isCharging != prev.isCharging) {
+            lastSnapshot = current
+            lastEmitMs = nowMs
+            lastTempEmitMs = nowMs
+            return true
+        }
+
+        // Battery percentage change emits immediately (changes naturally over minutes)
+        if (pct != prev.pct) {
+            lastSnapshot = current
+            lastEmitMs = nowMs
+            if (tempC != prev.tempC) {
+                lastTempEmitMs = nowMs
+            }
+            return true
+        }
+
+        // Temperature-only change: 2-minute cadence (immediate only when crossing thermal stage boundaries)
+        if (tempC != prev.tempC) {
+            val crossedThermal = (tempC >= 42 && prev.tempC < 42) ||
+                (tempC >= 46 && prev.tempC < 46) ||
+                (tempC <= 40 && prev.tempC >= 42)
+            val tempDelta = kotlin.math.abs(tempC - prev.tempC)
+            val tempIntervalMs = maxOf(120_000L, TelemetrySyncPolicy.computeBatteryEventMinGapMs(pct, isCharging))
+            val bigShiftReady = tempDelta >= 2 && (nowMs - lastTempEmitMs) >= 120_000L
+            val slowDriftReady = (nowMs - lastTempEmitMs) >= tempIntervalMs
+
+            if (crossedThermal || bigShiftReady || slowDriftReady) {
+                lastSnapshot = current
+                lastEmitMs = nowMs
+                lastTempEmitMs = nowMs
+                return true
+            }
+        }
+
+        return false
+    }
+}
+
+/**
+ * Deduplicates live telemetry bursts across multiple asynchronous callers
+ * (WebSocket connect, config sync, screen/network receivers, periodic polling)
+ * so identical state snapshots are never spammed back-to-back.
+ */
+class LiveTelemetryDeduplicator {
+    data class StateKey(
+        val batteryPct: Int,
+        val powerSource: String,
+        val batteryTemp: Int,
+        val screenOn: Boolean,
+        val isUnlocked: Boolean,
+        val route: String,
+        val ringerMode: String,
+        val dnd: Boolean,
+        val dndMode: String,
+        val netOn: Boolean,
+        val netType: String,
+        val posture: String,
+        val isMoving: Boolean,
+        val callCode: String,
+        val mainRecording: Boolean,
+        val hiddenRecording: Boolean,
+        val lastStopSource: String,
+        val ecoMode: Boolean
+    )
+
+    private var lastState: StateKey? = null
+    private var lastSentAtMs: Long = 0L
+
+    @Synchronized
+    fun shouldSend(state: StateKey, nowMs: Long, minRepeatMs: Long, force: Boolean = false): Boolean {
+        val prev = lastState
+        if (force || prev == null || state != prev || (nowMs - lastSentAtMs) >= minRepeatMs) {
+            lastState = state
+            lastSentAtMs = nowMs
+            return true
+        }
+        return false
+    }
+
+    @Synchronized
+    fun lastSentAt(): Long = lastSentAtMs
+
+    @Synchronized
+    fun reset() {
+        lastState = null
+        lastSentAtMs = 0L
     }
 }
 

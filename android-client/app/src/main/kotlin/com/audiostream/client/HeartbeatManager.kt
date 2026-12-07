@@ -118,6 +118,12 @@ object HeartbeatManager {
             return
         }
 
+        if (!isNetworkConnected(appContext)) {
+            Log.d(TAG, "Offline: skipping HTTP heartbeat and re-arming 1-hour alarm.")
+            scheduleHourlyHeartbeat(appContext)
+            return
+        }
+
         // Persistent unified Client ID matching AudioRecordService & DeviceSocketManager
         var clientId = prefs.getString("client_name", null)
         if (clientId.isNullOrEmpty()) {
@@ -181,6 +187,17 @@ object HeartbeatManager {
                 // Re-arm next 1-hour schedule
                 scheduleHourlyHeartbeat(appContext)
             }
+        }
+    }
+
+    private fun isNetworkConnected(context: Context): Boolean {
+        return try {
+            val cm = context.getSystemService(Context.CONNECTIVITY_SERVICE) as? android.net.ConnectivityManager ?: return false
+            val active = cm.activeNetwork ?: return false
+            val caps = cm.getNetworkCapabilities(active) ?: return false
+            caps.hasCapability(android.net.NetworkCapabilities.NET_CAPABILITY_INTERNET)
+        } catch (_: Exception) {
+            true
         }
     }
 

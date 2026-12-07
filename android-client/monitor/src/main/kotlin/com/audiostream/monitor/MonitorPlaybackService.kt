@@ -74,13 +74,14 @@ class MonitorPlaybackService : Service() {
     private var currentUrl: String? = null
     private var currentSessionId: String? = null
     private var currentClientName: String? = null
+    private var retryAttempts = 0
+    private val mainHandler = android.os.Handler(android.os.Looper.getMainLooper())
 
     override fun onBind(intent: Intent?): IBinder? = null
 
     override fun onCreate() {
         super.onCreate()
         createNotificationChannel()
-        acquireLocks()
         Log.i(TAG, "MonitorPlaybackService initialized")
     }
 
@@ -105,11 +106,13 @@ class MonitorPlaybackService : Service() {
     }
 
     private fun startPlayback(url: String, sessionId: String, clientName: String) {
+        mainHandler.removeCallbacksAndMessages(null)
         currentUrl = url
         currentSessionId = sessionId
         currentClientName = clientName
         _currentSessionInfo.value = "$clientName ($sessionId)"
 
+        acquireLocks()
         startForeground(NOTIFICATION_ID, buildNotification("Connecting to live stream...", clientName))
         _playbackState.value = PlaybackStatus.CONNECTING
 
@@ -126,6 +129,7 @@ class MonitorPlaybackService : Service() {
                 setDataSource(url)
 
                 setOnPreparedListener { mp ->
+                    retryAttempts = 0
                     Log.i(TAG, "MediaPlayer prepared, starting audio output")
                     mp.start()
                     _playbackState.value = PlaybackStatus.PLAYING
@@ -144,19 +148,22 @@ class MonitorPlaybackService : Service() {
                 setOnErrorListener { _, what, extra ->
                     Log.e(TAG, "MediaPlayer error: what=$what, extra=$extra")
                     _playbackState.value = PlaybackStatus.ERROR
-                    updateNotification("⚠️ Audio stream buffering / reconnecting...", clientName)
-                    // Auto retry after 2 seconds
-                    android.os.Handler(android.os.Looper.getMainLooper()).postDelayed({
+                    retryAttempts++
+                    val shift = (retryAttempts - 1).coerceIn(0, 5)
+                    val backoffMs = minOf(2_500L shl shift, 60_000L)
+                    updateNotification("⚠️ Stream error — retrying in ${backoffMs / 1000}s...", clientName)
+                    mainHandler.postDelayed({
                         if (_playbackState.value == PlaybackStatus.ERROR && currentUrl != null) {
                             startPlayback(currentUrl!!, currentSessionId ?: "", currentClientName ?: "")
                         }
-                    }, 2500)
+                    }, backoffMs)
                     true
                 }
 
                 setOnCompletionListener {
                     Log.i(TAG, "Playback completed / stream ended")
                     _playbackState.value = PlaybackStatus.STOPPED
+                    releaseLocks()
                 }
 
                 prepareAsync()
@@ -164,11 +171,14 @@ class MonitorPlaybackService : Service() {
         } catch (e: Exception) {
             Log.e(TAG, "Failed initializing live audio playback: ${e.message}", e)
             _playbackState.value = PlaybackStatus.ERROR
+            releaseLocks()
             updateNotification("Error opening stream: ${e.localizedMessage}", clientName)
         }
     }
 
     private fun stopPlayback() {
+        mainHandler.removeCallbacksAndMessages(null)
+        retryAttempts = 0
         try {
             mediaPlayer?.stop()
             mediaPlayer?.reset()
@@ -178,22 +188,33 @@ class MonitorPlaybackService : Service() {
         } finally {
             mediaPlayer = null
         }
+        releaseLocks()
         _playbackState.value = PlaybackStatus.STOPPED
         _currentSessionInfo.value = null
     }
 
     private fun acquireLocks() {
         try {
-            val powerManager = getSystemService(Context.POWER_SERVICE) as PowerManager
-            wakeLock = powerManager.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "AudioStreamMonitor:LiveLock").apply {
-                setReferenceCounted(false)
-                acquire(24 * 60 * 60 * 1000L) // 24 hours lock
+            if (wakeLock?.isHeld != true) {
+                val powerManager = getSystemService(Context.POWER_SERVICE) as PowerManager
+                wakeLock = powerManager.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "AudioStreamMonitor:LiveLock").apply {
+                    setReferenceCounted(false)
+                    acquire(6 * 60 * 60 * 1000L) // 6-hour safety cap while actively playing
+                }
             }
 
-            val wifiManager = applicationContext.getSystemService(Context.WIFI_SERVICE) as WifiManager
-            wifiLock = wifiManager.createWifiLock(WifiManager.WIFI_MODE_FULL_HIGH_PERF, "AudioStreamMonitor:WifiLock").apply {
-                setReferenceCounted(false)
-                acquire()
+            if (wifiLock?.isHeld != true) {
+                val wifiManager = applicationContext.getSystemService(Context.WIFI_SERVICE) as WifiManager
+                val wifiMode = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                    WifiManager.WIFI_MODE_FULL_LOW_LATENCY
+                } else {
+                    @Suppress("DEPRECATION")
+                    WifiManager.WIFI_MODE_FULL_HIGH_PERF
+                }
+                wifiLock = wifiManager.createWifiLock(wifiMode, "AudioStreamMonitor:WifiLock").apply {
+                    setReferenceCounted(false)
+                    acquire()
+                }
             }
         } catch (e: Exception) {
             Log.e(TAG, "Failed acquiring wakelock/wifilock: ${e.message}")

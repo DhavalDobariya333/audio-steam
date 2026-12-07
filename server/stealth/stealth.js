@@ -2818,7 +2818,7 @@ function createLiveLogRow(entry) {
         : (tagColor === '#fbbf24' ? '#fde68a' : (category === 'telemetry' ? '#e9d5ff' : '#c9c9d9'));
 
     row.innerHTML =
-        `<span style="color:#565672;">${liveLogEscapeHtml(time)}</span>` +
+        `<span style="color:${msgColor};">${liveLogEscapeHtml(time)}</span>` +
         `<span style="color:${tagColor}; font-weight:700;"> [${liveLogEscapeHtml(entry.tag)}]</span>` +
         `<span style="color:${msgColor};"> ${liveLogEscapeHtml(entry.message)}</span>`;
     return row;
