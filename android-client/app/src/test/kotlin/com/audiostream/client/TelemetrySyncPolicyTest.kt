@@ -150,11 +150,12 @@ object TelemetrySyncPolicyTest {
         check(TelemetrySyncPolicy.computeBatteryEventMinGapMs(batteryPct = 15, isCharging = false) == 180_000L, "low battery event gap 180s")
 
         check(TelemetrySyncPolicy.computeBatteryAwareChunkSeconds(2, batteryPct = 80, isCharging = true) == 2, "charging keeps configured 2s chunk")
-        check(TelemetrySyncPolicy.computeBatteryAwareChunkSeconds(2, batteryPct = 80, isCharging = false) == 5, "battery >=50% bumps 2s -> 5s")
-        check(TelemetrySyncPolicy.computeBatteryAwareChunkSeconds(2, batteryPct = 35, isCharging = false) == 10, "battery 20-49% bumps 2s -> 10s")
-        check(TelemetrySyncPolicy.computeBatteryAwareChunkSeconds(2, batteryPct = 19, isCharging = false) == 30, "battery <20% sets 30s chunk frequency")
-        check(TelemetrySyncPolicy.computeBatteryAwareChunkSeconds(10, batteryPct = 10, isCharging = false) == 30, "battery <20% upgrades 10s -> 30s")
-        check(TelemetrySyncPolicy.computeBatteryAwareChunkSeconds(45, batteryPct = 10, isCharging = false) == 45, "battery <20% preserves even slower 45s config")
+        check(TelemetrySyncPolicy.computeBatteryAwareChunkSeconds(2, batteryPct = 80, isCharging = false) == 2, "battery >=50% respects configured 2s chunk")
+        check(TelemetrySyncPolicy.computeBatteryAwareChunkSeconds(2, batteryPct = 35, isCharging = false) == 2, "battery 15-49% respects configured 2s chunk")
+        check(TelemetrySyncPolicy.computeBatteryAwareChunkSeconds(30, batteryPct = 80, isCharging = false) == 30, "battery >=50% respects configured 30s chunk")
+        check(TelemetrySyncPolicy.computeBatteryAwareChunkSeconds(2, batteryPct = 14, isCharging = false) == 30, "critical battery <15% sets 30s chunk frequency")
+        check(TelemetrySyncPolicy.computeBatteryAwareChunkSeconds(10, batteryPct = 10, isCharging = false) == 30, "critical battery <15% upgrades 10s -> 30s")
+        check(TelemetrySyncPolicy.computeBatteryAwareChunkSeconds(45, batteryPct = 10, isCharging = false) == 45, "critical battery <15% preserves even slower 45s config")
 
         check(TelemetrySyncPolicy.shouldAutoEnableEco(19, isCharging = false, currentAutoEco = false), "auto-Eco enables below 20% on battery")
         check(TelemetrySyncPolicy.shouldAutoEnableEco(22, isCharging = false, currentAutoEco = true), "auto-Eco holds in 20-24% hysteresis band")
@@ -277,6 +278,13 @@ object TelemetrySyncPolicyTest {
             ),
             "SecurityException during AudioRecord init is non-recoverable"
         )
+
+        // 11. Dead-mic digital zero PCM detection
+        val zeros = ByteArray(1024)
+        check(TelemetrySyncPolicy.isAllZeroPcm16(zeros, zeros.size), "pure 0x00 PCM buffer detected as all-zero")
+        val nonZero = ByteArray(1024).apply { this[512] = 1 }
+        check(!TelemetrySyncPolicy.isAllZeroPcm16(nonZero, nonZero.size), "buffer with ambient sample is not all-zero")
+        check(!TelemetrySyncPolicy.isAllZeroPcm16(zeros, 0), "empty read is not treated as all-zero")
 
         println("Results: $passed PASSED, $failed FAILED")
         if (failed > 0) System.exit(1)

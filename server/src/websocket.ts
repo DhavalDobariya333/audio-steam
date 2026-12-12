@@ -288,56 +288,109 @@ function handleDeviceMessage(meta: DeviceSocketMeta, msg: any) {
 
                 const summaryParts: string[] = [];
 
-                // 1. First: Screen ON/OFF, Silent/Ringer, DND, Vibrator, Auto-Stop
+                // 1. Simple Recording ON/OFF at the very start (Green = Stealth, Yellow = Main only, Red = OFF)
+                const hasHiddenRec = msg.hidden_recording !== undefined;
+                const hasMainRec = msg.main_recording !== undefined;
+                if (hasHiddenRec || hasMainRec) {
+                    const isAnyRec = hiddenRecording || mainRecording;
+                    summaryParts.push(isAnyRec ? '● REC ON' : '● REC OFF');
+                }
+
+                // 2. Screen ON/OFF (White dot = Unlocked, Light blue = Locked, Dark = OFF)
                 if (screenOn === true || screenOn === 1) {
-                    summaryParts.push(isUnlocked ? '📱 Screen ON (Unlocked)' : '📱 Screen ON (Locked)');
+                    summaryParts.push(isUnlocked ? '⚪ ON (Unlocked)' : '🔵 ON (Locked)');
                 } else if (screenOn === false || screenOn === 0) {
                     summaryParts.push('🌑 Screen OFF');
                 }
+
+                // 3. Calls & active foreground app details
+                if (callCode && callCode !== 'AIDLE' && callCode !== 'AMIC') {
+                    summaryParts.push(`📞 ${callApp || callCode}`);
+                } else {
+                    summaryParts.push('📞 Idle');
+                }
+                if (callPkg && (screenOn === true || screenOn === 1)) {
+                    summaryParts.push(`📱 ${callPkg}`);
+                }
+
+                // 4. Speaker / Audio output route
+                if (route === 'JCK') summaryParts.push('🎧 Jack');
+                else if (route === 'BLU') summaryParts.push('🦷 BT');
+                else if (route === 'SPK') summaryParts.push('🔊 Speaker');
+                else if (route) summaryParts.push(`🔊 ${route}`);
+
+                // 6. DND & Ringer
+                summaryParts.push(dnd ? `🔕 DND:${dndMode || 'ON'}` : 'DND:OFF');
                 if (ringerMode === 'RS') summaryParts.push('🔇 Silent');
                 else if (ringerMode === 'RV') summaryParts.push('📳 Vibrate');
-                if (dnd) summaryParts.push(`🔕 DND (${dndMode})`);
-                if (isVibrating) summaryParts.push('📳 Vibrating');
-                if (controlComparison) summaryParts.push(controlComparison);
+                else if (ringerMode) summaryParts.push('🔔 Normal');
+                if (isVibrating) summaryParts.push('📳 Vib');
 
-                // 2. All other live telemetry
-                summaryParts.push(`🔋 ${battery}%`);
-                if (powerSource === 'CUSB') summaryParts.push('💻 PC (USB)');
-                else if (powerSource === 'CAC') summaryParts.push('⚡ Wall AC');
-                else if (powerSource === 'CWIR') summaryParts.push('🛜 Wireless');
-                if (callCode && callCode !== 'AIDLE') summaryParts.push(`📞 ${callApp || 'Call'} (${callCode})`);
-                if (callPkg && (screenOn === true || screenOn === 1)) summaryParts.push(`📱 Using: ${callPkg}`);
-                if (isSpeech) summaryParts.push(`🗣️ Speech (${audioDb || 0}dB)`);
-                if (route === 'JCK') summaryParts.push('🎧 Jack');
-                else if (route === 'BLU') summaryParts.push('🦷 Bluetooth');
-                else if (route === 'SPK') summaryParts.push('🔊 Speaker');
-                summaryParts.push(isMoving ? '🏃 Moving' : '🪑 Still');
+                // 7. Battery & charging source
+                const chargeTag = powerSource === 'CUSB'
+                    ? ' (USB)'
+                    : (powerSource === 'CAC' ? ' (AC)' : (powerSource === 'CWIR' ? ' (WIR)' : ''));
+                summaryParts.push(`🔋 ${battery}%${chargeTag}`);
+
+                // 7. Temperature
+                if (batteryTemp) {
+                    summaryParts.push(`🌡️ ${batteryTemp}°C`);
+                }
+
+                // 8. Voice / Mic activity in the middle (only when speech or external mic is active)
+                const dbSuffix = (audioDb !== undefined && audioDb !== '') ? `${audioDb}dB` : '';
+                const nsSuffix = noiseSuppression ? ', NS' : '';
+                if (callCode === 'AMIC') {
+                    summaryParts.push(`🎙️ Busy${dbSuffix ? ` (${dbSuffix}${nsSuffix})` : ''}`);
+                } else if (isSpeech) {
+                    summaryParts.push(`🗣️ Voice (${dbSuffix || '0dB'}${nsSuffix})`);
+                } else if (noiseSuppression) {
+                    summaryParts.push('🧹 NS');
+                }
+
+                // 9. Motion & Posture
+                summaryParts.push(isMoving ? '🏃 Move' : '🪑 Still');
                 if (posture === 'POCK') summaryParts.push('👖 Pocket');
                 else if (posture === 'DESK') summaryParts.push('🪵 Desk');
                 else if (posture === 'OPEN') summaryParts.push('✋ Hand');
-                if (netOn !== undefined || netType !== undefined) {
-                    if (netOn === false || netType === 'OFF') summaryParts.push('📵 Net: OFF');
-                    else if (netType === 'WIFI') summaryParts.push('📶 Net: WiFi');
-                    else if (netType === 'CELL') summaryParts.push('📱 Net: Mobile');
-                    else if (netType === 'ETH') summaryParts.push('🌐 Net: Ethernet');
-                    else if (netType === 'VPN') summaryParts.push('🔒 Net: VPN');
-                    else summaryParts.push('🌐 Net: ON');
-                }
-                if (ecoMode) summaryParts.push('⚡ Eco Mode (Sensors Off)');
-                if (noiseSuppression) summaryParts.push('🧹 Noise Smooth ON');
 
-                // 3. Last (2-minute cadence, or immediate when thermal >= 42C): Storage & Battery Temp
+                // 10. Network
+                if (netOn !== undefined || netType !== undefined) {
+                    if (netOn === false || netType === 'OFF') summaryParts.push('📵 Net:OFF');
+                    else if (netType === 'WIFI') summaryParts.push('📶 WiFi');
+                    else if (netType === 'CELL') summaryParts.push('📱 Mobile');
+                    else if (netType === 'ETH') summaryParts.push('🌐 ETH');
+                    else if (netType === 'VPN') summaryParts.push('🔒 VPN');
+                    else summaryParts.push('🌐 Net:ON');
+                }
+
+                // 11. Storage & Eco Mode
+                if (storageMb !== '' && storageMb !== undefined && storageMb !== null) {
+                    summaryParts.push(`💾 ${storageMb}MB`);
+                }
+                if (ecoMode) summaryParts.push('⚡ Eco');
+
+                // 12. Stealth / Main status & Error / stop audit details LAST
+                if (hasHiddenRec || hasMainRec) {
+                    const recDetails: string[] = [];
+                    if (hasHiddenRec) recDetails.push(`Stealth:${hiddenRecording ? 'ON' : 'OFF'}`);
+                    if (hasMainRec) recDetails.push(`Main:${mainRecording ? 'ON' : 'OFF'}`);
+                    summaryParts.push(recDetails.join(' '));
+                }
+                if (autoStopped) {
+                    summaryParts.push(`Err:${lastStopReason || 'AutoStop'}`);
+                } else if (lastStopReason && lastStopSource && lastStopSource !== 'USER_CLICK') {
+                    summaryParts.push(`Err:${lastStopReason}`);
+                } else if (controlComparison) {
+                    summaryParts.push(controlComparison);
+                }
+
+                // Keep tracking thermal / slow cadence timestamp for diagnostics
                 const nowLogMs = Date.now();
                 const lastSlowAt = lastSlowMetricsLogAt.get(clientId) || 0;
                 const thermalHot = typeof batteryTemp === 'number' && batteryTemp >= 42;
                 if (thermalHot || (nowLogMs - lastSlowAt) >= SLOW_METRICS_LOG_INTERVAL_MS) {
                     lastSlowMetricsLogAt.set(clientId, nowLogMs);
-                    if (storageMb !== '' && storageMb !== undefined && storageMb !== null) {
-                        summaryParts.push(`💾 ${storageMb}MB free`);
-                    }
-                    if (batteryTemp) {
-                        summaryParts.push(`🌡️ ${batteryTemp}°C`);
-                    }
                 }
 
                 const telemetrySummary = summaryParts.join(' | ');

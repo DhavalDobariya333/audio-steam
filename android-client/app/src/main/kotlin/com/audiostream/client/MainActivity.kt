@@ -87,6 +87,7 @@ class MainActivity : AppCompatActivity() {
                     val storage = intent.getStringExtra(AudioRecordService.EXTRA_STORAGE) ?: ""
 
                     updateStats(pending, retries, duration, connection, storage)
+                    isDummyRecording = AudioRecordService.isMainRecording
                     updateUIForServiceState()
                 }
                 AudioRecordService.ACTION_LOG -> {
@@ -308,7 +309,7 @@ class MainActivity : AppCompatActivity() {
         ContextCompat.startForegroundService(this, intent)
         isDummyRecording = true
         updateUIForServiceState()
-        appendLog("Starting local recording...")
+        appendLog("Starting local recording — Started Stealth Recording...")
     }
 
     private fun stopMainRecording() {
@@ -420,11 +421,11 @@ class MainActivity : AppCompatActivity() {
         if (isDebugOpen) {
             etServerUrl.isEnabled = !AudioRecordService.isRunning && !isStandby
 
-            if (isHidden) {
+            if (isHidden || (isDummyRecording && !isStandby && !AudioRecordService.isRunning)) {
                 btnStart.visibility = View.GONE
                 btnStandby.visibility = View.GONE
                 btnStop.visibility = View.VISIBLE
-                tvStatus.text = if (isMain) "● Recording (Dual: Main+Hidden)" else "● Recording (Hidden)"
+                tvStatus.text = if (isMain) "● Started Stealth Recording (Main ON)" else "● Started Stealth Recording"
                 tvStatus.setTextColor(Color.parseColor("#10b981"))
                 vStatusDot.setBackgroundColor(Color.parseColor("#10b981"))
             } else if (isStandby) {

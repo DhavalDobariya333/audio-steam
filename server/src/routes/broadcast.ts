@@ -1282,7 +1282,10 @@ router.get('/config', (req: Request, res: Response) => {
         const client_id = (req.query.client_id as string)
             || getConnectedDevices()[0]
             || db.getAllDeviceCommands()[0]?.client_id;
-        const config = (client_id ? db.getDeviceConfig(client_id) : null) || { chunk_duration_sec: 2 };
+        const config = (client_id ? db.getDeviceConfig(client_id) : null) || {
+            chunk_duration_sec: 2,
+            telemetry_interval_sec: 0,
+        };
         res.json({ status: 'success', client_id: client_id || null, config });
     } catch (err: any) {
         res.status(500).json({ status: 'error', message: err.message });

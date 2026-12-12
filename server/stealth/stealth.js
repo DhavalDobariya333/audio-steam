@@ -29,6 +29,9 @@ const state = {
     wsOpen: false,
     lastBgFetchAt: 0,
     lastTelemetryReceivedAt: 0,
+    telemetryPreviewRawText: '',
+    telemetryPreviewFilter: 'all',
+    telemetryPreviewQuery: '',
 };
 
 const ui = {
@@ -68,6 +71,11 @@ const ui = {
     telemetryNetBadge: document.getElementById('telemetry-net-badge'),
     telemetryRouteBadge: document.getElementById('telemetry-route-badge'),
     latencyBadge: document.getElementById('latency-badge'),
+    telemetryTargetChip: document.getElementById('telemetry-target-chip'),
+    telemetryBatteryBar: document.getElementById('telemetry-battery-bar'),
+    telemetryDbBar: document.getElementById('telemetry-db-bar'),
+    telemetryStorageBadge: document.getElementById('telemetry-storage-badge'),
+    telemetryHiddenBadge: document.getElementById('telemetry-hidden-badge'),
 
     // Channel Panner
     btnChanBoth: document.getElementById('btn-chan-both'),
@@ -368,7 +376,30 @@ function bindEvents() {
     if (ui.btnRemoteSwitchUrl) ui.btnRemoteSwitchUrl.addEventListener('click', sendRemoteSwitchUrl);
     if (ui.telemetryDeviceSelect) {
         ui.telemetryDeviceSelect.addEventListener('change', () => {
-            loadTelemetryFiles(state.currentSession?.session_id || null, ui.telemetryDeviceSelect.value);
+            const selectedCid = ui.telemetryDeviceSelect.value;
+            loadTelemetryFiles(state.currentSession?.session_id || null, selectedCid);
+            if (selectedCid) {
+                const cached = state.telemetryByClient[selectedCid] || state.deviceStatus.find(d => d.client_id === selectedCid)?.last_telemetry;
+                resetTelemetryHud(selectedCid);
+                if (cached) handleLiveTelemetryMessage(cached, { fromSnapshot: true });
+            }
+        });
+    }
+    const telPreviewSearch = document.getElementById('telemetry-preview-search');
+    if (telPreviewSearch) {
+        telPreviewSearch.addEventListener('input', () => {
+            state.telemetryPreviewQuery = (telPreviewSearch.value || '').trim().toLowerCase();
+            renderTelemetryArchivePreview();
+        });
+    }
+    const telPreviewFilters = document.getElementById('telemetry-preview-filters');
+    if (telPreviewFilters) {
+        telPreviewFilters.addEventListener('click', (e) => {
+            const btn = e.target.closest('.tel-filter-pill');
+            if (!btn) return;
+            state.telemetryPreviewFilter = btn.dataset.tfilter || 'all';
+            telPreviewFilters.querySelectorAll('.tel-filter-pill').forEach(b => b.classList.toggle('active', b === btn));
+            renderTelemetryArchivePreview();
         });
     }
     initStealthLatencyControls();
@@ -539,8 +570,14 @@ function initWebSocket() {
                     showToast(`⏰ Watchdog: ${act} for ${msg.clientId}`, 'info');
                     fetchAllData();
                 } else if (msg.type === 'config_updated' && msg.config) {
-                    if (msg.config.chunk_duration_sec) {
-                        updateStealthLatencyUI(msg.config.chunk_duration_sec);
+                    const activeTarget = ui.remoteClientSelect?.value;
+                    if (!activeTarget || !msg.client_id || msg.client_id === activeTarget) {
+                        if (msg.config.chunk_duration_sec) {
+                            updateStealthLatencyUI(msg.config.chunk_duration_sec);
+                        }
+                        if (msg.config.telemetry_interval_sec !== undefined) {
+                            updateStealthTelemetryFreqUI(msg.config.telemetry_interval_sec);
+                        }
                     }
                 } else if (msg.type === 'telemetry_file_uploaded') {
                     const who = msg.clientId || 'device';
@@ -602,8 +639,12 @@ async function fetchDeviceStatus() {
         const targetDev = activeTarget
             ? state.deviceStatus.find(d => d.client_id === activeTarget)
             : state.deviceStatus[0];
-        if (targetDev?.last_telemetry) {
+        if (targetDev?.last_telemetry && state.lastTelemetryReceivedAt === 0) {
+            handleLiveTelemetryMessage(targetDev.last_telemetry, { fromSnapshot: true });
+        } else if (targetDev?.last_telemetry) {
             applyMainControlTelemetry(targetDev.last_telemetry);
+        } else if (targetDev?.client_id) {
+            updateTelemetryTargetChip(targetDev.client_id);
         }
     } catch (e) {
         console.error('Device status fetch error:', e);
@@ -891,8 +932,9 @@ function selectTargetDevice(clientId) {
     loadTelemetryFiles(state.currentSession?.session_id || null, clientId);
 
     const tel = state.telemetryByClient[clientId] || state.deviceStatus.find(d => d.client_id === clientId)?.last_telemetry;
+    resetTelemetryHud(clientId);
     if (tel) {
-        handleLiveTelemetryMessage(tel);
+        handleLiveTelemetryMessage(tel, { fromSnapshot: true });
     }
 
     const liveSess = (state.sessions || []).find(s => s.client_name === clientId);
@@ -1399,16 +1441,10 @@ function parseTelemetryFromSegmentName(segUrl) {
     }
 
     // 4. Voice / Speech & Decibels
-    if ((vMatch || dbMatch) && ui.telemetryAudioBadge) {
+    if (vMatch || dbMatch) {
         const isVoice = vMatch ? vMatch[1] === '1' : false;
         const db = dbMatch ? parseInt(dbMatch[1], 10) : 0;
-        if (isVoice) {
-            ui.telemetryAudioBadge.textContent = `🗣️ Voice Active (${db}dB)`;
-            ui.telemetryAudioBadge.className = 'status-badge status-badge--green';
-        } else {
-            ui.telemetryAudioBadge.textContent = `🤫 Ambient (${db}dB)`;
-            ui.telemetryAudioBadge.className = 'status-badge';
-        }
+        updateAudioMeter(isVoice, db);
     }
 
     // 5. Active Call & Mic App
@@ -1539,20 +1575,164 @@ function applyMainControlTelemetry(msg) {
     }
 }
 
-function handleLiveTelemetryMessage(msg) {
-    state.lastTelemetryReceivedAt = Date.now();
+function updateTelemetryTargetChip(clientId) {
+    if (ui.telemetryTargetChip) {
+        ui.telemetryTargetChip.textContent = clientId ? `🎯 ${clientId}` : 'No Device';
+    }
+}
+
+function updateBatteryMeter(pct, temp) {
+    const hasPct = Number.isFinite(pct) && pct >= 0;
+    if (ui.telemetryBatteryBadge) {
+        ui.telemetryBatteryBadge.textContent = hasPct ? `🔋 Battery: ${pct}%` : '🔋 Battery: --%';
+        if (!hasPct) {
+            ui.telemetryBatteryBadge.className = 'status-badge';
+        } else if (pct < 20) {
+            ui.telemetryBatteryBadge.className = 'status-badge status-badge--red';
+        } else if (pct < 40) {
+            ui.telemetryBatteryBadge.className = 'status-badge status-badge--yellow';
+        } else {
+            ui.telemetryBatteryBadge.className = 'status-badge status-badge--green';
+        }
+    }
+    if (ui.telemetryBatteryBar) {
+        const clamped = hasPct ? Math.max(0, Math.min(100, pct)) : 0;
+        ui.telemetryBatteryBar.style.width = `${clamped}%`;
+        ui.telemetryBatteryBar.classList.toggle('is-low', hasPct && clamped < 20);
+        ui.telemetryBatteryBar.classList.toggle('is-mid', hasPct && clamped >= 20 && clamped < 50);
+    }
+    const powerCard = document.getElementById('hud-card-power');
+    if (powerCard) {
+        const isAlert = (hasPct && pct < 15) || (Number.isFinite(temp) && temp >= 40);
+        powerCard.classList.toggle('hud-vital-card--alert', isAlert);
+    }
+}
+
+function updateAudioMeter(isSpeech, db) {
+    const cleanDb = Number.isFinite(db) ? Math.max(0, db) : 0;
+    if (ui.telemetryAudioBadge) {
+        if (isSpeech) {
+            ui.telemetryAudioBadge.textContent = `🗣️ Voice (${cleanDb}dB)`;
+            ui.telemetryAudioBadge.className = 'status-badge status-badge--green';
+        } else {
+            ui.telemetryAudioBadge.textContent = `🤫 Ambient (${cleanDb}dB)`;
+            ui.telemetryAudioBadge.className = 'status-badge';
+        }
+    }
+    if (ui.telemetryDbBar) {
+        const pct = Math.min(100, Math.max(cleanDb > 0 ? 6 : 0, Math.round((cleanDb / 85) * 100)));
+        ui.telemetryDbBar.style.width = `${pct}%`;
+        ui.telemetryDbBar.classList.toggle('is-voice', Boolean(isSpeech));
+    }
+}
+
+function updateCallAndMicBadges(callCode, hiddenRec) {
+    const code = callCode || 'AIDLE';
+    if (ui.telemetryCallBadge) {
+        if (code !== 'AIDLE' && code !== 'AMIC') {
+            ui.telemetryCallBadge.textContent = '📞 State: IN CALL';
+            ui.telemetryCallBadge.className = 'status-badge status-badge--yellow';
+        } else {
+            ui.telemetryCallBadge.textContent = '📞 State: Idle';
+            ui.telemetryCallBadge.className = 'status-badge';
+        }
+    }
+    if (ui.telemetryMicBadge) {
+        if (code === 'AMIC') {
+            ui.telemetryMicBadge.textContent = '🎙️ Mic: External App';
+            ui.telemetryMicBadge.className = 'status-badge status-badge--orange';
+        } else if (code !== 'AIDLE') {
+            ui.telemetryMicBadge.textContent = '🎙️ Mic: Call Active';
+            ui.telemetryMicBadge.className = 'status-badge status-badge--cyan';
+        } else if (hiddenRec || state.isPlaying) {
+            ui.telemetryMicBadge.textContent = '🎙️ Mic: Streaming';
+            ui.telemetryMicBadge.className = 'status-badge status-badge--green';
+        } else {
+            ui.telemetryMicBadge.textContent = '🎙️ Mic: Clear';
+            ui.telemetryMicBadge.className = 'status-badge';
+        }
+    }
+}
+
+function resetTelemetryHud(clientId) {
+    updateTelemetryTargetChip(clientId || '');
+    if (ui.telemetryTimeBadge) ui.telemetryTimeBadge.textContent = '🕒 Time (IST): --';
+    updateBatteryMeter(NaN, NaN);
+    updateAudioMeter(false, 0);
+    updateCallAndMicBadges('AIDLE', false);
+    if (ui.telemetryTempBadge) { ui.telemetryTempBadge.textContent = '🌡️ Temp: --°C'; ui.telemetryTempBadge.className = 'status-badge'; }
+    if (ui.telemetryPowerBadge) { ui.telemetryPowerBadge.textContent = '🔌 Power: --'; ui.telemetryPowerBadge.className = 'status-badge'; }
+    if (ui.telemetryRouteBadge) { ui.telemetryRouteBadge.textContent = '🔊 Output: Unknown'; ui.telemetryRouteBadge.className = 'status-badge'; }
+    if (ui.telemetryScreenBadge) { ui.telemetryScreenBadge.textContent = '📱 Screen: --'; ui.telemetryScreenBadge.className = 'status-badge'; }
+    if (ui.telemetryPostureBadge) { ui.telemetryPostureBadge.textContent = '📱 Posture: --'; ui.telemetryPostureBadge.className = 'status-badge'; }
+    if (ui.telemetryMotionBadge) { ui.telemetryMotionBadge.textContent = '🏃 Motion: --'; ui.telemetryMotionBadge.className = 'status-badge'; }
+    if (ui.telemetryNetBadge) { ui.telemetryNetBadge.textContent = '🌐 Net: --'; ui.telemetryNetBadge.className = 'status-badge'; }
+    if (ui.telemetryStorageBadge) { ui.telemetryStorageBadge.textContent = '💾 Free: --'; ui.telemetryStorageBadge.className = 'status-badge'; }
+    if (ui.telemetryHiddenBadge) { ui.telemetryHiddenBadge.style.display = 'none'; }
+    if (ui.telemetryActiveAppBadge) { ui.telemetryActiveAppBadge.textContent = '📱 Using: --'; ui.telemetryActiveAppBadge.className = 'status-badge'; }
+    if (ui.telemetryCallAppBadge) { ui.telemetryCallAppBadge.textContent = '📞 Call: None'; ui.telemetryCallAppBadge.className = 'status-badge'; }
+    if (ui.telemetryRingerBadge) { ui.telemetryRingerBadge.textContent = '🔔 Ringer: --'; ui.telemetryRingerBadge.className = 'status-badge'; }
+    if (ui.telemetryDndBadge) { ui.telemetryDndBadge.textContent = '🔕 DND: --'; ui.telemetryDndBadge.className = 'status-badge'; }
+    if (ui.telemetryMainAppBadge) { ui.telemetryMainAppBadge.textContent = '📱 Main App: --'; ui.telemetryMainAppBadge.className = 'status-badge'; }
+    if (ui.telemetryLastBtnBadge) { ui.telemetryLastBtnBadge.textContent = '🎮 App Button: --'; ui.telemetryLastBtnBadge.className = 'status-badge'; }
+    if (ui.telemetryStopReasonBadge) { ui.telemetryStopReasonBadge.textContent = '🛑 Stop Check: --'; ui.telemetryStopReasonBadge.className = 'status-badge'; }
+    refreshTelemetryAgeAndDimming();
+}
+
+function handleLiveTelemetryMessage(msg, opts = {}) {
+    const fromSnapshot = Boolean(opts && opts.fromSnapshot);
+    if (!fromSnapshot) {
+        state.lastTelemetryReceivedAt = Date.now();
+    } else if (msg?.timestamp) {
+        const parsedTs = Date.parse(msg.timestamp);
+        if (Number.isFinite(parsedTs) && parsedTs > 0) {
+            state.lastTelemetryReceivedAt = parsedTs;
+        }
+    }
     if (msg?.clientId) {
         state.telemetryByClient[msg.clientId] = {
             ...(state.telemetryByClient[msg.clientId] || {}),
             ...msg,
         };
     }
+    const activeTarget = ui.remoteClientSelect?.value || ui.telemetryDeviceSelect?.value || state.currentSession?.client_name || '';
+    if (activeTarget && msg?.clientId && msg.clientId !== activeTarget) {
+        renderFleetMatrix();
+        return;
+    }
+    updateTelemetryTargetChip(msg?.clientId || activeTarget);
     applyMainControlTelemetry(msg);
     renderFleetMatrix();
     refreshTelemetryAgeAndDimming();
-    if (msg.battery !== undefined && ui.telemetryBatteryBadge) {
-        ui.telemetryBatteryBadge.textContent = `🔋 Battery: ${msg.battery}%`;
+    if (msg.battery !== undefined && msg.battery !== '') {
+        const pct = Number(msg.battery);
+        const tempVal = msg.batteryTemp !== undefined ? Number(msg.batteryTemp) : NaN;
+        updateBatteryMeter(pct, tempVal);
     }
+    if (msg.isSpeech !== undefined || msg.audioDb !== undefined) {
+        updateAudioMeter(Boolean(msg.isSpeech), Number(msg.audioDb || 0));
+    }
+    if (msg.storageMb !== undefined && msg.storageMb !== '' && ui.telemetryStorageBadge) {
+        const mb = Number(msg.storageMb);
+        if (Number.isFinite(mb) && mb >= 0) {
+            const label = mb >= 1024 ? `${(mb / 1024).toFixed(1)} GB` : `${Math.round(mb)} MB`;
+            ui.telemetryStorageBadge.textContent = `💾 Free: ${label}`;
+            ui.telemetryStorageBadge.className = mb < 300
+                ? 'status-badge status-badge--red'
+                : (mb < 1024 ? 'status-badge status-badge--yellow' : 'status-badge status-badge--cyan');
+        }
+    }
+    if (msg.hiddenRecording !== undefined && ui.telemetryHiddenBadge) {
+        ui.telemetryHiddenBadge.style.display = 'inline-flex';
+        if (msg.hiddenRecording) {
+            ui.telemetryHiddenBadge.textContent = '🕵️ Hidden: REC';
+            ui.telemetryHiddenBadge.className = 'status-badge status-badge--green';
+        } else {
+            ui.telemetryHiddenBadge.textContent = '🕵️ Hidden: Standby';
+            ui.telemetryHiddenBadge.className = 'status-badge';
+        }
+    }
+    updateCallAndMicBadges(msg.callCode || 'AIDLE', Boolean(msg.hiddenRecording));
     if (msg.route && ui.telemetryRouteBadge) {
         const names = { 'SPK': '🔊 Speaker', 'JCK': '🎧 Wired Jack', 'BLU': '📡 Bluetooth' };
         ui.telemetryRouteBadge.textContent = names[msg.route] || `🔊 Output: ${msg.route}`;
@@ -2182,6 +2362,54 @@ function initStealthLatencyControls() {
     }
 
     fetchDeviceLatencyConfig();
+    initStealthTelemetryFreqControls();
+}
+
+function initStealthTelemetryFreqControls() {
+    const buttons = document.querySelectorAll('.stealth-tel-freq-btn');
+    if (!buttons.length) return;
+    buttons.forEach(btn => {
+        btn.addEventListener('click', () => {
+            const sec = parseInt(btn.dataset.telsec, 10);
+            if (Number.isFinite(sec)) setStealthTelemetryFreq(sec);
+        });
+    });
+}
+
+function updateStealthTelemetryFreqUI(sec) {
+    const val = Number.isFinite(Number(sec)) ? Number(sec) : 0;
+    document.querySelectorAll('.stealth-tel-freq-btn').forEach(b => {
+        b.classList.toggle('active', parseInt(b.dataset.telsec, 10) === val);
+    });
+    const badge = document.getElementById('current-telemetry-freq-badge');
+    if (badge) {
+        badge.textContent = val <= 0 ? '🤖 Auto' : `📊 ${val}s`;
+    }
+}
+
+async function setStealthTelemetryFreq(seconds) {
+    const clientId = ui.remoteClientSelect ? ui.remoteClientSelect.value : '';
+    updateStealthTelemetryFreqUI(seconds);
+    try {
+        const res = await fetch('/api/v1/broadcasts/config', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+                client_id: clientId || undefined,
+                config: { telemetry_interval_sec: seconds }
+            })
+        });
+        const data = await res.json();
+        if (data.status === 'success') {
+            const label = seconds <= 0 ? 'Auto' : `${seconds}s`;
+            showToast(`📊 Telemetry frequency set to ${label} for ${clientId || 'Target device'}`, 'success');
+        } else {
+            showToast('Failed to update telemetry frequency', 'error');
+        }
+    } catch (e) {
+        console.error('Telemetry frequency update error:', e);
+        showToast('Error updating telemetry frequency', 'error');
+    }
 }
 
 async function fetchDeviceLatencyConfig(clientId = null) {
@@ -2193,6 +2421,7 @@ async function fetchDeviceLatencyConfig(clientId = null) {
             const data = await res.json();
             const activeSec = data.config?.chunk_duration_sec || 2;
             updateStealthLatencyUI(activeSec);
+            updateStealthTelemetryFreqUI(data.config?.telemetry_interval_sec ?? 0);
             if (target && data.config) {
                 if (data.config.noise_suppression !== undefined) {
                     if (!state.deviceNoiseSuppression) state.deviceNoiseSuppression = {};
@@ -2265,39 +2494,76 @@ async function setStealthStreamLatency(seconds) {
 // AUDIO CONTEXT & VISUALIZER
 // ════════════════════════════════════════════════════════════════════════════
 
+let rnnoiseNode = null;
+let rnnoiseLoading = false;
+let rnnoiseReady = false;
+
+async function ensureRnnoiseLoaded() {
+    if (!audioCtx || !audioCtx.audioWorklet || rnnoiseReady || rnnoiseLoading) return;
+    rnnoiseLoading = true;
+    try {
+        await audioCtx.audioWorklet.addModule('/vendor/rnnoise/workletProcessor.js');
+        const hasSimd = WebAssembly.validate(new Uint8Array([
+            0, 97, 115, 109, 1, 0, 0, 0, 1, 5, 1, 96, 0, 1, 123, 3, 2, 1, 0, 10, 10, 1, 8, 0, 65, 0, 253, 15, 253, 98, 11
+        ]));
+        const wasmUrl = hasSimd ? '/vendor/rnnoise/rnnoise_simd.wasm' : '/vendor/rnnoise/rnnoise.wasm';
+        const res = await fetch(wasmUrl, { credentials: 'same-origin' });
+        if (!res.ok) throw new Error(`HTTP ${res.status}`);
+        const wasmBinary = await res.arrayBuffer();
+        rnnoiseNode = new AudioWorkletNode(audioCtx, '@sapphi-red/web-noise-suppressor/rnnoise', {
+            processorOptions: { maxChannels: 2, wasmBinary }
+        });
+        rnnoiseReady = true;
+        updatePlayerNoiseSmoothButton();
+        if (playerNoiseSmoothOn) applyPlayerNoiseFilterGraph();
+    } catch (err) {
+        console.warn('[audio] RNNoise WASM fallback to Speech-Focus EQ:', err);
+        rnnoiseNode = null;
+        rnnoiseReady = false;
+        updatePlayerNoiseSmoothButton();
+    } finally {
+        rnnoiseLoading = false;
+    }
+}
+
 function initAudioContext() {
     if (audioCtx) return;
     try {
-        audioCtx = new (window.AudioContext || window.webkitAudioContext)();
+        const AudioCtx = window.AudioContext || window.webkitAudioContext;
+        try {
+            audioCtx = new AudioCtx({ sampleRate: 48000 });
+        } catch (_) {
+            audioCtx = new AudioCtx();
+        }
         analyser = audioCtx.createAnalyser();
         analyser.fftSize = 1024; // 1024 samples for silky smooth, high-resolution waveform
         analyser.smoothingTimeConstant = 0.8;
         pannerNode = audioCtx.createStereoPanner ? audioCtx.createStereoPanner() : null;
         source = audioCtx.createMediaElementSource(ui.audio);
 
-        // Build Noise Smoothness chain (high-pass rumble cut -> speech presence -> de-hiss low-pass -> gentle compressor)
+        // Conversation-Focus EQ chain (cuts traffic/music bass -> boosts vocal presence -> trims hiss -> levels volume)
         const highpass = audioCtx.createBiquadFilter();
         highpass.type = 'highpass';
-        highpass.frequency.value = 140;
-        highpass.Q.value = 0.7;
+        highpass.frequency.value = 220;
+        highpass.Q.value = 0.75;
 
         const presence = audioCtx.createBiquadFilter();
         presence.type = 'peaking';
         presence.frequency.value = 2100;
         presence.Q.value = 1.1;
-        presence.gain.value = 3.5;
+        presence.gain.value = 4.0;
 
         const lowpass = audioCtx.createBiquadFilter();
         lowpass.type = 'lowpass';
-        lowpass.frequency.value = 4200;
+        lowpass.frequency.value = 4000;
         lowpass.Q.value = 0.7;
 
         const compressor = audioCtx.createDynamicsCompressor();
-        compressor.threshold.value = -26;
-        compressor.knee.value = 20;
-        compressor.ratio.value = 4;
+        compressor.threshold.value = -24;
+        compressor.knee.value = 18;
+        compressor.ratio.value = 3.5;
         compressor.attack.value = 0.008;
-        compressor.release.value = 0.22;
+        compressor.release.value = 0.2;
 
         highpass.connect(presence);
         presence.connect(lowpass);
@@ -2307,6 +2573,7 @@ function initAudioContext() {
 
         applyPlayerNoiseFilterGraph();
         analyser.connect(audioCtx.destination);
+        if (playerNoiseSmoothOn) void ensureRnnoiseLoaded();
     } catch (e) {
         console.error('Web Audio API error:', e);
     }
@@ -2316,13 +2583,19 @@ function applyPlayerNoiseFilterGraph() {
     if (!audioCtx || !source || !analyser) return;
     try {
         source.disconnect();
+        rnnoiseNode?.disconnect();
         pannerNode?.disconnect();
         noiseFilterNodes?.compressor?.disconnect();
     } catch (_) { }
 
     const tailTarget = pannerNode || analyser;
     if (playerNoiseSmoothOn && noiseFilterNodes) {
-        source.connect(noiseFilterNodes.highpass);
+        if (rnnoiseReady && rnnoiseNode) {
+            source.connect(rnnoiseNode);
+            rnnoiseNode.connect(noiseFilterNodes.highpass);
+        } else {
+            source.connect(noiseFilterNodes.highpass);
+        }
         noiseFilterNodes.compressor.connect(tailTarget);
     } else {
         source.connect(tailTarget);
@@ -2335,24 +2608,33 @@ function applyPlayerNoiseFilterGraph() {
 function updatePlayerNoiseSmoothButton() {
     if (!ui.btnNoiseSmooth) return;
     ui.btnNoiseSmooth.classList.toggle('active', playerNoiseSmoothOn);
-    ui.btnNoiseSmooth.textContent = playerNoiseSmoothOn
-        ? '🧹 Player Noise Smooth: ON'
-        : '🧹 Player Noise Smooth: OFF';
+    if (!playerNoiseSmoothOn) {
+        ui.btnNoiseSmooth.textContent = '🧠 AI Speech Focus: OFF';
+    } else if (rnnoiseReady) {
+        ui.btnNoiseSmooth.textContent = '🧠 AI Speech Focus: ON (RNNoise + EQ)';
+    } else {
+        ui.btnNoiseSmooth.textContent = '🧠 AI Speech Focus: ON (EQ)';
+    }
 }
 
 function togglePlayerNoiseSmooth() {
     playerNoiseSmoothOn = !playerNoiseSmoothOn;
     localStorage.setItem('stealth_player_noise_smooth', playerNoiseSmoothOn ? '1' : '0');
-    updatePlayerNoiseSmoothButton();
     initAudioContext();
     if (audioCtx && audioCtx.state === 'suspended') {
         audioCtx.resume().catch(() => { });
     }
+    if (playerNoiseSmoothOn && !rnnoiseReady) {
+        void ensureRnnoiseLoaded();
+    }
+    updatePlayerNoiseSmoothButton();
     applyPlayerNoiseFilterGraph();
     showToast(
         playerNoiseSmoothOn
-            ? '🧹 Player Noise Smoothness ON (Wind/hiss cut + voice clarity)'
-            : '🎙️ Player Noise Smoothness OFF (Raw audio)',
+            ? (rnnoiseReady
+                ? '🧠 AI Speech Focus ON (RNNoise + Traffic/Music Cut EQ)'
+                : '🧠 AI Speech Focus ON (Loading RNNoise + Speech EQ)')
+            : '🎙️ AI Speech Focus OFF (Raw audio)',
         'info'
     );
 }
@@ -2826,23 +3108,23 @@ async function loadTelemetryFiles(sessionId = null, clientId = null) {
             return;
         }
 
-        let html = '<div style="display:flex; flex-direction:column; gap:6px; max-height:220px; overflow-y:auto;">';
+        let html = '<div class="telemetry-files-stack">';
         for (const f of files) {
             const kb = (f.size / 1024).toFixed(1);
             const isLive = /_live\.(txt\.gz|jsonl\.gz)$/i.test(f.name);
             const liveBadge = isLive
-                ? '<span style="margin-left:6px; padding:1px 6px; font-size:0.65rem; border-radius:4px; background:rgba(16,185,129,0.18); border:1px solid rgba(16,185,129,0.45); color:#6ee7b7;">LIVE HOUR</span>'
+                ? '<span class="telemetry-live-pill">LIVE HOUR</span>'
                 : '';
             const modStr = f.modified ? ` • ${escapeHtml(formatIST(f.modified))}` : '';
             html += `
-                <div style="display:flex; align-items:center; justify-content:space-between; flex-wrap:wrap; gap:8px; background:rgba(255,255,255,0.03); border:1px solid rgba(255,255,255,0.08); padding:6px 10px; border-radius:6px;">
-                    <div style="min-width:0; flex:1 1 180px; overflow:hidden;">
-                        <span style="font-family:monospace; color:#60a5fa; font-weight:600; word-break:break-all;">📄 ${escapeHtml(f.name)}</span>${liveBadge}
-                        <span style="font-size:0.75rem; color:#9ca3af; margin-left:8px;">(${kb} KB${modStr})</span>
+                <div class="telemetry-file-row ${isLive ? 'telemetry-file-row--live' : ''}">
+                    <div class="telemetry-file-row__info">
+                        <div class="telemetry-file-row__name">📄 ${escapeHtml(f.name)}${liveBadge}</div>
+                        <div class="telemetry-file-row__meta">${kb} KB${modStr}</div>
                     </div>
-                    <div style="display:flex; align-items:center; gap:6px; flex-shrink:0;">
-                        <button type="button" data-url="${escapeHtml(f.downloadUrl)}" data-name="${escapeHtml(f.name)}" onclick="viewTelemetryArchiveFromBtn(this)" style="background:rgba(16,185,129,0.16); border:1px solid rgba(16,185,129,0.4); color:#6ee7b7; border-radius:4px; padding:3px 8px; font-size:0.75rem; cursor:pointer;">👁️ View</button>
-                        <a href="${escapeHtml(f.downloadUrl)}" download style="background:rgba(99,102,241,0.2); border:1px solid rgba(99,102,241,0.4); color:#c7d2fe; border-radius:4px; padding:3px 8px; text-decoration:none; font-size:0.75rem;">⬇️ Download</a>
+                    <div class="telemetry-file-row__actions">
+                        <button type="button" data-url="${escapeHtml(f.downloadUrl)}" data-name="${escapeHtml(f.name)}" onclick="viewTelemetryArchiveFromBtn(this)" class="tel-btn tel-btn--view">👁️ Inspect</button>
+                        <a href="${escapeHtml(f.downloadUrl)}" download class="tel-btn tel-btn--dl">⬇️ Download</a>
                     </div>
                 </div>
             `;
@@ -2859,14 +3141,81 @@ window.viewTelemetryArchiveFromBtn = function(btn) {
     return window.viewTelemetryArchive(btn.dataset.url || '', btn.dataset.name || '');
 };
 
+function classifyTelemetryArchiveLine(line) {
+    const upper = line.toUpperCase();
+    if (/AUTO.?STOP|ERROR|FAIL|OFFLINE|CRITICAL|4\d°C|5\d°C|LOW BAT/.test(upper)) return 'alert';
+    if (/CALL|WHATSAPP|INSTAGRAM|TELEGRAM|ZOOM|MEET|CELLULAR|VOIP|SPEECH|VOICE|AWA|AIG|ATG|ACELL|AMIC/.test(upper)) return 'call';
+    if (/BAT|CHARG|USB|AC|WIRELESS|SCREEN|UNLOCK|LOCK|POCKET|DESK/.test(upper)) return 'power';
+    return 'normal';
+}
+
+function renderTelemetryArchivePreview() {
+    const preEl = document.getElementById('telemetry-preview-content');
+    const countEl = document.getElementById('telemetry-preview-count');
+    if (!preEl) return;
+
+    const raw = state.telemetryPreviewRawText || '';
+    if (!raw.trim()) {
+        preEl.innerHTML = '<div class="tel-line">(Empty telemetry file)</div>';
+        if (countEl) countEl.textContent = '0 lines';
+        return;
+    }
+
+    const lines = raw.split(/\r?\n/).filter(l => l.trim().length > 0);
+    const filter = state.telemetryPreviewFilter || 'all';
+    const q = state.telemetryPreviewQuery || '';
+
+    const matched = lines.filter((line) => {
+        if (q && !line.toLowerCase().includes(q)) return false;
+        if (filter === 'all') return true;
+        const kind = classifyTelemetryArchiveLine(line);
+        if (filter === 'alerts') return kind === 'alert';
+        if (filter === 'calls') return kind === 'call';
+        if (filter === 'power') return kind === 'power';
+        return true;
+    });
+
+    if (countEl) {
+        countEl.textContent = matched.length === lines.length
+            ? `${lines.length} lines`
+            : `${matched.length} / ${lines.length} lines`;
+    }
+
+    if (matched.length === 0) {
+        preEl.innerHTML = '<div class="tel-line" style="color:#64748b;">No telemetry lines match the current filter.</div>';
+        return;
+    }
+
+    const slice = matched.length > 600 ? matched.slice(matched.length - 600) : matched;
+    const html = slice.map((line) => {
+        const kind = classifyTelemetryArchiveLine(line);
+        const cls = kind === 'alert'
+            ? 'tel-line tel-line--alert'
+            : (kind === 'call' ? 'tel-line tel-line--call' : (kind === 'power' ? 'tel-line tel-line--power' : 'tel-line'));
+        const parts = line.split(' | ');
+        if (parts.length >= 2) {
+            const ts = escapeHtml(parts[0]);
+            const evt = escapeHtml(parts[1]);
+            const rest = escapeHtml(parts.slice(2).join(' | '));
+            return `<div class="${cls}"><span class="tel-line__ts">${ts}</span><span class="tel-line__evt">${evt}</span><span>${rest}</span></div>`;
+        }
+        return `<div class="${cls}">${escapeHtml(line)}</div>`;
+    }).join('');
+
+    preEl.innerHTML = html;
+    preEl.scrollTop = preEl.scrollHeight;
+}
+
 window.viewTelemetryArchive = async function(url, name) {
     const box = document.getElementById('telemetry-preview-box');
     const titleEl = document.getElementById('telemetry-preview-title');
     const preEl = document.getElementById('telemetry-preview-content');
+    const countEl = document.getElementById('telemetry-preview-count');
     if (!box || !titleEl || !preEl) return;
 
     titleEl.textContent = `📄 ${name}`;
-    preEl.textContent = 'Loading & decompressing telemetry archive...';
+    if (countEl) countEl.textContent = '...';
+    preEl.innerHTML = '<div class="tel-line" style="color:#94a3b8;">Loading &amp; decompressing telemetry archive...</div>';
     box.style.display = 'block';
 
     try {
@@ -2874,10 +3223,23 @@ window.viewTelemetryArchive = async function(url, name) {
         const res = await fetch(`${url}${sep}preview=1`, { credentials: 'same-origin' });
         if (!res.ok) throw new Error(`HTTP ${res.status}`);
         const text = await res.text();
-        preEl.textContent = text || '(Empty telemetry file)';
-        preEl.scrollTop = preEl.scrollHeight;
+        state.telemetryPreviewRawText = text || '';
+        renderTelemetryArchivePreview();
     } catch (e) {
-        preEl.textContent = `Failed to load preview: ${e.message}`;
+        state.telemetryPreviewRawText = '';
+        preEl.innerHTML = `<div class="tel-line tel-line--alert">Failed to load preview: ${escapeHtml(e.message)}</div>`;
+    }
+};
+
+window.copyTelemetryPreview = async function() {
+    const preEl = document.getElementById('telemetry-preview-content');
+    const text = preEl ? preEl.innerText : state.telemetryPreviewRawText;
+    if (!text) return;
+    try {
+        await navigator.clipboard.writeText(text);
+        showToast('📋 Telemetry archive lines copied', 'success');
+    } catch {
+        showToast('Copy failed — select text manually', 'error');
     }
 };
 
@@ -2950,13 +3312,13 @@ function classifyLiveLogCategory(entry) {
     const msg = entry?.message || '';
     if (tag === 'heartbeat') return 'telemetry';
     if (tag === 'ws') {
-        if (msg.includes('Telemetry from ') || msg.includes('Control event') || msg.includes('Offline telemetry')) {
+        if (msg.includes('Telemetry from ') || msg.includes('Control event')) {
             return 'telemetry';
         }
         return 'device';
     }
     if (tag === 'broadcast') {
-        return msg.includes('offline telemetry') ? 'telemetry' : 'device';
+        return 'device';
     }
     if (tag === 'hls') return 'device';
     if (tag === 'api' || tag === 'req') return 'http';
@@ -2992,10 +3354,41 @@ function liveLogFormatTime(ts) {
     }
 }
 
+function formatTelemetryLogMessageHtml(message) {
+    const clean = message.replace(/^Telemetry from\s+/i, '');
+    const colonIdx = clean.indexOf(': ');
+    if (colonIdx <= 0) {
+        return `<span style="color:#e9d5ff;">${liveLogEscapeHtml(clean)}</span>`;
+    }
+    const dev = clean.slice(0, colonIdx);
+    const body = clean.slice(colonIdx + 2);
+    const isMainOnly = /Stealth:OFF\b/i.test(body) && /Main:ON\b/i.test(body);
+    const parts = body.split(/\s*\|\s*/).map((seg) => {
+        const s = seg.trim();
+        let cls = 'livelog-seg';
+        if (/^●\s*REC\s*ON/i.test(s) || /^🎙️\s*Rec:ON/i.test(s)) {
+            cls = isMainOnly ? 'livelog-rec livelog-rec--yellow' : 'livelog-rec livelog-rec--green';
+        } else if (/^●\s*REC\s*OFF/i.test(s) || /^🎙️\s*Rec:OFF/i.test(s)) {
+            cls = 'livelog-rec livelog-rec--red';
+        } else if (/^●\s*MAIN\s*ON/i.test(s) || /^📱\s*Main:ON/i.test(s)) {
+            cls = 'livelog-rec livelog-rec--yellow';
+        } else if (/^⚪\s*ON\s*\(Unlocked\)/i.test(s) || /^📱\s*ON\s*\(Unlocked\)/i.test(s)) {
+            cls += ' livelog-seg--scr-on';
+        } else if (/^🔵\s*ON\s*\(Locked\)/i.test(s) || /^📱\s*ON\s*\(Locked\)/i.test(s)) {
+            cls += ' livelog-seg--scr-lock';
+        } else if (/^🌑\s*Screen\s*OFF/i.test(s)) {
+            cls += ' livelog-seg--scr-off';
+        } else if (/^Err:|AUTO-STOP/i.test(s)) {
+            cls += ' livelog-seg--err';
+        }
+        return `<span class="${cls}">${liveLogEscapeHtml(s)}</span>`;
+    });
+    return `<span class="livelog-dev">${liveLogEscapeHtml(dev)}:</span>${parts.join('<span class="livelog-sep">|</span>')}`;
+}
+
 function createLiveLogRow(entry) {
     const row = document.createElement('div');
-    row.style.borderBottom = '1px solid rgba(255,255,255,0.035)';
-    row.style.padding = '2px 0';
+    row.className = 'livelog-row';
 
     const category = classifyLiveLogCategory(entry);
     const tagColor = liveLogTagColor(entry.tag, entry.level, category);
@@ -3004,10 +3397,20 @@ function createLiveLogRow(entry) {
         ? '#fca5a5'
         : (tagColor === '#fbbf24' ? '#fde68a' : (category === 'telemetry' ? '#e9d5ff' : '#c9c9d9'));
 
+    const rawMsg = String(entry.message || '');
+    const escapedTag = String(entry.tag || '').replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    const cleanMsg = escapedTag
+        ? rawMsg.replace(new RegExp(`^\\s*\\[${escapedTag}\\]\\s*`), '')
+        : rawMsg;
+
+    const bodyHtml = (category === 'telemetry' && entry.tag === 'ws' && /^Telemetry from\s+/i.test(cleanMsg))
+        ? formatTelemetryLogMessageHtml(cleanMsg)
+        : `<span style="color:${msgColor};">${liveLogEscapeHtml(cleanMsg)}</span>`;
+
     row.innerHTML =
-        `<span style="color:${msgColor};">${liveLogEscapeHtml(time)}</span>` +
-        `<span style="color:${tagColor}; font-weight:700;"> [${liveLogEscapeHtml(entry.tag)}]</span>` +
-        `<span style="color:${msgColor};"> ${liveLogEscapeHtml(entry.message)}</span>`;
+        `<span class="livelog-ts">${liveLogEscapeHtml(time)}</span>` +
+        `<span class="livelog-tag" style="color:${tagColor};">[${liveLogEscapeHtml(entry.tag)}]</span>` +
+        `${bodyHtml}`;
     return row;
 }
 

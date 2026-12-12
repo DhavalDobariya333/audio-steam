@@ -214,14 +214,13 @@ function classifyCategory(tag: string, message: string): LogCategory {
     if (tag === 'ws') {
         // Avoid duplicating raw frame arrival line ("[ws] <- <client>: telemetry") when
         // "[ws] Telemetry from ..." / "[ws] 🎮 Control event ..." prints the full summary.
+        // Offline archive uploads belong in 'device' so the Telemetry tab stays clean.
         const isTelemetrySummary =
             message.includes('Telemetry from ') ||
-            message.includes('Control event') ||
-            message.includes('Offline telemetry');
+            message.includes('Control event');
         return isTelemetrySummary ? 'telemetry' : 'device';
     }
     if (tag === 'broadcast') {
-        if (message.includes('offline telemetry')) return 'telemetry';
         return 'device';
     }
     if (tag === 'hls') {

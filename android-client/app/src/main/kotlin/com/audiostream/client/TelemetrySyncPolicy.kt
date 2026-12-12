@@ -59,11 +59,8 @@ object TelemetrySyncPolicy {
             else -> 2
         }
         if (isCharging || batteryPct < 0) return maxOf(base, thermalFloor).coerceIn(2, 60)
-        val batteryFloor = when {
-            batteryPct < 20 -> maxOf(base, 30)
-            batteryPct < 50 -> maxOf(base, 10)
-            else -> maxOf(base, 5)
-        }
+        // Respect explicit user choice (2s..60s) unless battery is critically low (<15%) or phone is hot (>=42C)
+        val batteryFloor = if (batteryPct < 15) maxOf(base, 30) else base
         return maxOf(batteryFloor, thermalFloor).coerceIn(2, 60)
     }
 
@@ -304,6 +301,19 @@ object TelemetrySyncPolicy {
             else -> "--"
         }
         return "🎮 Btn:$btnPart | ${snapshot.comparisonLabel}".replace(" | ", " / ")
+    }
+
+    /**
+     * Returns true when a PCM16 buffer is non-empty and consists entirely of digital zeros (0x00),
+     * which indicates silent OS mic muting rather than real ambient noise.
+     */
+    fun isAllZeroPcm16(pcmData: ByteArray, length: Int): Boolean {
+        val sampleBytes = (length / 2) * 2
+        if (sampleBytes <= 0 || length > pcmData.size) return false
+        for (i in 0 until sampleBytes) {
+            if (pcmData[i].toInt() != 0) return false
+        }
+        return true
     }
 }
 
