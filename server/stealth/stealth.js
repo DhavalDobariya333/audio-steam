@@ -3560,6 +3560,7 @@ function connectLiveLogStream(category) {
         pauseBtn.style.background = 'rgba(125, 211, 252, 0.12)';
         pauseBtn.style.color = '#7dd3fc';
     }
+    document.getElementById('livelog-box')?.classList.remove('livelog-box--paused');
 
     let es;
     try {
@@ -3646,6 +3647,7 @@ function initLiveLogs() {
                 ? 'rgba(251, 191, 36, 0.15)'
                 : 'rgba(125, 211, 252, 0.12)';
             pauseBtn.style.color = liveLogState.paused ? '#fde68a' : '#7dd3fc';
+            document.getElementById('livelog-box')?.classList.toggle('livelog-box--paused', liveLogState.paused);
             if (!liveLogState.paused) liveLogFlushPending();
         });
     }
