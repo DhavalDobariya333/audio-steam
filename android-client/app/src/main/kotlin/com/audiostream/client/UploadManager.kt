@@ -54,20 +54,25 @@ class UploadManager(
         private const val LONG_WAIT_MS = 60_000L           // 60 seconds after max retries
         private const val UPLOAD_TIMEOUT_SECONDS = 120L    // 2 minute upload timeout
         private const val BATCH_ZIP_SIZE = 100             // Up to 100 chunks per ZIP
-        private const val CONSOLIDATE_ARCHIVES_THRESHOLD = 5 // Combine 5 archives into 1 master ZIP (500 chunks)
+        private const val CONSOLIDATE_ARCHIVES_THRESHOLD = 5 // Combine up to 5 archives into 1 master ZIP
+        private const val MAX_MASTER_ZIP_BYTES = 8L * 1024L * 1024L // Cap master ZIP at 8 MB to avoid upload timeouts
         private const val SCREEN_ON_BATCH_DELAY_MS = 10_000L // 10s cooldown between ZIPs when screen is ON
+        private const val PREF_ACTIVE_MAIN_SID = "active_main_session_id"
+        private const val PREF_ACTIVE_HIDDEN_SID = "active_hidden_session_id"
     }
 
     private val dao = ChunkDatabase.getInstance(context).chunkDao()
+    private val prefs = context.getSharedPreferences("AudioMonitorPrefs", Context.MODE_PRIVATE)
+    private val sessionLock = Any()
     private val isRunning = AtomicBoolean(false)
     private val currentRetryCount = AtomicInteger(0)
     private val uploadSignal = kotlinx.coroutines.channels.Channel<Unit>(kotlinx.coroutines.channels.Channel.CONFLATED)
 
     @Volatile
-    private var activeMainSessionId: String? = null
+    private var activeMainSessionId: String? = prefs.getString(PREF_ACTIVE_MAIN_SID, null)?.takeIf { it.isNotBlank() }
 
     @Volatile
-    private var activeHiddenSessionId: String? = null
+    private var activeHiddenSessionId: String? = prefs.getString(PREF_ACTIVE_HIDDEN_SID, null)?.takeIf { it.isNotBlank() }
 
     @Volatile
     private var forceNewMainSession: Boolean = false
@@ -121,6 +126,14 @@ class UploadManager(
 
     fun start() {
         if (isRunning.getAndSet(true)) return
+        storageManager.onChunkEvicted = { evictedPath ->
+            uploadScope.launch {
+                try {
+                    dao.deleteByFilePath(evictedPath)
+                    updateStats(force = true)
+                } catch (_: Exception) {}
+            }
+        }
         onLog("Upload manager started")
 
         uploadScope.launch {
@@ -137,9 +150,28 @@ class UploadManager(
     }
 
     fun stop() {
-        endSession("main")
-        endSession("hidden")
         isRunning.set(false)
+        storageManager.onChunkEvicted = null
+        val mainSid: String?
+        val hiddenSid: String?
+        synchronized(sessionLock) {
+            mainSid = activeMainSessionId
+            hiddenSid = activeHiddenSessionId
+            activeMainSessionId = null
+            activeHiddenSessionId = null
+            prefs.edit()
+                .remove(PREF_ACTIVE_MAIN_SID)
+                .remove(PREF_ACTIVE_HIDDEN_SID)
+                .apply()
+        }
+        if (mainSid != null || hiddenSid != null) {
+            runBlocking(Dispatchers.IO) {
+                withTimeoutOrNull(3_000L) {
+                    if (mainSid != null) sendEndSessionHttp(mainSid, "main")
+                    if (hiddenSid != null) sendEndSessionHttp(hiddenSid, "hidden")
+                }
+            }
+        }
         onLog("Upload manager stopped")
         uploadScope.coroutineContext.cancelChildren()
     }
@@ -272,12 +304,17 @@ class UploadManager(
      */
     private suspend fun uploadBatchZip(): Boolean {
         return try {
-            val batch = dao.getPendingBatch(limit = BATCH_ZIP_SIZE)
-            if (batch.size < 10) return false
-
-            val streamType = batch[0].streamType
-            val streamBatch = batch.filter { it.streamType == streamType }
-            if (streamBatch.isEmpty()) return false
+            var streamBatch: List<AudioChunk> = emptyList()
+            var streamType = "hidden"
+            for (candidateType in listOf("hidden", "main")) {
+                val candidate = dao.getPendingBatchForStream(candidateType, BATCH_ZIP_SIZE)
+                if (candidate.size >= 10) {
+                    streamType = candidateType
+                    streamBatch = candidate
+                    break
+                }
+            }
+            if (streamBatch.size < 10) return false
 
             val sessionId = ensureSession(streamType) ?: return false
 
@@ -366,64 +403,64 @@ class UploadManager(
      */
     private suspend fun packageOfflineArchive(): Boolean {
         return try {
-            val batch = dao.getPendingBatch(limit = BATCH_ZIP_SIZE)
-            if (batch.size < BATCH_ZIP_SIZE) return false
+            var packagedAny = false
+            for (streamType in listOf("hidden", "main")) {
+                val streamBatch = dao.getPendingBatchForStream(streamType, BATCH_ZIP_SIZE)
+                if (streamBatch.size < BATCH_ZIP_SIZE) continue
 
-            val streamType = batch[0].streamType
-            val streamBatch = batch.filter { it.streamType == streamType }
-            if (streamBatch.size < BATCH_ZIP_SIZE) return false
+                val archivesDir = storageManager.getArchivesDirectory()
+                val archiveFile = File(archivesDir, "archive_${streamType}_${System.currentTimeMillis()}_${streamBatch.size}.zip")
+                var validFileCount = 0
 
-            val archivesDir = storageManager.getArchivesDirectory()
-            val archiveFile = File(archivesDir, "archive_${streamType}_${System.currentTimeMillis()}_${streamBatch.size}.zip")
-            var validFileCount = 0
-
-            ZipOutputStream(FileOutputStream(archiveFile)).use { zos ->
-                zos.setLevel(Deflater.BEST_SPEED) // Fast ZIP packaging without wasting CPU
-                val manifestArray = JSONArray()
-                for (chunk in streamBatch) {
-                    val f = File(chunk.filePath)
-                    if (f.exists() && f.length() > 0) {
-                        val entry = ZipEntry(f.name)
-                        zos.putNextEntry(entry)
-                        f.inputStream().use { it.copyTo(zos) }
+                ZipOutputStream(FileOutputStream(archiveFile)).use { zos ->
+                    zos.setLevel(Deflater.BEST_SPEED) // Fast ZIP packaging without wasting CPU
+                    val manifestArray = JSONArray()
+                    for (chunk in streamBatch) {
+                        val f = File(chunk.filePath)
+                        if (f.exists() && f.length() > 0) {
+                            val entry = ZipEntry(f.name)
+                            zos.putNextEntry(entry)
+                            f.inputStream().use { it.copyTo(zos) }
+                            zos.closeEntry()
+                            manifestArray.put(JSONObject().apply {
+                                put("filename", f.name)
+                                put("uuid", chunk.uuid)
+                                put("duration_ms", (chunk.duration * 1000).toInt())
+                                put("checksum", chunk.checksum)
+                                put("in_call", chunk.inCall)
+                                put("mic_in_use", chunk.micInUse)
+                                put("stream_type", chunk.streamType)
+                                put("timestamp", chunk.timestamp)
+                            })
+                            validFileCount++
+                        }
+                    }
+                    if (manifestArray.length() > 0) {
+                        zos.putNextEntry(ZipEntry("manifest.json"))
+                        zos.write(manifestArray.toString().toByteArray(Charsets.UTF_8))
                         zos.closeEntry()
-                        manifestArray.put(JSONObject().apply {
-                            put("filename", f.name)
-                            put("uuid", chunk.uuid)
-                            put("duration_ms", (chunk.duration * 1000).toInt())
-                            put("checksum", chunk.checksum)
-                            put("in_call", chunk.inCall)
-                            put("mic_in_use", chunk.micInUse)
-                            put("stream_type", chunk.streamType)
-                            put("timestamp", chunk.timestamp)
-                        })
-                        validFileCount++
                     }
                 }
-                if (manifestArray.length() > 0) {
-                    zos.putNextEntry(ZipEntry("manifest.json"))
-                    zos.write(manifestArray.toString().toByteArray(Charsets.UTF_8))
-                    zos.closeEntry()
+
+                if (validFileCount == 0 || !archiveFile.exists() || archiveFile.length() == 0L) {
+                    archiveFile.delete()
+                    continue
                 }
-            }
 
-            if (validFileCount == 0 || !archiveFile.exists() || archiveFile.length() == 0L) {
-                archiveFile.delete()
-                return false
+                // Immediately mark completed in Room and delete original loose chunk files
+                val uuids = streamBatch.map { it.uuid }
+                dao.markBatchCompleted(uuids)
+                for (chunk in streamBatch) {
+                    storageManager.deleteChunkFile(chunk.filePath)
+                }
+                if (dao.getCompletedCount() > 100) {
+                    dao.deleteAllCompleted()
+                }
+                updateStats()
+                onLog("✓ Packaged ${streamBatch.size} offline chunks into compressed archive: ${archiveFile.name} (raw chunks deleted to free space)")
+                packagedAny = true
             }
-
-            // Immediately mark completed in Room and delete original loose chunk files
-            val uuids = streamBatch.map { it.uuid }
-            dao.markBatchCompleted(uuids)
-            for (chunk in streamBatch) {
-                storageManager.deleteChunkFile(chunk.filePath)
-            }
-            if (dao.getCompletedCount() > 100) {
-                dao.deleteAllCompleted()
-            }
-            updateStats()
-            onLog("✓ Packaged ${streamBatch.size} offline chunks into compressed archive: ${archiveFile.name} (raw chunks deleted to free space)")
-            true
+            packagedAny
         } catch (e: Exception) {
             onLog("Package offline archive error: ${e.message}")
             false
@@ -446,12 +483,24 @@ class UploadManager(
             for (st in streamTypes) {
                 val matching = archiveFiles.filter { it.name.startsWith("archive_${st}_") }
                 if (matching.size >= CONSOLIDATE_ARCHIVES_THRESHOLD) {
-                    val fiveZips = matching.take(CONSOLIDATE_ARCHIVES_THRESHOLD)
-                    val masterZip = File(archivesDir, "master_${st}_${System.currentTimeMillis()}_500.zip")
+                    val selectedZips = mutableListOf<File>()
+                    var totalBytes = 0L
+                    var totalChunks = 0
+                    for (candidate in matching.take(CONSOLIDATE_ARCHIVES_THRESHOLD)) {
+                        if (selectedZips.isNotEmpty() && totalBytes + candidate.length() > MAX_MASTER_ZIP_BYTES) {
+                            break
+                        }
+                        selectedZips.add(candidate)
+                        totalBytes += candidate.length()
+                        totalChunks += parseArchiveChunkCount(candidate.name, defaultCount = BATCH_ZIP_SIZE)
+                    }
+                    if (selectedZips.size < 2) continue
+
+                    val masterZip = File(archivesDir, "master_${st}_${System.currentTimeMillis()}_${totalChunks}.zip")
 
                     ZipOutputStream(FileOutputStream(masterZip)).use { zos ->
                         zos.setLevel(Deflater.BEST_SPEED) // Fast container wrap (sub-archives already packed)
-                        for (subZip in fiveZips) {
+                        for (subZip in selectedZips) {
                             val entry = ZipEntry(subZip.name)
                             zos.putNextEntry(entry)
                             subZip.inputStream().use { it.copyTo(zos) }
@@ -460,10 +509,10 @@ class UploadManager(
                     }
 
                     if (masterZip.exists() && masterZip.length() > 0L) {
-                        for (subZip in fiveZips) {
+                        for (subZip in selectedZips) {
                             subZip.delete()
                         }
-                        onLog("✓ Consolidated 5 offline archives into master ZIP: ${masterZip.name} (sub-archives deleted)")
+                        onLog("✓ Consolidated ${selectedZips.size} offline archives ($totalChunks chunks) into master ZIP: ${masterZip.name}")
                     } else {
                         masterZip.delete()
                     }
@@ -531,14 +580,31 @@ class UploadManager(
     // ══════════════════════════════════════════════════════════════════════
 
     fun getActiveSessionId(streamType: String = "hidden"): String? {
-        val isMain = (streamType == "main")
-        return if (isMain) activeMainSessionId else activeHiddenSessionId
+        synchronized(sessionLock) {
+            val isMain = (streamType == "main")
+            return if (isMain) activeMainSessionId else activeHiddenSessionId
+        }
     }
 
-    private fun ensureSession(streamType: String): String? {
+    private fun setActiveSessionId(streamType: String, sid: String?) {
+        val isMain = (streamType == "main")
+        if (isMain) {
+            activeMainSessionId = sid
+            prefs.edit().apply {
+                if (sid != null) putString(PREF_ACTIVE_MAIN_SID, sid) else remove(PREF_ACTIVE_MAIN_SID)
+            }.apply()
+        } else {
+            activeHiddenSessionId = sid
+            prefs.edit().apply {
+                if (sid != null) putString(PREF_ACTIVE_HIDDEN_SID, sid) else remove(PREF_ACTIVE_HIDDEN_SID)
+            }.apply()
+        }
+    }
+
+    private fun ensureSession(streamType: String): String? = synchronized(sessionLock) {
         val isMain = (streamType == "main")
         val current = if (isMain) activeMainSessionId else activeHiddenSessionId
-        if (current != null) return current
+        if (current != null) return@synchronized current
 
         val forceNew = if (isMain) forceNewMainSession else forceNewHiddenSession
 
@@ -561,9 +627,9 @@ class UploadManager(
                             if (s.optString("client_name") == clientName && (srvType == streamType || srvType == "both")) {
                                 val recoveredId = s.optString("session_id")
                                 if (recoveredId.isNotEmpty()) {
-                                    if (isMain) activeMainSessionId = recoveredId else activeHiddenSessionId = recoveredId
+                                    setActiveSessionId(streamType, recoveredId)
                                     onLog("Recovered active $streamType session from server: $recoveredId")
-                                    return recoveredId
+                                    return@synchronized recoveredId
                                 }
                             }
                         }
@@ -578,7 +644,7 @@ class UploadManager(
         }
 
         // 2. Create new session if no active session recovered
-        return try {
+        return@synchronized try {
             val createUrl = currentServerUrl.trimEnd('/') + "/api/v1/broadcasts"
             val titleText = if (isMain) "Main Recording - $clientName" else "Hidden Recording - $clientName"
             val jsonBody = JSONObject().apply {
@@ -601,7 +667,7 @@ class UploadManager(
                 val json = JSONObject(body)
                 val sid = json.optString("session_id", "")
                 if (sid.isNotEmpty()) {
-                    if (isMain) activeMainSessionId = sid else activeHiddenSessionId = sid
+                    setActiveSessionId(streamType, sid)
                     onLog("Session ($streamType) created on server: $sid")
                     sid
                 } else null
@@ -642,52 +708,53 @@ class UploadManager(
         }
     }
 
+    private fun sendEndSessionHttp(sid: String, streamType: String, label: String = "") {
+        try {
+            val endUrl = currentServerUrl.trimEnd('/') + "/api/v1/broadcasts/$sid/end"
+            val request = Request.Builder()
+                .url(endUrl)
+                .put(RequestBody.create("application/json".toMediaType(), "{}"))
+                .build()
+            httpClient.newCall(request).execute().close()
+            val suffix = if (label.isNotEmpty()) " ($label)" else ""
+            onLog("✓ Session $sid ($streamType) ended on server$suffix")
+        } catch (e: Exception) {
+            val suffix = if (label.isNotEmpty()) " ($label)" else ""
+            onLog("End $streamType session warning$suffix: ${e.message}")
+        }
+    }
+
     fun endSession(streamType: String) {
-        val isMain = (streamType == "main")
-        val sid = if (isMain) activeMainSessionId else activeHiddenSessionId
-        if (isMain) activeMainSessionId = null else activeHiddenSessionId = null
+        val sid: String?
+        synchronized(sessionLock) {
+            val isMain = (streamType == "main")
+            sid = if (isMain) activeMainSessionId else activeHiddenSessionId
+            setActiveSessionId(streamType, null)
+        }
 
         if (sid != null) {
             uploadScope.launch {
-                try {
-                    val endUrl = currentServerUrl.trimEnd('/') + "/api/v1/broadcasts/$sid/end"
-                    val request = Request.Builder()
-                        .url(endUrl)
-                        .put(RequestBody.create("application/json".toMediaType(), "{}"))
-                        .build()
-                    httpClient.newCall(request).execute().close()
-                    onLog("✓ Session $sid ($streamType) ended on server")
-                } catch (e: Exception) {
-                    onLog("End $streamType session warning: ${e.message}")
-                }
+                sendEndSessionHttp(sid, streamType)
             }
         }
     }
 
     fun rotateSession(streamType: String) {
-        val isMain = (streamType == "main")
-        val oldSessionId = if (isMain) activeMainSessionId else activeHiddenSessionId
-        if (isMain) {
-            activeMainSessionId = null
-            forceNewMainSession = true
-        } else {
-            activeHiddenSessionId = null
-            forceNewHiddenSession = true
+        val oldSessionId: String?
+        synchronized(sessionLock) {
+            val isMain = (streamType == "main")
+            oldSessionId = if (isMain) activeMainSessionId else activeHiddenSessionId
+            setActiveSessionId(streamType, null)
+            if (isMain) {
+                forceNewMainSession = true
+            } else {
+                forceNewHiddenSession = true
+            }
         }
 
         if (oldSessionId != null) {
             uploadScope.launch {
-                try {
-                    val endUrl = currentServerUrl.trimEnd('/') + "/api/v1/broadcasts/$oldSessionId/end"
-                    val request = Request.Builder()
-                        .url(endUrl)
-                        .put(RequestBody.create("application/json".toMediaType(), "{}"))
-                        .build()
-                    httpClient.newCall(request).execute().close()
-                    onLog("✓ Session $oldSessionId ($streamType) ended on server (Rotation)")
-                } catch (e: Exception) {
-                    onLog("End $streamType session warning (Rotation): ${e.message}")
-                }
+                sendEndSessionHttp(oldSessionId, streamType, "Rotation")
             }
         }
         onLog("Rotated $streamType session after 1 hour (Old: $oldSessionId)")
@@ -826,6 +893,11 @@ class UploadManager(
     @Volatile
     private var lastStatsUpdateMs: Long = 0L
 
+    private fun parseArchiveChunkCount(filename: String, defaultCount: Int): Int {
+        val match = Regex("_([0-9]+)\\.zip$").find(filename)
+        return match?.groupValues?.get(1)?.toIntOrNull() ?: defaultCount
+    }
+
     private suspend fun updateStats(force: Boolean = false) {
         val now = System.currentTimeMillis()
         if (!force && (now - lastStatsUpdateMs) < 2_000L) return
@@ -835,8 +907,11 @@ class UploadManager(
             val archives = storageManager.getArchivesDirectory().listFiles()?.filter { it.isFile && it.name.endsWith(".zip") } ?: emptyList()
             var archiveChunks = 0
             for (f in archives) {
-                if (f.name.startsWith("master_")) archiveChunks += 500
-                else if (f.name.startsWith("archive_")) archiveChunks += 100
+                if (f.name.startsWith("master_")) {
+                    archiveChunks += parseArchiveChunkCount(f.name, 500)
+                } else if (f.name.startsWith("archive_")) {
+                    archiveChunks += parseArchiveChunkCount(f.name, BATCH_ZIP_SIZE)
+                }
             }
             val totalPending = pendingLoose + archiveChunks
             val retries = dao.getTotalRetryCount()

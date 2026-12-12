@@ -6,6 +6,9 @@ import android.util.Base64
 import android.util.Log
 import com.google.gson.Gson
 import okhttp3.*
+import okhttp3.MediaType.Companion.toMediaType
+import okhttp3.RequestBody.Companion.toRequestBody
+import org.json.JSONObject
 import java.io.File
 import java.io.FileOutputStream
 import java.io.IOException
@@ -212,6 +215,92 @@ class MonitorApiClient(private val gson: Gson = Gson()) {
                     mainHandler.post { onSuccess(targetFile) }
                 } catch (e: Exception) {
                     mainHandler.post { onError("File save error: ${e.message}") }
+                }
+            }
+        })
+    }
+
+    fun fetchDevices(
+        serverUrl: String,
+        onSuccess: (List<DeviceStatusItem>) -> Unit,
+        onError: (String) -> Unit
+    ) {
+        val base = serverUrl.trim().removeSuffix("/")
+        val req = Request.Builder().url("$base/api/v1/dashboard/devices").get().build()
+        client.newCall(req).enqueue(object : Callback {
+            override fun onFailure(call: Call, e: IOException) {
+                mainHandler.post { onError(e.localizedMessage ?: "Network error") }
+            }
+            override fun onResponse(call: Call, response: Response) {
+                val body = response.body?.string()
+                if (!response.isSuccessful || body.isNullOrBlank()) {
+                    mainHandler.post { onError("HTTP ${response.code}") }
+                    return
+                }
+                try {
+                    val parsed = gson.fromJson(body, DevicesListResponse::class.java)
+                    mainHandler.post { onSuccess(parsed.devices ?: emptyList()) }
+                } catch (e: Exception) {
+                    mainHandler.post { onError("Parse error: ${e.message}") }
+                }
+            }
+        })
+    }
+
+    fun fetchDeviceConfig(
+        serverUrl: String,
+        clientId: String,
+        onSuccess: (DeviceConfigItem?) -> Unit,
+        onError: (String) -> Unit
+    ) {
+        val base = serverUrl.trim().removeSuffix("/")
+        val encoded = android.net.Uri.encode(clientId)
+        val req = Request.Builder().url("$base/api/v1/broadcasts/config?client_id=$encoded").get().build()
+        client.newCall(req).enqueue(object : Callback {
+            override fun onFailure(call: Call, e: IOException) {
+                mainHandler.post { onError(e.localizedMessage ?: "Network error") }
+            }
+            override fun onResponse(call: Call, response: Response) {
+                val body = response.body?.string()
+                if (!response.isSuccessful || body.isNullOrBlank()) {
+                    mainHandler.post { onError("HTTP ${response.code}") }
+                    return
+                }
+                try {
+                    val parsed = gson.fromJson(body, DeviceConfigResponse::class.java)
+                    mainHandler.post { onSuccess(parsed.config) }
+                } catch (e: Exception) {
+                    mainHandler.post { onError("Parse error: ${e.message}") }
+                }
+            }
+        })
+    }
+
+    fun postRemoteAction(
+        serverUrl: String,
+        path: String,
+        payload: JSONObject,
+        onSuccess: (RemoteActionResponse) -> Unit,
+        onError: (String) -> Unit
+    ) {
+        val base = serverUrl.trim().removeSuffix("/")
+        val body = payload.toString().toRequestBody("application/json; charset=utf-8".toMediaType())
+        val req = Request.Builder().url("$base$path").post(body).build()
+        client.newCall(req).enqueue(object : Callback {
+            override fun onFailure(call: Call, e: IOException) {
+                mainHandler.post { onError(e.localizedMessage ?: "Network error") }
+            }
+            override fun onResponse(call: Call, response: Response) {
+                val respStr = response.body?.string() ?: ""
+                if (!response.isSuccessful) {
+                    mainHandler.post { onError("HTTP ${response.code}: $respStr") }
+                    return
+                }
+                try {
+                    val parsed = gson.fromJson(respStr, RemoteActionResponse::class.java) ?: RemoteActionResponse(status = "success")
+                    mainHandler.post { onSuccess(parsed) }
+                } catch (e: Exception) {
+                    mainHandler.post { onSuccess(RemoteActionResponse(status = "success")) }
                 }
             }
         })

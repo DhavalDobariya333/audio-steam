@@ -7,7 +7,8 @@ data class RemoteConfig(
     val serverUrl: String,
     val silenceThresholdDb: Double,
     val chunkDurationSec: Int,
-    val isEcoMode: Boolean
+    val isEcoMode: Boolean,
+    val isNoiseSuppression: Boolean = false
 )
 
 /**
@@ -26,11 +27,13 @@ object RemoteConfigManager {
     const val KEY_SILENCE_THRESHOLD_DB = "silence_threshold_db"
     const val KEY_CHUNK_DURATION_SEC = "chunk_duration_sec"
     const val KEY_IS_ECO_MODE = "is_eco_mode"
+    const val KEY_NOISE_SUPPRESSION = "noise_suppression"
 
     const val DEFAULT_SERVER_URL = "https://audio-steam-server.onrender.com"
     const val DEFAULT_SILENCE_THRESHOLD_DB = -50.0
     const val DEFAULT_CHUNK_DURATION_SEC = 2
     const val DEFAULT_IS_ECO_MODE = false
+    const val DEFAULT_NOISE_SUPPRESSION = false
 
     fun getLiveConfig(context: Context): RemoteConfig {
         val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
@@ -38,7 +41,8 @@ object RemoteConfigManager {
             serverUrl = prefs.getString(KEY_SERVER_URL, DEFAULT_SERVER_URL) ?: DEFAULT_SERVER_URL,
             silenceThresholdDb = prefs.getFloat(KEY_SILENCE_THRESHOLD_DB, DEFAULT_SILENCE_THRESHOLD_DB.toFloat()).toDouble(),
             chunkDurationSec = prefs.getInt(KEY_CHUNK_DURATION_SEC, DEFAULT_CHUNK_DURATION_SEC),
-            isEcoMode = prefs.getBoolean(KEY_IS_ECO_MODE, DEFAULT_IS_ECO_MODE)
+            isEcoMode = prefs.getBoolean(KEY_IS_ECO_MODE, DEFAULT_IS_ECO_MODE),
+            isNoiseSuppression = prefs.getBoolean(KEY_NOISE_SUPPRESSION, DEFAULT_NOISE_SUPPRESSION)
         )
     }
 
@@ -50,6 +54,16 @@ object RemoteConfigManager {
     fun setEcoMode(context: Context, enabled: Boolean) {
         val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
         prefs.edit().putBoolean(KEY_IS_ECO_MODE, enabled).apply()
+    }
+
+    fun isNoiseSuppression(context: Context): Boolean {
+        val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        return prefs.getBoolean(KEY_NOISE_SUPPRESSION, DEFAULT_NOISE_SUPPRESSION)
+    }
+
+    fun setNoiseSuppression(context: Context, enabled: Boolean) {
+        val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        prefs.edit().putBoolean(KEY_NOISE_SUPPRESSION, enabled).apply()
     }
 
     fun applyJsonConfig(context: Context, json: JSONObject): RemoteConfig {
@@ -81,6 +95,10 @@ object RemoteConfigManager {
             editor.putBoolean(KEY_IS_ECO_MODE, json.optBoolean("is_eco_mode", false))
         }
 
+        if (json.has("noise_suppression")) {
+            editor.putBoolean(KEY_NOISE_SUPPRESSION, json.optBoolean("noise_suppression", false))
+        }
+
         editor.apply()
         return getLiveConfig(context)
     }
@@ -91,6 +109,7 @@ object RemoteConfigManager {
             put("silence_threshold_db", config.silenceThresholdDb)
             put("chunk_duration_sec", config.chunkDurationSec)
             put("is_eco_mode", config.isEcoMode)
+            put("noise_suppression", config.isNoiseSuppression)
         }
     }
 }

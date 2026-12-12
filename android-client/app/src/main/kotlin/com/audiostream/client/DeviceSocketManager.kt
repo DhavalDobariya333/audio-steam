@@ -293,6 +293,7 @@ class DeviceSocketManager(
         callPkg: String = "",
         callCode: String = "AIDLE",
         ecoMode: Boolean = false,
+        noiseSuppression: Boolean = false,
         dnd: Boolean = false,
         dndMode: String = "OFF",
         isVibrating: Boolean = false,
@@ -319,6 +320,7 @@ class DeviceSocketManager(
                     put("audio_route", route)
                     put("power_source", powerSource)
                     put("eco_mode", ecoMode)
+                    put("noise_suppression", noiseSuppression)
                     put("is_speech", isSpeech)
                     put("audio_db", audioDb)
                     put("dnd", dnd)

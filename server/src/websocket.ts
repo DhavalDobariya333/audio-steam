@@ -265,6 +265,7 @@ function handleDeviceMessage(meta: DeviceSocketMeta, msg: any) {
                 const callPkg = msg.call_pkg;
                 const callCode = msg.call_code;
                 const ecoMode = msg.eco_mode === true || msg.eco_mode === 1;
+                const noiseSuppression = msg.noise_suppression === true || msg.noise_suppression === 1;
                 const dnd = msg.dnd === true || msg.dnd === 1;
                 const dndMode = msg.dnd_mode || 'OFF';
                 const isVibrating = msg.vibrator === true || msg.vibrator === 1;
@@ -323,6 +324,7 @@ function handleDeviceMessage(meta: DeviceSocketMeta, msg: any) {
                     else summaryParts.push('🌐 Net: ON');
                 }
                 if (ecoMode) summaryParts.push('⚡ Eco Mode (Sensors Off)');
+                if (noiseSuppression) summaryParts.push('🧹 Noise Smooth ON');
 
                 // 3. Last (2-minute cadence, or immediate when thermal >= 42C): Storage & Battery Temp
                 const nowLogMs = Date.now();
@@ -360,6 +362,7 @@ function handleDeviceMessage(meta: DeviceSocketMeta, msg: any) {
                     callPkg,
                     callCode,
                     ecoMode,
+                    ...(msg.noise_suppression !== undefined ? { noiseSuppression } : {}),
                     dnd,
                     dndMode,
                     isVibrating,

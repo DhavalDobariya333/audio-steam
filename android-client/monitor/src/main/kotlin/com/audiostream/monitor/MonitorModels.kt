@@ -29,6 +29,36 @@ data class ArchiveFilesResponse(
     val files: List<ArchiveFileItem>? = null
 )
 
+data class DeviceStatusItem(
+    val client_id: String,
+    val status: String? = null,
+    val updated_at: String? = null
+)
+
+data class DevicesListResponse(
+    val devices: List<DeviceStatusItem>? = null
+)
+
+data class DeviceConfigItem(
+    val chunk_duration_sec: Int? = null,
+    val is_eco_mode: Boolean? = null,
+    val noise_suppression: Boolean? = null
+)
+
+data class DeviceConfigResponse(
+    val status: String? = null,
+    val client_id: String? = null,
+    val config: DeviceConfigItem? = null
+)
+
+data class RemoteActionResponse(
+    val status: String? = null,
+    val command: String? = null,
+    val delivered_via_socket: Boolean? = null,
+    val enabled: Boolean? = null,
+    val message: String? = null
+)
+
 data class TelemetryEvent(
     val type: String,
     val clientId: String? = null,
@@ -48,6 +78,7 @@ data class TelemetryEvent(
     val callPkg: String? = null,
     val callCode: String? = null,
     val ecoMode: Boolean? = null,
+    val noiseSuppression: Boolean? = null,
     val dnd: Boolean? = null,
     val dndMode: String? = null,
     val isVibrating: Boolean? = null,
@@ -119,6 +150,7 @@ data class TelemetryEvent(
         }
 
         val dndStr = if (dnd == true) "🔕 DND (${dndMode ?: "ON"})" else "🔔 DND:OFF"
+        val nsStr = if (noiseSuppression == true) "🧹 NS:ON" else null
         val vibStr = if (isVibrating == true) "📳 Vib:ACTIVE" else null
         val ctrlStr = controlComparison?.takeIf { it.isNotBlank() }
         val netStr = if (netOn != null || netType != null) {
@@ -140,6 +172,7 @@ data class TelemetryEvent(
         val parts = mutableListOf(time, scr)
         ringerStr?.let { parts.add(it) }
         parts.add(dndStr)
+        nsStr?.let { parts.add(it) }
         vibStr?.let { parts.add(it) }
         ctrlStr?.let { parts.add(it) }
         parts.add(bat)

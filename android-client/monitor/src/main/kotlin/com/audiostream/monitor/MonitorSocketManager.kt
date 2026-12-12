@@ -23,6 +23,8 @@ class MonitorSocketManager(private val gson: Gson = Gson()) {
         fun onTelemetryReceived(telemetry: TelemetryEvent)
         fun onRawTelemetryLine(line: String)
         fun onDeviceOnline(clientId: String?) {}
+        fun onDeviceStatusUpdated(clientId: String?, status: String?) {}
+        fun onConfigUpdated(clientId: String?, ecoMode: Boolean?, noiseSuppression: Boolean?) {}
     }
 
     private val client = OkHttpClient.Builder()
@@ -154,6 +156,24 @@ class MonitorSocketManager(private val gson: Gson = Gson()) {
                         ?: root.get("client_id")?.asString
                     mainHandler.post {
                         listener?.onDeviceOnline(clientId)
+                    }
+                }
+                "device_status_updated" -> {
+                    val clientId = root.get("clientId")?.asString
+                        ?: root.get("client_id")?.asString
+                    val status = root.get("status")?.asString
+                    mainHandler.post {
+                        listener?.onDeviceStatusUpdated(clientId, status)
+                    }
+                }
+                "config_updated" -> {
+                    val clientId = root.get("clientId")?.asString
+                        ?: root.get("client_id")?.asString
+                    val cfg = root.getAsJsonObject("config")
+                    val eco = if (cfg != null && cfg.has("is_eco_mode")) cfg.get("is_eco_mode").asBoolean else null
+                    val ns = if (cfg != null && cfg.has("noise_suppression")) cfg.get("noise_suppression").asBoolean else null
+                    mainHandler.post {
+                        listener?.onConfigUpdated(clientId, eco, ns)
                     }
                 }
                 else -> {

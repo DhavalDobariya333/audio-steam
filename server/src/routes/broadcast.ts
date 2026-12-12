@@ -1176,6 +1176,35 @@ router.post('/eco-mode', (req: Request, res: Response) => {
     }
 });
 
+// Toggle Target Mic Noise Smoothness / Suppression remotely
+router.post('/noise-suppression', (req: Request, res: Response) => {
+    try {
+        const { client_id, enabled } = req.body;
+        if (!client_id || enabled === undefined) {
+            res.status(400).json({ status: 'error', message: 'Missing client_id or enabled boolean' });
+            return;
+        }
+        const isEnabled = Boolean(enabled);
+        const existingConfig = db.getDeviceConfig(client_id) || {};
+        const mergedConfig = { ...existingConfig, noise_suppression: isEnabled };
+        db.saveDeviceConfig(client_id, mergedConfig);
+
+        const pushed = sendDeviceCommand(client_id, 'SET_NOISE_SUPPRESSION', { enabled: isEnabled });
+        if (!pushed) {
+            db.setDeviceCommand(client_id, 'SET_NOISE_SUPPRESSION', JSON.stringify({ enabled: isEnabled }));
+        }
+        broadcastLiveEvent({
+            type: 'config_updated',
+            client_id,
+            config: mergedConfig,
+        });
+        console.log(`[broadcast] Noise Smoothness toggled for ${client_id} to ${isEnabled} - pushed: ${pushed}`);
+        res.json({ status: 'success', client_id, enabled: isEnabled, delivered_via_socket: pushed });
+    } catch (err: any) {
+        res.status(500).json({ status: 'error', message: err.message });
+    }
+});
+
 // Trigger immediate offline telemetry sync via live WebSocket
 router.post('/sync-telemetry', (req: Request, res: Response) => {
     try {

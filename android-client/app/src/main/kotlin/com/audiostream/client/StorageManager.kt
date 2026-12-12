@@ -15,7 +15,10 @@ import java.io.File
  *   - CRITICAL at < 100 MB free
  */
 
-class StorageManager(private val context: Context) {
+class StorageManager(
+    private val context: Context,
+    @Volatile var onChunkEvicted: ((String) -> Unit)? = null
+) {
 
     companion object {
         const val WARNING_THRESHOLD_MB = 500L
@@ -77,7 +80,9 @@ class StorageManager(private val context: Context) {
                 ?.minByOrNull { it.lastModified() }
 
             if (oldestChunk != null) {
-                if (deleteChunkFile(oldestChunk.absolutePath)) {
+                val evictedPath = oldestChunk.absolutePath
+                if (deleteChunkFile(evictedPath)) {
+                    try { onChunkEvicted?.invoke(evictedPath) } catch (_: Exception) {}
                     continue
                 }
             }
@@ -246,12 +251,22 @@ class StorageManager(private val context: Context) {
         }
     }
 
+    fun getLocalArchivesSize(): Long {
+        return try {
+            archivesDir.listFiles()
+                ?.filter { it.isFile && it.extension == "zip" }
+                ?.sumOf { it.length() } ?: 0L
+        } catch (_: Exception) {
+            0L
+        }
+    }
+
     /**
      * Get a storage info summary string for the notification.
      */
     fun getStorageSummary(): String {
         val available = formatSize(getAvailableSpace())
-        val localSize = formatSize(getLocalChunksSize())
+        val localSize = formatSize(getLocalChunksSize() + getLocalArchivesSize())
         val localCount = getLocalChunkCount()
         return "Free: $available | Local: $localSize ($localCount files)"
     }

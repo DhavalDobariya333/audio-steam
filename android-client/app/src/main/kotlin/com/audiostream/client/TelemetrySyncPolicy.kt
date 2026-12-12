@@ -176,6 +176,32 @@ object TelemetrySyncPolicy {
     }
 
     /**
+     * Stepwise backoff for resuming microphone capture after yield or transient
+     * AudioRecord initialization failure (e.g., post-call HAL teardown):
+     * 5s -> 5s -> 10s -> 10s -> 10s -> 15s -> 30s cap.
+     */
+    fun computeMicRecoveryDelayMs(consecutiveFailures: Int): Long {
+        if (consecutiveFailures <= 0) return 10_000L
+        return when {
+            consecutiveFailures <= 2 -> 5_000L
+            consecutiveFailures <= 5 -> 10_000L
+            consecutiveFailures <= 10 -> 15_000L
+            else -> 30_000L
+        }
+    }
+
+    /**
+     * Classifies whether a mic init failure should enter automatic recovery retry
+     * (e.g., AudioRecord uninitialized during/after call or HAL contention) vs
+     * fail permanently (missing RECORD_AUDIO permission, OS background FGS denial, or SecurityException).
+     */
+    fun isAudioHardwareErrorRecoverable(
+        hasMicPermission: Boolean,
+        foregroundMicAllowed: Boolean,
+        isSecurityException: Boolean
+    ): Boolean = hasMicPermission && foregroundMicAllowed && !isSecurityException
+
+    /**
      * Adaptive HTTP command safety-net cadence.
      * Avoids rapid HTTP/DNS wakeups when offline or when live WebSocket is already active,
      * and applies exponential backoff when polling without WebSocket.
@@ -404,7 +430,8 @@ class LiveTelemetryDeduplicator {
         val mainRecording: Boolean,
         val hiddenRecording: Boolean,
         val lastStopSource: String,
-        val ecoMode: Boolean
+        val ecoMode: Boolean,
+        val noiseSuppression: Boolean = false
     )
 
     private var lastState: StateKey? = null

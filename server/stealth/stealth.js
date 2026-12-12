@@ -73,6 +73,7 @@ const ui = {
     btnChanBoth: document.getElementById('btn-chan-both'),
     btnChanLeft: document.getElementById('btn-chan-left'),
     btnChanRight: document.getElementById('btn-chan-right'),
+    btnNoiseSmooth: document.getElementById('btn-noise-smooth'),
 
     // Progress
     progressBar: document.getElementById('progress-bar-container'),
@@ -106,6 +107,7 @@ const ui = {
     btnRemoteStart: document.getElementById('btn-remote-start'),
     btnRemoteStop: document.getElementById('btn-remote-stop'),
     btnToggleEco: document.getElementById('btn-toggle-eco'),
+    btnToggleNoise: document.getElementById('btn-toggle-noise'),
     btnRemoteRestartStream: document.getElementById('btn-remote-restart-stream'),
     btnRemoteRestartApp: document.getElementById('btn-remote-restart-app'),
     remoteClientSelect: document.getElementById('remote-client-select'),
@@ -116,6 +118,7 @@ const ui = {
     remoteServerUrlInput: document.getElementById('remote-server-url-input'),
     btnRemoteSwitchUrl: document.getElementById('btn-remote-switch-url'),
     telemetryEcoBadge: document.getElementById('telemetry-eco-badge'),
+    telemetryNoiseBadge: document.getElementById('telemetry-noise-badge'),
     telemetryDeviceSelect: document.getElementById('telemetry-device-select'),
 
     tabAll: document.getElementById('tab-all'),
@@ -142,6 +145,8 @@ let audioCtx = null;
 let pannerNode = null;
 let analyser = null;
 let source = null;
+let noiseFilterNodes = null;
+let playerNoiseSmoothOn = localStorage.getItem('stealth_player_noise_smooth') === '1';
 let animationId = null;
 const selectedSessionIds = new Set();
 
@@ -185,6 +190,7 @@ function updateMissionClock() {
 
 document.addEventListener('DOMContentLoaded', () => {
     bindEvents();
+    initCollapsiblePanels();
     updateMissionClock();
     setInterval(() => {
         if (!document.hidden) updateMissionClock();
@@ -335,6 +341,10 @@ function bindEvents() {
     if (ui.btnChanBoth) ui.btnChanBoth.addEventListener('click', () => setChannelPan(0, ui.btnChanBoth));
     if (ui.btnChanLeft) ui.btnChanLeft.addEventListener('click', () => setChannelPan(-1, ui.btnChanLeft));
     if (ui.btnChanRight) ui.btnChanRight.addEventListener('click', () => setChannelPan(1, ui.btnChanRight));
+    if (ui.btnNoiseSmooth) {
+        updatePlayerNoiseSmoothButton();
+        ui.btnNoiseSmooth.addEventListener('click', togglePlayerNoiseSmooth);
+    }
 
     if (ui.clientFilter) {
         ui.clientFilter.addEventListener('change', () => {
@@ -351,6 +361,7 @@ function bindEvents() {
     if (ui.btnRemoteStart) ui.btnRemoteStart.addEventListener('click', () => sendRemoteCommand('START'));
     if (ui.btnRemoteStop) ui.btnRemoteStop.addEventListener('click', () => sendRemoteCommand('STOP'));
     if (ui.btnToggleEco) ui.btnToggleEco.addEventListener('click', toggleEcoMode);
+    if (ui.btnToggleNoise) ui.btnToggleNoise.addEventListener('click', toggleNoiseSuppression);
     if (ui.btnRemoteRestartStream) ui.btnRemoteRestartStream.addEventListener('click', () => sendRemoteRestart('stream'));
     if (ui.btnRemoteRestartApp) ui.btnRemoteRestartApp.addEventListener('click', () => sendRemoteRestart('app'));
     if (ui.btnRemoteSchedule) ui.btnRemoteSchedule.addEventListener('click', sendRemoteSchedule);
@@ -414,13 +425,36 @@ function setViewMode(mode) {
         ui.tabPlayer?.classList.add('active');
         if (ui.colLeft) ui.colLeft.style.display = 'flex';
         if (ui.colRight) ui.colRight.style.display = 'none';
-        if (ui.gridContainer) ui.gridContainer.style.gridTemplateColumns = '1fr';
+        if (ui.gridContainer) ui.gridContainer.style.gridTemplateColumns = 'minmax(0, 1fr)';
     } else if (mode === 'dashboard') {
         ui.tabDashboard?.classList.add('active');
         if (ui.colLeft) ui.colLeft.style.display = 'none';
         if (ui.colRight) ui.colRight.style.display = 'flex';
-        if (ui.gridContainer) ui.gridContainer.style.gridTemplateColumns = '1fr';
+        if (ui.gridContainer) ui.gridContainer.style.gridTemplateColumns = 'minmax(0, 1fr)';
     }
+}
+
+function initCollapsiblePanels() {
+    document.querySelectorAll('.card-collapse-btn[data-collapse-card]').forEach((btn) => {
+        btn.addEventListener('click', () => {
+            const cardId = btn.dataset.collapseCard;
+            const card = cardId ? document.getElementById(cardId) : null;
+            if (!card) return;
+            const collapsed = card.classList.toggle('is-collapsed');
+            btn.setAttribute('aria-expanded', collapsed ? 'false' : 'true');
+            btn.textContent = collapsed ? '▸ Open' : '▾ Hide';
+        });
+    });
+    document.querySelectorAll('.card-collapse-btn[data-collapse-subpanel]').forEach((btn) => {
+        btn.addEventListener('click', () => {
+            const targetId = btn.dataset.collapseSubpanel;
+            const target = targetId ? document.getElementById(targetId) : null;
+            if (!target) return;
+            const collapsed = target.classList.toggle('subpanel-collapsed');
+            btn.setAttribute('aria-expanded', collapsed ? 'false' : 'true');
+            btn.textContent = collapsed ? '▸ Open' : '▾ Hide';
+        });
+    });
 }
 
 async function fetchAllData() {
@@ -1691,6 +1725,11 @@ function handleLiveTelemetryMessage(msg) {
             updateEcoButtonState(false);
         }
     }
+    if (msg.noiseSuppression !== undefined) {
+        if (!state.deviceNoiseSuppression) state.deviceNoiseSuppression = {};
+        if (msg.clientId) state.deviceNoiseSuppression[msg.clientId] = Boolean(msg.noiseSuppression);
+        updateNoiseBadgeAndButton(Boolean(msg.noiseSuppression));
+    }
 }
 
 function togglePlay() {
@@ -1987,6 +2026,72 @@ function updateEcoButtonState(isEco) {
     }
 }
 
+function updateNoiseBadgeAndButton(isNs) {
+    if (ui.telemetryNoiseBadge) {
+        if (isNs) {
+            ui.telemetryNoiseBadge.textContent = '🧹 Mic NS: ON';
+            ui.telemetryNoiseBadge.className = 'status-badge status-badge--cyan';
+        } else {
+            ui.telemetryNoiseBadge.textContent = '🎙️ Mic NS: OFF';
+            ui.telemetryNoiseBadge.className = 'status-badge';
+        }
+    }
+    if (!ui.btnToggleNoise) return;
+    if (isNs) {
+        ui.btnToggleNoise.style.background = 'rgba(6, 182, 212, 0.38)';
+        ui.btnToggleNoise.style.borderColor = '#22d3ee';
+        ui.btnToggleNoise.style.color = '#ffffff';
+        ui.btnToggleNoise.innerHTML = '🧹 Noise Smooth: ON';
+    } else {
+        ui.btnToggleNoise.style.background = 'rgba(6, 182, 212, 0.15)';
+        ui.btnToggleNoise.style.borderColor = '#06b6d4';
+        ui.btnToggleNoise.style.color = '#a5f3fc';
+        ui.btnToggleNoise.innerHTML = '🧹 Noise Smooth: OFF';
+    }
+}
+
+async function toggleNoiseSuppression() {
+    const clientId = ui.remoteClientSelect ? ui.remoteClientSelect.value : null;
+    if (!clientId) {
+        showToast('Please select a target device first', 'error');
+        return;
+    }
+    if (!state.deviceNoiseSuppression) state.deviceNoiseSuppression = {};
+    const currentNs = Boolean(state.deviceNoiseSuppression[clientId]);
+    const newNs = !currentNs;
+    const t0 = Date.now();
+    setCommandPipeline('sending', 'NOISE_SMOOTH');
+
+    try {
+        const res = await fetch('/api/v1/broadcasts/noise-suppression', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ client_id: clientId, enabled: newNs })
+        });
+        const rtt = Date.now() - t0;
+        if (res.ok) {
+            const data = await res.json().catch(() => ({}));
+            state.deviceNoiseSuppression[clientId] = newNs;
+            updateNoiseBadgeAndButton(newNs);
+            setCommandPipeline(data.delivered_via_socket ? 'delivered' : 'queued', 'NOISE_SMOOTH', data.delivered_via_socket ? `+${rtt}ms WS` : 'Saved offline');
+            showToast(
+                data.delivered_via_socket
+                    ? `🧹 Mic Noise Smoothness ${newNs ? 'ENABLED' : 'DISABLED'} on ${clientId}`
+                    : `⏳ Saved Mic Noise Smoothness (${newNs ? 'ON' : 'OFF'}) for ${clientId} — applies when online`,
+                data.delivered_via_socket ? 'success' : 'info'
+            );
+        } else {
+            const err = await res.json().catch(() => ({ message: res.statusText }));
+            setCommandPipeline('error', 'NOISE_SMOOTH', `HTTP ${res.status}`);
+            showToast(`Error: ${err.message}`, 'error');
+        }
+    } catch (e) {
+        console.error('Noise suppression toggle error:', e);
+        setCommandPipeline('error', 'NOISE_SMOOTH', 'Network err');
+        showToast('Failed to toggle Mic Noise Smoothness', 'error');
+    }
+}
+
 async function sendRemoteSwitchUrl() {
     const clientId = ui.remoteClientSelect ? ui.remoteClientSelect.value : null;
     if (!clientId) {
@@ -2088,6 +2193,18 @@ async function fetchDeviceLatencyConfig(clientId = null) {
             const data = await res.json();
             const activeSec = data.config?.chunk_duration_sec || 2;
             updateStealthLatencyUI(activeSec);
+            if (target && data.config) {
+                if (data.config.noise_suppression !== undefined) {
+                    if (!state.deviceNoiseSuppression) state.deviceNoiseSuppression = {};
+                    state.deviceNoiseSuppression[target] = Boolean(data.config.noise_suppression);
+                    updateNoiseBadgeAndButton(Boolean(data.config.noise_suppression));
+                }
+                if (data.config.is_eco_mode !== undefined) {
+                    if (!state.deviceEcoMode) state.deviceEcoMode = {};
+                    state.deviceEcoMode[target] = Boolean(data.config.is_eco_mode);
+                    updateEcoButtonState(Boolean(data.config.is_eco_mode));
+                }
+            }
         }
     } catch (_) { }
 }
@@ -2158,16 +2275,86 @@ function initAudioContext() {
         pannerNode = audioCtx.createStereoPanner ? audioCtx.createStereoPanner() : null;
         source = audioCtx.createMediaElementSource(ui.audio);
 
-        if (pannerNode) {
-            source.connect(pannerNode);
-            pannerNode.connect(analyser);
-        } else {
-            source.connect(analyser);
-        }
+        // Build Noise Smoothness chain (high-pass rumble cut -> speech presence -> de-hiss low-pass -> gentle compressor)
+        const highpass = audioCtx.createBiquadFilter();
+        highpass.type = 'highpass';
+        highpass.frequency.value = 140;
+        highpass.Q.value = 0.7;
+
+        const presence = audioCtx.createBiquadFilter();
+        presence.type = 'peaking';
+        presence.frequency.value = 2100;
+        presence.Q.value = 1.1;
+        presence.gain.value = 3.5;
+
+        const lowpass = audioCtx.createBiquadFilter();
+        lowpass.type = 'lowpass';
+        lowpass.frequency.value = 4200;
+        lowpass.Q.value = 0.7;
+
+        const compressor = audioCtx.createDynamicsCompressor();
+        compressor.threshold.value = -26;
+        compressor.knee.value = 20;
+        compressor.ratio.value = 4;
+        compressor.attack.value = 0.008;
+        compressor.release.value = 0.22;
+
+        highpass.connect(presence);
+        presence.connect(lowpass);
+        lowpass.connect(compressor);
+
+        noiseFilterNodes = { highpass, presence, lowpass, compressor };
+
+        applyPlayerNoiseFilterGraph();
         analyser.connect(audioCtx.destination);
     } catch (e) {
         console.error('Web Audio API error:', e);
     }
+}
+
+function applyPlayerNoiseFilterGraph() {
+    if (!audioCtx || !source || !analyser) return;
+    try {
+        source.disconnect();
+        pannerNode?.disconnect();
+        noiseFilterNodes?.compressor?.disconnect();
+    } catch (_) { }
+
+    const tailTarget = pannerNode || analyser;
+    if (playerNoiseSmoothOn && noiseFilterNodes) {
+        source.connect(noiseFilterNodes.highpass);
+        noiseFilterNodes.compressor.connect(tailTarget);
+    } else {
+        source.connect(tailTarget);
+    }
+    if (pannerNode) {
+        pannerNode.connect(analyser);
+    }
+}
+
+function updatePlayerNoiseSmoothButton() {
+    if (!ui.btnNoiseSmooth) return;
+    ui.btnNoiseSmooth.classList.toggle('active', playerNoiseSmoothOn);
+    ui.btnNoiseSmooth.textContent = playerNoiseSmoothOn
+        ? '🧹 Player Noise Smooth: ON'
+        : '🧹 Player Noise Smooth: OFF';
+}
+
+function togglePlayerNoiseSmooth() {
+    playerNoiseSmoothOn = !playerNoiseSmoothOn;
+    localStorage.setItem('stealth_player_noise_smooth', playerNoiseSmoothOn ? '1' : '0');
+    updatePlayerNoiseSmoothButton();
+    initAudioContext();
+    if (audioCtx && audioCtx.state === 'suspended') {
+        audioCtx.resume().catch(() => { });
+    }
+    applyPlayerNoiseFilterGraph();
+    showToast(
+        playerNoiseSmoothOn
+            ? '🧹 Player Noise Smoothness ON (Wind/hiss cut + voice clarity)'
+            : '🎙️ Player Noise Smoothness OFF (Raw audio)',
+        'info'
+    );
 }
 
 function setChannelPan(panVal, activeBtn) {
@@ -2648,8 +2835,8 @@ async function loadTelemetryFiles(sessionId = null, clientId = null) {
                 : '';
             const modStr = f.modified ? ` • ${escapeHtml(formatIST(f.modified))}` : '';
             html += `
-                <div style="display:flex; align-items:center; justify-content:space-between; gap:8px; background:rgba(255,255,255,0.03); border:1px solid rgba(255,255,255,0.08); padding:6px 10px; border-radius:6px;">
-                    <div style="min-width:0; overflow:hidden;">
+                <div style="display:flex; align-items:center; justify-content:space-between; flex-wrap:wrap; gap:8px; background:rgba(255,255,255,0.03); border:1px solid rgba(255,255,255,0.08); padding:6px 10px; border-radius:6px;">
+                    <div style="min-width:0; flex:1 1 180px; overflow:hidden;">
                         <span style="font-family:monospace; color:#60a5fa; font-weight:600; word-break:break-all;">📄 ${escapeHtml(f.name)}</span>${liveBadge}
                         <span style="font-size:0.75rem; color:#9ca3af; margin-left:8px;">(${kb} KB${modStr})</span>
                     </div>
@@ -3123,7 +3310,7 @@ function initLiveLogs() {
         collapseBtn.addEventListener('click', () => {
             liveLogState.collapsed = !liveLogState.collapsed;
             box.style.display = liveLogState.collapsed ? 'none' : 'block';
-            collapseBtn.textContent = liveLogState.collapsed ? '▸ Show' : '▾ Hide';
+            collapseBtn.textContent = liveLogState.collapsed ? '▸ Open' : '▾ Hide';
         });
     }
 }

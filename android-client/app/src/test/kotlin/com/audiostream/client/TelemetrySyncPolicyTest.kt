@@ -194,6 +194,89 @@ object TelemetrySyncPolicyTest {
         check(dedup.shouldSend(s1, nowMs = 75_000L, minRepeatMs = 60_000L), "identical state emits after dynamic interval elapses")
         val s2 = s1.copy(screenOn = false, isUnlocked = false)
         check(dedup.shouldSend(s2, nowMs = 76_000L, minRepeatMs = 60_000L), "meaningful state change emits immediately")
+        val s3 = s2.copy(noiseSuppression = true)
+        check(dedup.shouldSend(s3, nowMs = 77_000L, minRepeatMs = 60_000L), "noiseSuppression toggle emits immediately")
+
+        // 9. AudioNoiseProcessor DSP checks (pass-through when OFF, rumble/noise attenuation when ON)
+        val dsp = AudioNoiseProcessor(sampleRate = 16000)
+        fun makeTonePcm(freqHz: Double, amp: Double, samples: Int): ByteArray {
+            val out = ByteArray(samples * 2)
+            for (i in 0 until samples) {
+                val v = (kotlin.math.sin(2.0 * Math.PI * freqHz * i / 16000.0) * amp).toInt().coerceIn(-32768, 32767)
+                out[i * 2] = (v and 0xFF).toByte()
+                out[i * 2 + 1] = ((v shr 8) and 0xFF).toByte()
+            }
+            return out
+        }
+        fun rmsOf(pcm: ByteArray): Double {
+            var sum = 0.0
+            val count = pcm.size / 2
+            for (i in 0 until count) {
+                val lo = pcm[i * 2].toInt() and 0xFF
+                val hi = pcm[i * 2 + 1].toInt()
+                val s = ((hi shl 8) or lo).toShort().toDouble()
+                sum += s * s
+            }
+            return kotlin.math.sqrt(sum / count)
+        }
+
+        val rawHum = makeTonePcm(50.0, 4000.0, 3200)
+        val rawHumCopy = rawHum.copyOf()
+        dsp.processInPlace(rawHumCopy, rawHumCopy.size, enabled = false)
+        check(rawHum.contentEquals(rawHumCopy), "DSP OFF leaves PCM untouched")
+
+        val rumble = makeTonePcm(45.0, 2000.0, 3200)
+        val rumbleBefore = rmsOf(rumble)
+        dsp.processInPlace(rumble, rumble.size, enabled = true)
+        val rumbleAfter = rmsOf(rumble)
+        check(rumbleAfter < rumbleBefore * 0.45, "DSP ON attenuates 45Hz wind/hum rumble ($rumbleAfter < ${rumbleBefore * 0.45})")
+
+        dsp.reset()
+        val speech = makeTonePcm(1200.0, 12000.0, 3200)
+        val speechBefore = rmsOf(speech)
+        dsp.processInPlace(speech, speech.size, enabled = true)
+        val speechAfter = rmsOf(speech)
+        check(speechAfter > speechBefore * 0.70, "DSP ON preserves 1200Hz voice band ($speechAfter > ${speechBefore * 0.70})")
+
+        // 10. Mic recovery delay & recoverability classification
+        check(TelemetrySyncPolicy.computeMicRecoveryDelayMs(0) == 10_000L, "mic yield base poll 10s")
+        check(TelemetrySyncPolicy.computeMicRecoveryDelayMs(1) == 5_000L, "mic hw retry #1 -> 5s")
+        check(TelemetrySyncPolicy.computeMicRecoveryDelayMs(2) == 5_000L, "mic hw retry #2 -> 5s")
+        check(TelemetrySyncPolicy.computeMicRecoveryDelayMs(3) == 10_000L, "mic hw retry #3 -> 10s")
+        check(TelemetrySyncPolicy.computeMicRecoveryDelayMs(6) == 15_000L, "mic hw retry #6 -> 15s")
+        check(TelemetrySyncPolicy.computeMicRecoveryDelayMs(11) == 30_000L, "mic hw retry #11 -> 30s cap")
+        check(
+            TelemetrySyncPolicy.isAudioHardwareErrorRecoverable(
+                hasMicPermission = true,
+                foregroundMicAllowed = true,
+                isSecurityException = false
+            ),
+            "AudioRecord uninitialized with permission + FGS mic is recoverable"
+        )
+        check(
+            !TelemetrySyncPolicy.isAudioHardwareErrorRecoverable(
+                hasMicPermission = false,
+                foregroundMicAllowed = true,
+                isSecurityException = false
+            ),
+            "missing RECORD_AUDIO permission is non-recoverable"
+        )
+        check(
+            !TelemetrySyncPolicy.isAudioHardwareErrorRecoverable(
+                hasMicPermission = true,
+                foregroundMicAllowed = false,
+                isSecurityException = false
+            ),
+            "blocked foreground mic promotion is non-recoverable"
+        )
+        check(
+            !TelemetrySyncPolicy.isAudioHardwareErrorRecoverable(
+                hasMicPermission = true,
+                foregroundMicAllowed = true,
+                isSecurityException = true
+            ),
+            "SecurityException during AudioRecord init is non-recoverable"
+        )
 
         println("Results: $passed PASSED, $failed FAILED")
         if (failed > 0) System.exit(1)

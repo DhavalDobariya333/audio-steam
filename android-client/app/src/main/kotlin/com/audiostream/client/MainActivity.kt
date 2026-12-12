@@ -219,7 +219,7 @@ class MainActivity : AppCompatActivity() {
             }
         }
 
-        setupCrashGuardian()
+        // Unified crash recovery is installed in AudioMonitorApp.onCreate()
 
         btnDummyStart.setOnClickListener {
             startMainRecording()
@@ -574,30 +574,6 @@ class MainActivity : AppCompatActivity() {
             powerManager?.isIgnoringBatteryOptimizations(packageName) == true
         } else {
             true
-        }
-    }
-
-    private fun setupCrashGuardian() {
-        val previousHandler = Thread.getDefaultUncaughtExceptionHandler()
-        Thread.setDefaultUncaughtExceptionHandler { thread, throwable ->
-            android.util.Log.e("CrashGuardian", "🚨 Uncaught exception: ${throwable.message}. Scheduling resurrection alarm...")
-            try {
-                val restartIntent = Intent(applicationContext, AlarmReceiver::class.java).apply {
-                    action = WatchdogScheduler.ACTION_WATCHDOG_CHECK
-                    putExtra(AlarmReceiver.EXTRA_ACTION, WatchdogScheduler.ACTION_WATCHDOG_CHECK)
-                }
-                val pi = PendingIntent.getBroadcast(
-                    applicationContext,
-                    9999,
-                    restartIntent,
-                    PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
-                )
-                val am = getSystemService(Context.ALARM_SERVICE) as? AlarmManager
-                am?.set(AlarmManager.RTC_WAKEUP, System.currentTimeMillis() + 1500, pi)
-            } catch (e: Exception) {
-                // Best-effort recovery
-            }
-            previousHandler?.uncaughtException(thread, throwable)
         }
     }
 }

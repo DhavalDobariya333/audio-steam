@@ -84,11 +84,15 @@
                         <h2 class="card-title">🎙️ Audio Recording Sessions</h2>
                         <div class="card-sub" id="session-count">0 sessions recorded</div>
                     </div>
+                    <div class="card-head__actions">
+                        <button type="button" class="card-collapse-btn" data-collapse-card="sec-dashboard" aria-expanded="true">▾ Hide</button>
+                    </div>
                 </div>
 
+                <div class="section-card__body">
                 <div class="filter-box" style="margin-bottom: 12px; display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 10px;">
-                    <div style="display: flex; align-items: center; gap: 8px; flex-wrap: wrap; flex: 1;">
-                        <select id="client-filter" class="select-field select-field--sm" style="width: auto; min-width: 170px;">
+                    <div style="display: flex; align-items: center; gap: 8px; flex-wrap: wrap; flex: 1 1 220px; min-width: 0;">
+                        <select id="client-filter" class="select-field select-field--sm" style="flex: 1 1 170px; min-width: 0; max-width: 100%;">
                             <option value="">All Devices / Clients</option>
                         </select>
                         <button type="button" class="btn-select-all" id="btn-main-select-all" title="Select / Deselect all visible recordings">
@@ -98,7 +102,7 @@
                     </div>
 
                     <!-- Dynamic Latency Controller -->
-                    <div id="main-latency-control" style="display: flex; align-items: center; gap: 8px;">
+                    <div id="main-latency-control" style="display: flex; align-items: center; gap: 8px; flex-wrap: wrap; max-width: 100%;">
                         <span style="font-size: 0.78rem; color: var(--text-muted); font-weight: 500;">⏱️ Stream Latency:</span>
                         <div class="latency-pill-group" style="display: inline-flex; background: rgba(255,255,255,0.06); border: 1px solid rgba(255,255,255,0.12); border-radius: 8px; padding: 2px;">
                             <button class="main-latency-pill active" data-seconds="2" title="Ultra-Low: 2s (Real-time live listening)">2s</button>
@@ -133,11 +137,12 @@
                         <button id="btn-close-player"
                             style="background: none; border: none; color: var(--text-muted); font-size: 1.2rem; cursor: pointer;">&times;</button>
                     </div>
-                    <audio id="main-audio-player" controls
+                    <audio id="main-audio-player" controls crossorigin="anonymous"
                         style="width: 100%; border-radius: 8px; outline: none;"></audio>
                     <div class="player-mini-controls">
                         <button type="button" class="mini-ctrl-btn" id="btn-main-rw15">⏮ -15s</button>
                         <button type="button" class="mini-ctrl-btn" id="btn-main-fw15">+15s ⏭</button>
+                        <button type="button" class="mini-ctrl-btn" id="btn-main-noise-smooth" title="Smooth out wind, fan, and background noise on playback">🧹 Noise Smooth: OFF</button>
                         <div class="speed-box speed-box--mini" title="Drag playback speed or click value to reset 1.0x">
                             <label for="main-speed-select" class="speed-label">Speed</label>
                             <input type="range" id="main-speed-select" class="speed-slider" min="0.5" max="2.0" step="0.1" value="1.0" aria-label="Playback speed" />
@@ -160,6 +165,7 @@
                         <button type="button" class="pagination-bar__btn" id="btn-main-prev-page" style="display: none;">◀ Prev</button>
                         <button type="button" class="pagination-bar__btn" id="btn-main-load-more">Next 3 ▶</button>
                     </div>
+                </div>
                 </div>
             </section>
         </main>

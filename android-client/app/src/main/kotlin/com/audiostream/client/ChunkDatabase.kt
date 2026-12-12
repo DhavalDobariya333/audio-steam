@@ -104,6 +104,19 @@ interface ChunkDao {
     """)
     suspend fun getPendingBatch(limit: Int): List<AudioChunk>
 
+    /** Get a batch of pending chunks scoped to a single stream type ('hidden' or 'main'). */
+    @Query("""
+        SELECT * FROM audio_chunks 
+        WHERE upload_status IN ('PENDING', 'FAILED') AND stream_type = :streamType
+        ORDER BY created_at ASC 
+        LIMIT :limit
+    """)
+    suspend fun getPendingBatchForStream(streamType: String, limit: Int): List<AudioChunk>
+
+    /** Remove a chunk record by file path (used during emergency disk eviction). */
+    @Query("DELETE FROM audio_chunks WHERE file_path = :filePath")
+    suspend fun deleteByFilePath(filePath: String): Int
+
     /** Mark a chunk as currently being uploaded. */
     @Query("UPDATE audio_chunks SET upload_status = 'UPLOADING', last_attempt_at = :now WHERE uuid = :uuid")
     suspend fun markUploading(uuid: String, now: Long = System.currentTimeMillis())

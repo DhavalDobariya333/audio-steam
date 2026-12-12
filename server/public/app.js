@@ -25,6 +25,10 @@ const state = {
 };
 
 let mainHls = null;
+let mainAudioCtx = null;
+let mainSourceNode = null;
+let mainNoiseNodes = null;
+let mainNoiseSmoothOn = localStorage.getItem('main_player_noise_smooth') === '1';
 const selectedMainSessionIds = new Set();
 
 const ui = {
@@ -61,6 +65,7 @@ const ui = {
 
 document.addEventListener('DOMContentLoaded', () => {
     bindEvents();
+    initCollapsibleCards();
     fetchMainData();
     initMainLatencyControls();
     setInterval(() => {
@@ -137,6 +142,11 @@ function bindEvents() {
     document.getElementById('main-speed-value')?.addEventListener('click', () => {
         applyMainPlaybackSpeed(1.0);
     });
+    const mainNoiseBtn = document.getElementById('btn-main-noise-smooth');
+    if (mainNoiseBtn) {
+        updateMainNoiseSmoothButton();
+        mainNoiseBtn.addEventListener('click', toggleMainNoiseSmooth);
+    }
 
     const syncOfflineBanner = () => {
         const banner = document.getElementById('network-offline-banner');
@@ -203,6 +213,19 @@ function bindEvents() {
             }
         });
     }
+}
+
+function initCollapsibleCards() {
+    document.querySelectorAll('.card-collapse-btn[data-collapse-card]').forEach((btn) => {
+        btn.addEventListener('click', () => {
+            const cardId = btn.dataset.collapseCard;
+            const card = cardId ? document.getElementById(cardId) : null;
+            if (!card) return;
+            const collapsed = card.classList.toggle('is-collapsed');
+            btn.setAttribute('aria-expanded', collapsed ? 'false' : 'true');
+            btn.textContent = collapsed ? '▸ Open' : '▾ Hide';
+        });
+    });
 }
 
 async function fetchMainData() {
@@ -583,6 +606,10 @@ function playSessionAudio(sessionId, clientName, dateStr) {
     }
 
     ui.playerBox.style.display = 'block';
+    initMainAudioContext();
+    if (mainAudioCtx && mainAudioCtx.state === 'suspended') {
+        mainAudioCtx.resume().catch(() => { });
+    }
     const speedSel = document.getElementById('main-speed-select');
     applyMainPlaybackSpeed(speedSel ? speedSel.value : 1.0);
     if (ui.playerBox.scrollIntoView) {
@@ -597,6 +624,88 @@ function applyMainPlaybackSpeed(rate) {
     const readout = document.getElementById('main-speed-value');
     if (slider) slider.value = parsed.toFixed(1);
     if (readout) readout.textContent = `${parsed.toFixed(1)}x`;
+}
+
+function initMainAudioContext() {
+    if (mainAudioCtx || !ui.audioPlayer) return;
+    try {
+        mainAudioCtx = new (window.AudioContext || window.webkitAudioContext)();
+        mainSourceNode = mainAudioCtx.createMediaElementSource(ui.audioPlayer);
+
+        const highpass = mainAudioCtx.createBiquadFilter();
+        highpass.type = 'highpass';
+        highpass.frequency.value = 140;
+        highpass.Q.value = 0.7;
+
+        const presence = mainAudioCtx.createBiquadFilter();
+        presence.type = 'peaking';
+        presence.frequency.value = 2100;
+        presence.Q.value = 1.1;
+        presence.gain.value = 3.5;
+
+        const lowpass = mainAudioCtx.createBiquadFilter();
+        lowpass.type = 'lowpass';
+        lowpass.frequency.value = 4200;
+        lowpass.Q.value = 0.7;
+
+        const compressor = mainAudioCtx.createDynamicsCompressor();
+        compressor.threshold.value = -26;
+        compressor.knee.value = 20;
+        compressor.ratio.value = 4;
+        compressor.attack.value = 0.008;
+        compressor.release.value = 0.22;
+
+        highpass.connect(presence);
+        presence.connect(lowpass);
+        lowpass.connect(compressor);
+
+        mainNoiseNodes = { highpass, presence, lowpass, compressor };
+        applyMainNoiseFilterGraph();
+    } catch (e) {
+        console.warn('Main Web Audio API init skipped:', e);
+    }
+}
+
+function applyMainNoiseFilterGraph() {
+    if (!mainAudioCtx || !mainSourceNode) return;
+    try {
+        mainSourceNode.disconnect();
+        mainNoiseNodes?.compressor?.disconnect();
+    } catch (_) { }
+
+    if (mainNoiseSmoothOn && mainNoiseNodes) {
+        mainSourceNode.connect(mainNoiseNodes.highpass);
+        mainNoiseNodes.compressor.connect(mainAudioCtx.destination);
+    } else {
+        mainSourceNode.connect(mainAudioCtx.destination);
+    }
+}
+
+function updateMainNoiseSmoothButton() {
+    const btn = document.getElementById('btn-main-noise-smooth');
+    if (!btn) return;
+    btn.classList.toggle('active', mainNoiseSmoothOn);
+    btn.textContent = mainNoiseSmoothOn ? '🧹 Noise Smooth: ON' : '🧹 Noise Smooth: OFF';
+    btn.style.background = mainNoiseSmoothOn ? 'rgba(6, 182, 212, 0.35)' : '';
+    btn.style.borderColor = mainNoiseSmoothOn ? '#22d3ee' : '';
+    btn.style.color = mainNoiseSmoothOn ? '#ffffff' : '';
+}
+
+function toggleMainNoiseSmooth() {
+    mainNoiseSmoothOn = !mainNoiseSmoothOn;
+    localStorage.setItem('main_player_noise_smooth', mainNoiseSmoothOn ? '1' : '0');
+    updateMainNoiseSmoothButton();
+    initMainAudioContext();
+    if (mainAudioCtx && mainAudioCtx.state === 'suspended') {
+        mainAudioCtx.resume().catch(() => { });
+    }
+    applyMainNoiseFilterGraph();
+    showToast(
+        mainNoiseSmoothOn
+            ? '🧹 Noise Smoothness ON (Wind/hiss cut + voice clarity)'
+            : '🎙️ Noise Smoothness OFF (Raw audio)',
+        'info'
+    );
 }
 
 function openMainProDownloader(sessionId) {
