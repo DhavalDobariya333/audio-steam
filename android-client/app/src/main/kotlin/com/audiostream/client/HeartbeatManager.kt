@@ -110,6 +110,9 @@ object HeartbeatManager {
         val appContext = context.applicationContext
         val prefs = appContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
 
+        // If the OS killed AudioRecordService while screen was off, resurrect it immediately on alarm wakeup
+        resurrectServiceIfNeeded(appContext, prefs)
+
         val serverUrl = prefs.getString("server_url", "https://audio-steam-server.onrender.com")
             ?: "https://audio-steam-server.onrender.com"
         val cleanUrl = serverUrl.trim().trimEnd('/')
@@ -187,6 +190,35 @@ object HeartbeatManager {
                 // Re-arm next 1-hour schedule
                 scheduleHourlyHeartbeat(appContext)
             }
+        }
+    }
+
+    private fun resurrectServiceIfNeeded(context: Context, prefs: android.content.SharedPreferences) {
+        val startupAction = TelemetrySyncPolicy.resolveStartupAction(
+            isRunning = AudioRecordService.isRunning,
+            isStandbyMode = AudioRecordService.isStandbyMode,
+            wasRunningPref = prefs.getBoolean("was_running", false),
+            isStandbyPref = prefs.getBoolean("is_standby", false)
+        ) ?: return
+
+        val actionConst = if (startupAction == "START_HIDDEN") {
+            AudioRecordService.ACTION_START_HIDDEN
+        } else {
+            AudioRecordService.ACTION_STANDBY
+        }
+        val savedUrl = prefs.getString("server_url", "https://audio-steam-server.onrender.com")
+            ?: "https://audio-steam-server.onrender.com"
+        try {
+            val serviceIntent = Intent(context, AudioRecordService::class.java).apply {
+                action = actionConst
+                putExtra(AudioRecordService.EXTRA_SERVER_URL, savedUrl)
+                putExtra(AudioRecordService.EXTRA_IS_MAIN, false)
+                putExtra(AudioRecordService.EXTRA_TRIGGER_SOURCE, "HEARTBEAT_RESURRECT")
+            }
+            androidx.core.content.ContextCompat.startForegroundService(context, serviceIntent)
+            Log.i(TAG, "🔄 Resurrected AudioRecordService ($actionConst) from heartbeat wakeup")
+        } catch (e: Exception) {
+            Log.w(TAG, "Could not resurrect AudioRecordService from heartbeat: ${e.message}")
         }
     }
 

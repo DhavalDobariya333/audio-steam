@@ -286,6 +286,91 @@ object TelemetrySyncPolicyTest {
         check(!TelemetrySyncPolicy.isAllZeroPcm16(nonZero, nonZero.size), "buffer with ambient sample is not all-zero")
         check(!TelemetrySyncPolicy.isAllZeroPcm16(zeros, 0), "empty read is not treated as all-zero")
 
+        // 12. Background-restricted mic recovery backoff, multi-source diagnostic, and wake resurrection policy
+        check(
+            TelemetrySyncPolicy.computeMicRecoveryDelayMs(1, isBackgroundRestricted = true) == 15_000L,
+            "bg-restricted retry #1 -> 15s"
+        )
+        check(
+            TelemetrySyncPolicy.computeMicRecoveryDelayMs(2, isBackgroundRestricted = true) == 30_000L,
+            "bg-restricted retry #2 -> 30s"
+        )
+        check(
+            TelemetrySyncPolicy.computeMicRecoveryDelayMs(3, isBackgroundRestricted = true) == 60_000L,
+            "bg-restricted retry #3+ -> 60s cap"
+        )
+
+        val bgBlockedMsg = TelemetrySyncPolicy.describeMicInitFailure(
+            sourceAttempts = listOf("src=1:state=0", "src=6:state=0", "src=0:state=0"),
+            appOpsAllowed = false,
+            screenOn = false
+        )
+        check(
+            bgBlockedMsg.contains("src=1:state=0") && bgBlockedMsg.contains("src=6:state=0") && bgBlockedMsg.contains("src=0:state=0"),
+            "diagnostic lists all attempted AudioSources"
+        )
+        check(
+            bgBlockedMsg.contains("OS background mic policy blocked", ignoreCase = true),
+            "diagnostic flags AppOps background mic block"
+        )
+
+        val screenOffMsg = TelemetrySyncPolicy.describeMicInitFailure(
+            sourceAttempts = listOf("src=1:state=0", "src=6:state=0"),
+            appOpsAllowed = true,
+            screenOn = false
+        )
+        check(
+            screenOffMsg.contains("screen=OFF"),
+            "diagnostic includes screen=OFF context when screen is off"
+        )
+
+        check(
+            TelemetrySyncPolicy.resolveStartupAction(
+                isRunning = false, isStandbyMode = false, wasRunningPref = true, isStandbyPref = false
+            ) == "START_HIDDEN",
+            "resurrects hidden recording when wasRunningPref=true"
+        )
+        check(
+            TelemetrySyncPolicy.resolveStartupAction(
+                isRunning = false, isStandbyMode = false, wasRunningPref = false, isStandbyPref = true
+            ) == "STANDBY",
+            "resurrects standby when wasRunningPref=false and isStandbyPref=true"
+        )
+        check(
+            TelemetrySyncPolicy.resolveStartupAction(
+                isRunning = true, isStandbyMode = false, wasRunningPref = true, isStandbyPref = true
+            ) == null,
+            "no resurrection action needed when already running"
+        )
+
+        // 13. LiveTelemetryDeduplicator forceMinGapMs coalescing + micRetrying/hiddenArmed tracking
+        val forceDedup = LiveTelemetryDeduplicator()
+        val baseKey = LiveTelemetryDeduplicator.StateKey(
+            batteryPct = 82, powerSource = "CBAT", batteryTemp = 34,
+            screenOn = false, isUnlocked = false, route = "SPK", ringerMode = "RV",
+            dnd = false, dndMode = "OFF", netOn = true, netType = "CELL",
+            posture = "OPEN", isMoving = false, callCode = "AIDLE",
+            mainRecording = false, hiddenRecording = false,
+            lastStopSource = "AUTO_HW_ERROR", ecoMode = false, noiseSuppression = false,
+            hiddenArmed = true, micRetrying = true
+        )
+        check(
+            forceDedup.shouldSend(baseKey, nowMs = 10_000L, minRepeatMs = 60_000L, force = true, forceMinGapMs = 1_500L),
+            "first forced telemetry emits"
+        )
+        check(
+            !forceDedup.shouldSend(baseKey, nowMs = 10_500L, minRepeatMs = 60_000L, force = true, forceMinGapMs = 1_500L),
+            "identical forced burst within 1.5s is suppressed"
+        )
+        check(
+            forceDedup.shouldSend(baseKey.copy(micRetrying = false, hiddenRecording = true), nowMs = 10_600L, minRepeatMs = 60_000L, force = true, forceMinGapMs = 1_500L),
+            "changed StateKey emits immediately even within 1.5s force window"
+        )
+        check(
+            forceDedup.shouldSend(baseKey.copy(micRetrying = false, hiddenRecording = true), nowMs = 10_700L, minRepeatMs = 60_000L, force = true, forceMinGapMs = 0L),
+            "explicit manual sync (forceMinGapMs=0) always emits"
+        )
+
         println("Results: $passed PASSED, $failed FAILED")
         if (failed > 0) System.exit(1)
     }

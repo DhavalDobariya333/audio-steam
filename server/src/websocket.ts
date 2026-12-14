@@ -271,6 +271,8 @@ function handleDeviceMessage(meta: DeviceSocketMeta, msg: any) {
                 const isVibrating = msg.vibrator === true || msg.vibrator === 1;
                 const mainRecording = msg.main_recording === true || msg.main_recording === 1;
                 const hiddenRecording = msg.hidden_recording === true || msg.hidden_recording === 1;
+                const hiddenArmed = msg.hidden_armed === true || msg.hidden_armed === 1;
+                const micRetrying = msg.mic_retrying === true || msg.mic_retrying === 1;
                 const lastMainBtn = typeof msg.last_main_btn === 'string' ? msg.last_main_btn : undefined;
                 const lastMainBtnAt = typeof msg.last_main_btn_at === 'number' ? msg.last_main_btn_at : undefined;
                 const lastStopSource = typeof msg.last_stop_source === 'string' ? msg.last_stop_source : undefined;
@@ -373,7 +375,12 @@ function handleDeviceMessage(meta: DeviceSocketMeta, msg: any) {
                 // 12. Stealth / Main status & Error / stop audit details LAST
                 if (hasHiddenRec || hasMainRec) {
                     const recDetails: string[] = [];
-                    if (hasHiddenRec) recDetails.push(`Stealth:${hiddenRecording ? 'ON' : 'OFF'}`);
+                    if (hasHiddenRec) {
+                        const stealthLabel = hiddenRecording
+                            ? 'ON'
+                            : (hiddenArmed && micRetrying ? 'RETRY' : 'OFF');
+                        recDetails.push(`Stealth:${stealthLabel}`);
+                    }
                     if (hasMainRec) recDetails.push(`Main:${mainRecording ? 'ON' : 'OFF'}`);
                     summaryParts.push(recDetails.join(' '));
                 }
@@ -421,6 +428,8 @@ function handleDeviceMessage(meta: DeviceSocketMeta, msg: any) {
                     isVibrating,
                     ...(msg.main_recording !== undefined ? { mainRecording } : {}),
                     ...(msg.hidden_recording !== undefined ? { hiddenRecording } : {}),
+                    ...(msg.hidden_armed !== undefined ? { hiddenArmed } : {}),
+                    ...(msg.mic_retrying !== undefined ? { micRetrying } : {}),
                     ...(lastMainBtn !== undefined ? { lastMainBtn } : {}),
                     ...(lastMainBtnAt !== undefined ? { lastMainBtnAt } : {}),
                     ...(lastStopSource !== undefined ? { lastStopSource } : {}),

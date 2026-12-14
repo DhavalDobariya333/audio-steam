@@ -301,6 +301,8 @@ class DeviceSocketManager(
         netType: String = "ON",
         mainRecording: Boolean = false,
         hiddenRecording: Boolean = false,
+        hiddenArmed: Boolean = hiddenRecording,
+        micRetrying: Boolean = false,
         lastMainBtn: String = "NONE",
         lastMainBtnAt: Long = 0L,
         lastStopSource: String = "NONE",
@@ -339,6 +341,8 @@ class DeviceSocketManager(
                     put("call_code", callCode)
                     put("main_recording", mainRecording)
                     put("hidden_recording", hiddenRecording)
+                    put("hidden_armed", hiddenArmed)
+                    put("mic_retrying", micRetrying)
                     put("last_main_btn", lastMainBtn)
                     put("last_main_btn_at", lastMainBtnAt)
                     put("last_stop_source", lastStopSource)

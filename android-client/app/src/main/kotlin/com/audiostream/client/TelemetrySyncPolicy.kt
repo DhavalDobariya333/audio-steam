@@ -175,9 +175,17 @@ object TelemetrySyncPolicy {
     /**
      * Stepwise backoff for resuming microphone capture after yield or transient
      * AudioRecord initialization failure (e.g., post-call HAL teardown):
-     * 5s -> 5s -> 10s -> 10s -> 10s -> 15s -> 30s cap.
+     * - Normal HAL/yield: 5s -> 5s -> 10s -> 10s -> 10s -> 15s -> 30s cap.
+     * - OS background/screen-off restriction: 15s -> 30s -> 60s cap (woken immediately on SCREEN_ON/resume).
      */
-    fun computeMicRecoveryDelayMs(consecutiveFailures: Int): Long {
+    fun computeMicRecoveryDelayMs(consecutiveFailures: Int, isBackgroundRestricted: Boolean = false): Long {
+        if (isBackgroundRestricted) {
+            return when {
+                consecutiveFailures <= 1 -> 15_000L
+                consecutiveFailures == 2 -> 30_000L
+                else -> 60_000L
+            }
+        }
         if (consecutiveFailures <= 0) return 10_000L
         return when {
             consecutiveFailures <= 2 -> 5_000L
@@ -185,6 +193,42 @@ object TelemetrySyncPolicy {
             consecutiveFailures <= 10 -> 15_000L
             else -> 30_000L
         }
+    }
+
+    /**
+     * Summarizes all attempted AudioRecord sources and adds OS background/screen-off context.
+     */
+    fun describeMicInitFailure(
+        sourceAttempts: List<String>,
+        appOpsAllowed: Boolean,
+        screenOn: Boolean
+    ): String {
+        val attemptsSummary = sourceAttempts
+            .map { it.trim() }
+            .filter { it.isNotEmpty() }
+            .joinToString(", ")
+            .ifBlank { "no sources attempted" }
+        return when {
+            !appOpsAllowed -> "OS background mic policy blocked ($attemptsSummary, screen=${if (screenOn) "ON" else "OFF"})"
+            !screenOn -> "AudioRecord uninitialized ($attemptsSummary, screen=OFF)"
+            else -> "AudioRecord uninitialized ($attemptsSummary)"
+        }
+    }
+
+    /**
+     * Resolves which service action should resurrect a cold-started app process
+     * (e.g., from MainActivity.onCreate or HeartbeatReceiver) based on persisted prefs.
+     */
+    fun resolveStartupAction(
+        isRunning: Boolean,
+        isStandbyMode: Boolean,
+        wasRunningPref: Boolean,
+        isStandbyPref: Boolean
+    ): String? {
+        if (isRunning) return null
+        if (wasRunningPref) return "START_HIDDEN"
+        if (!isStandbyMode && isStandbyPref) return "STANDBY"
+        return null
     }
 
     /**
@@ -441,16 +485,26 @@ class LiveTelemetryDeduplicator {
         val hiddenRecording: Boolean,
         val lastStopSource: String,
         val ecoMode: Boolean,
-        val noiseSuppression: Boolean = false
+        val noiseSuppression: Boolean = false,
+        val hiddenArmed: Boolean = false,
+        val micRetrying: Boolean = false
     )
 
     private var lastState: StateKey? = null
     private var lastSentAtMs: Long = 0L
 
     @Synchronized
-    fun shouldSend(state: StateKey, nowMs: Long, minRepeatMs: Long, force: Boolean = false): Boolean {
+    fun shouldSend(
+        state: StateKey,
+        nowMs: Long,
+        minRepeatMs: Long,
+        force: Boolean = false,
+        forceMinGapMs: Long = 0L
+    ): Boolean {
         val prev = lastState
-        if (force || prev == null || state != prev || (nowMs - lastSentAtMs) >= minRepeatMs) {
+        val stateChanged = prev == null || state != prev
+        val forceAllowed = force && (stateChanged || forceMinGapMs <= 0L || (nowMs - lastSentAtMs) >= forceMinGapMs)
+        if (forceAllowed || stateChanged || (nowMs - lastSentAtMs) >= minRepeatMs) {
             lastState = state
             lastSentAtMs = nowMs
             return true
