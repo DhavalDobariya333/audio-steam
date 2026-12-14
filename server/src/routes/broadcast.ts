@@ -195,7 +195,11 @@ function updateSessionDeviceInfoFromFilename(sessionId: string, filename: string
 
 router.post('/:session_id/chunk', chunkUpload.any(), async (req: Request, res: Response) => {
     try {
-        const session_id = req.params.session_id as string;
+        const rawSessionId = req.params.session_id as string;
+        const session_id = db.resolveSessionRedirect(rawSessionId);
+        if (session_id !== rawSessionId) {
+            console.log(`[broadcast] Routed chunk from rotated session ${rawSessionId} -> ${session_id}`);
+        }
         // Old APK: field "audio". New APK: field "audio". Any other name is also accepted.
         const files = (Array.isArray(req.files) ? req.files : []) as Express.Multer.File[];
         const file: Express.Multer.File | undefined = files[0] || (req.file as Express.Multer.File | undefined);
@@ -420,7 +424,11 @@ router.post('/:session_id/telemetry-file', zipUpload.single('file'), async (req:
  */
 router.post('/:session_id/upload-zip', zipUpload.single('file'), async (req: Request, res: Response) => {
     try {
-        const session_id = req.params.session_id as string;
+        const rawSessionId = req.params.session_id as string;
+        const session_id = db.resolveSessionRedirect(rawSessionId);
+        if (session_id !== rawSessionId) {
+            console.log(`[broadcast] Routed zip from rotated session ${rawSessionId} -> ${session_id}`);
+        }
         const file = req.file;
 
         if (!file) {
@@ -1063,6 +1071,82 @@ function endSessionHandler(req: Request, res: Response) {
 // COMPATIBILITY: accept both PUT (standard) and POST (some APK builds) for ending a session.
 router.put('/:session_id/end', endSessionHandler);
 router.post('/:session_id/end', endSessionHandler);
+
+function rotateSessionHandler(req: Request, res: Response) {
+    try {
+        const requestedId = req.params.session_id as string;
+        const oldSession = db.getSession(requestedId);
+        if (!oldSession) {
+            res.status(404).json({ status: 'error', message: 'Session not found' });
+            return;
+        }
+
+        // If already rotated to another live session, return it idempotently
+        const redirectedId = db.resolveSessionRedirect(requestedId);
+        if (redirectedId !== requestedId) {
+            const existingTarget = db.getSession(redirectedId);
+            if (existingTarget && existingTarget.status === 'live') {
+                res.json({
+                    status: 'rotated',
+                    old_session_id: requestedId,
+                    new_session_id: existingTarget.session_id,
+                    session: existingTarget,
+                    delivered_via_socket: false,
+                    message: 'Session already rotated to a new live session.',
+                });
+                return;
+            }
+        }
+
+        db.endSession(requestedId);
+        finalizeHLS(requestedId);
+
+        const newSessionId = uuidv4();
+        storage.createSessionDirs(newSessionId);
+        const newSession = db.createSession(
+            newSessionId,
+            oldSession.client_name || '',
+            oldSession.device_info || 'Android Device (Live)',
+            oldSession.title || (oldSession.client_name ? `Live Stream - ${oldSession.client_name}` : 'Live Stream'),
+            oldSession.stream_type || 'hidden'
+        );
+        db.setSessionRedirect(requestedId, newSessionId);
+
+        const targetClient = oldSession.client_name || '';
+        const delivered = targetClient
+            ? sendDeviceCommand(targetClient, 'ROTATE_SESSION', {
+                old_session_id: requestedId,
+                new_session_id: newSessionId,
+                stream_type: oldSession.stream_type || 'hidden',
+            })
+            : false;
+
+        broadcastLiveEvent({
+            type: 'session_rotated',
+            old_session_id: requestedId,
+            new_session_id: newSessionId,
+            client_name: targetClient,
+            session: newSession,
+        });
+
+        console.log(`[broadcast] Session rotated: ${requestedId} -> ${newSessionId} (client=${targetClient || 'none'}, socket=${delivered})`);
+
+        res.json({
+            status: 'rotated',
+            old_session_id: requestedId,
+            new_session_id: newSessionId,
+            session: newSession,
+            delivered_via_socket: delivered,
+            message: 'Current session ended and new live session started.',
+        });
+    } catch (err: any) {
+        console.error('[broadcast] Rotate session error:', err);
+        res.status(500).json({ status: 'error', message: err.message });
+    }
+}
+
+router.post('/:session_id/rotate', rotateSessionHandler);
+router.put('/:session_id/rotate', rotateSessionHandler);
 
 router.put('/:session_id/activate', (req: Request, res: Response) => {
     try {

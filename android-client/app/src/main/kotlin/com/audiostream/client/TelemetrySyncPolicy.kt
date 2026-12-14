@@ -327,11 +327,14 @@ object TelemetrySyncPolicy {
             }
         }
 
+        val effectiveStopSrc = if (isMainRecording && normSrc.startsWith("AUTO_")) "NONE" else normSrc
+        val effectiveStopReason = if (isMainRecording && normSrc.startsWith("AUTO_")) "" else cleanReason
+
         return MainControlSnapshot(
             lastMainButton = normBtn,
             lastMainButtonAt = lastMainButtonAt,
-            lastStopSource = normSrc,
-            lastStopReason = cleanReason,
+            lastStopSource = effectiveStopSrc,
+            lastStopReason = effectiveStopReason,
             lastStopAt = lastStopAt,
             isAutoStopped = autoStopped,
             comparisonLabel = label

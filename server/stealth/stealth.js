@@ -1221,6 +1221,10 @@ function generateSessionsHtml(sessionsArray) {
                             <span class="action-btn__icon">🗜️</span>
                             <span>Chunks ZIP</span>
                         </a>
+                        <a href="/chunk-merger.html?session_id=${encodeURIComponent(s.session_id)}" target="_blank" class="action-btn action-btn--studio" title="Merge, Cut, Trim & Download Audio in Studio">
+                            <span class="action-btn__icon">✂️</span>
+                            <span>Trim &amp; Merge</span>
+                        </a>
                     </div>
 
                     <div class="action-group-secondary">
@@ -1229,6 +1233,10 @@ function generateSessionsHtml(sessionsArray) {
                             <span>Copy Link</span>
                         </button>
                         ${isLive ? `
+                        <button class="action-btn action-btn--rotate" onclick="rotateLiveSession('${s.session_id}')" title="End current session & start a new live session">
+                            <span class="action-btn__icon">🔁</span>
+                            <span>New Session</span>
+                        </button>
                         <button class="action-btn action-btn--warning" onclick="endLiveSession('${s.session_id}')" title="End this session">
                             <span class="action-btn__icon">⏹️</span>
                             <span>End Session</span>
@@ -2899,6 +2907,12 @@ document.addEventListener('DOMContentLoaded', () => {
         updateBulkToolbar();
     });
 
+    document.getElementById('btn-bulk-studio')?.addEventListener('click', () => {
+        const selected = Array.from(selectedSessionIds);
+        if (selected.length === 0) return;
+        window.open(`/chunk-merger.html?session_ids=${encodeURIComponent(selected.join(','))}`, '_blank');
+    });
+
     document.getElementById('btn-bulk-pro-download')?.addEventListener('click', () => {
         const selected = Array.from(selectedSessionIds).map(id => state.dashboardSessions.find(s => s.session_id === id) || { session_id: id });
         if (window.ProDownloader && selected.length > 0) {
@@ -2934,6 +2948,38 @@ document.addEventListener('DOMContentLoaded', () => {
         updateBulkToolbar();
     });
 });
+
+async function rotateLiveSession(sessionId) {
+    openActionModal({
+        icon: '🔁',
+        title: 'End & Start New Session?',
+        desc: 'Finalizes the current live session as VOD and immediately starts a fresh live session without stopping recording.',
+        detail: `Current Session: ${sessionId}`,
+        confirmText: 'Start New Session',
+        onConfirm: async () => {
+            try {
+                const res = await fetch(`/api/v1/broadcasts/${encodeURIComponent(sessionId)}/rotate`, {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' }
+                });
+                const data = await res.json().catch(() => ({}));
+                if (res.ok && data.new_session_id) {
+                    const wasPlayingOld = state.currentSession?.session_id === sessionId;
+                    showToast(`Started new live session (${data.new_session_id.slice(0, 8)}...)`, 'success');
+                    await fetchAllData();
+                    if (wasPlayingOld) {
+                        loadSession(data.new_session_id);
+                    }
+                } else {
+                    showToast(data.message || 'Failed to rotate session', 'error');
+                }
+            } catch (e) {
+                console.error('Rotate session error:', e);
+                showToast('Error rotating session', 'error');
+            }
+        }
+    });
+}
 
 async function endLiveSession(sessionId) {
     openActionModal({
@@ -3372,6 +3418,8 @@ function formatTelemetryLogMessageHtml(message) {
             cls = 'livelog-rec livelog-rec--red';
         } else if (/^●\s*MAIN\s*ON/i.test(s) || /^📱\s*Main:ON/i.test(s)) {
             cls = 'livelog-rec livelog-rec--yellow';
+        } else if (/^📞\s*(?!Idle\b).+/i.test(s)) {
+            cls = 'livelog-rec livelog-rec--purple';
         } else if (/^⚪\s*ON\s*\(Unlocked\)/i.test(s) || /^📱\s*ON\s*\(Unlocked\)/i.test(s)) {
             cls += ' livelog-seg--scr-on';
         } else if (/^🔵\s*ON\s*\(Locked\)/i.test(s) || /^📱\s*ON\s*\(Locked\)/i.test(s)) {
@@ -3379,7 +3427,7 @@ function formatTelemetryLogMessageHtml(message) {
         } else if (/^🌑\s*Screen\s*OFF/i.test(s)) {
             cls += ' livelog-seg--scr-off';
         } else if (/^Err:|AUTO-STOP/i.test(s)) {
-            cls += ' livelog-seg--err';
+            cls = 'livelog-rec livelog-rec--maroon';
         }
         return `<span class="${cls}">${liveLogEscapeHtml(s)}</span>`;
     });
@@ -3388,7 +3436,23 @@ function formatTelemetryLogMessageHtml(message) {
 
 function createLiveLogRow(entry) {
     const row = document.createElement('div');
-    row.className = 'livelog-row';
+    const rawMsg = String(entry.message || '');
+    const escapedTag = String(entry.tag || '').replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    const cleanMsg = escapedTag
+        ? rawMsg.replace(new RegExp(`^\\s*\\[${escapedTag}\\]\\s*`), '')
+        : rawMsg;
+
+    let rowStateClass = '';
+    if (entry.level === 'error' || /\bErr:|AUTO-STOP/i.test(cleanMsg)) {
+        rowStateClass = ' livelog-row--err';
+    } else if (/📞\s*(?!Idle\b)[^|]+/i.test(cleanMsg)) {
+        rowStateClass = ' livelog-row--call';
+    } else if (/●\s*REC\s*ON|🎙️\s*Rec:ON/i.test(cleanMsg)) {
+        rowStateClass = ' livelog-row--rec';
+    } else if (/●\s*REC\s*OFF|🎙️\s*Rec:OFF/i.test(cleanMsg)) {
+        rowStateClass = ' livelog-row--stop';
+    }
+    row.className = `livelog-row${rowStateClass}`;
 
     const category = classifyLiveLogCategory(entry);
     const tagColor = liveLogTagColor(entry.tag, entry.level, category);
@@ -3396,12 +3460,6 @@ function createLiveLogRow(entry) {
     const msgColor = tagColor === '#f87171'
         ? '#fca5a5'
         : (tagColor === '#fbbf24' ? '#fde68a' : (category === 'telemetry' ? '#e9d5ff' : '#c9c9d9'));
-
-    const rawMsg = String(entry.message || '');
-    const escapedTag = String(entry.tag || '').replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-    const cleanMsg = escapedTag
-        ? rawMsg.replace(new RegExp(`^\\s*\\[${escapedTag}\\]\\s*`), '')
-        : rawMsg;
 
     const bodyHtml = (category === 'telemetry' && entry.tag === 'ws' && /^Telemetry from\s+/i.test(cleanMsg))
         ? formatTelemetryLogMessageHtml(cleanMsg)

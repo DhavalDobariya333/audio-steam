@@ -386,7 +386,7 @@ function handleDeviceMessage(meta: DeviceSocketMeta, msg: any) {
                 }
                 if (autoStopped) {
                     summaryParts.push(`Err:${lastStopReason || 'AutoStop'}`);
-                } else if (lastStopReason && lastStopSource && lastStopSource !== 'USER_CLICK') {
+                } else if (!mainRecording && !hiddenRecording && lastStopReason && lastStopSource && lastStopSource !== 'USER_CLICK') {
                     summaryParts.push(`Err:${lastStopReason}`);
                 } else if (controlComparison) {
                     summaryParts.push(controlComparison);

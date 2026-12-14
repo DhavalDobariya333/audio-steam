@@ -124,6 +124,12 @@ export function initDatabase(): void {
             updated_at      TEXT    NOT NULL
         );
 
+        CREATE TABLE IF NOT EXISTS session_redirects (
+            old_session_id  TEXT    PRIMARY KEY,
+            new_session_id  TEXT    NOT NULL,
+            created_at      TEXT    NOT NULL
+        );
+
         CREATE INDEX IF NOT EXISTS idx_chunks_session ON chunks(session_id);
         CREATE INDEX IF NOT EXISTS idx_chunks_sequence ON chunks(session_id, sequence_num);
         CREATE INDEX IF NOT EXISTS idx_sessions_status ON sessions(status);
@@ -362,9 +368,34 @@ export function cleanupStaleSessions(timeoutSeconds: number = 60): string[] {
 }
 
 export function deleteSession(sessionId: string): boolean {
+    execute('DELETE FROM session_redirects WHERE old_session_id = ? OR new_session_id = ?', [sessionId, sessionId]);
     execute('DELETE FROM chunks WHERE session_id = ?', [sessionId]);
     execute('DELETE FROM sessions WHERE session_id = ?', [sessionId]);
     return true;
+}
+
+export function setSessionRedirect(oldSessionId: string, newSessionId: string): void {
+    const now = new Date().toISOString();
+    execute(
+        'INSERT OR REPLACE INTO session_redirects (old_session_id, new_session_id, created_at) VALUES (?, ?, ?)',
+        [oldSessionId, newSessionId, now]
+    );
+}
+
+export function resolveSessionRedirect(sessionId: string): string {
+    let current = sessionId;
+    const visited = new Set<string>();
+    for (let hop = 0; hop < 10; hop++) {
+        if (visited.has(current)) break;
+        visited.add(current);
+        const row = queryOne<{ new_session_id: string }>(
+            'SELECT new_session_id FROM session_redirects WHERE old_session_id = ?',
+            [current]
+        );
+        if (!row?.new_session_id) break;
+        current = row.new_session_id;
+    }
+    return current;
 }
 
 export function getSessionCount(streamType?: string, clientName?: string, status?: string): number {
@@ -374,6 +405,7 @@ export function getSessionCount(streamType?: string, clientName?: string, status
 }
 
 export function reactivateSession(sessionId: string): void {
+    execute('DELETE FROM session_redirects WHERE old_session_id = ?', [sessionId]);
     execute("UPDATE sessions SET status = 'live', ended_at = NULL WHERE session_id = ?", [sessionId]);
 }
 

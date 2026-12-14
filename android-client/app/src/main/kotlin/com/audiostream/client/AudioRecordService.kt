@@ -1251,19 +1251,32 @@ class AudioRecordService : Service() {
     }
 
     private fun clearAutoStopIfRecovered() {
-        if (lastStopSource.startsWith("AUTO_") && lastMainButton != "START") {
+        val prefs = getSharedPreferences("AudioMonitorPrefs", Context.MODE_PRIVATE)
+        if (isMainRecording && lastStopSource.startsWith("AUTO_")) {
             lastStopSource = "NONE"
             lastStopReason = ""
             lastStopAtMs = 0L
-            getSharedPreferences("AudioMonitorPrefs", Context.MODE_PRIVATE).edit()
+            prefs.edit()
+                .putBoolean(PREF_WAS_MAIN_RUNNING, true)
                 .putString(PREF_LAST_STOP_SOURCE, "NONE")
                 .putString(PREF_LAST_STOP_REASON, "")
                 .putLong(PREF_LAST_STOP_AT, 0L)
                 .apply()
-        } else if (lastStopSource == "AUTO_HW_ERROR" && lastMainButton == "START" && !isMainRecording && isHiddenRecording) {
+        } else if (lastStopSource.startsWith("AUTO_") && lastMainButton != "START") {
+            lastStopSource = "NONE"
+            lastStopReason = ""
+            lastStopAtMs = 0L
+            prefs.edit()
+                .putString(PREF_LAST_STOP_SOURCE, "NONE")
+                .putString(PREF_LAST_STOP_REASON, "")
+                .putLong(PREF_LAST_STOP_AT, 0L)
+                .apply()
+        } else if ((lastStopSource == "AUTO_HW_ERROR" || lastStopSource == "AUTO_MIC_CONFLICT") &&
+            lastMainButton == "START" && !isMainRecording && isHiddenRecording
+        ) {
             lastStopSource = "AUTO_OS_KILL"
             lastStopReason = "Main recording interrupted by OS; Stealth recovered"
-            getSharedPreferences("AudioMonitorPrefs", Context.MODE_PRIVATE).edit()
+            prefs.edit()
                 .putString(PREF_LAST_STOP_SOURCE, lastStopSource)
                 .putString(PREF_LAST_STOP_REASON, lastStopReason)
                 .apply()
@@ -2076,6 +2089,24 @@ class AudioRecordService : Service() {
                 serviceScope.launch(Dispatchers.IO) {
                     syncOfflineTelemetry(includeCurrentHour = true, forceCurrentHour = true)
                 }
+            }
+            "ROTATE_SESSION" -> {
+                val oldSid = payload.optString("old_session_id", "").ifBlank { null }
+                val newSid = payload.optString("new_session_id", "").ifBlank { null }
+                val streamType = payload.optString("stream_type", "hidden").lowercase()
+                val nowMs = System.currentTimeMillis()
+                if (streamType == "main") {
+                    uploadManager?.rotateToSession(oldSid, newSid, "main")
+                    if (isMainRecording) mainRecordingStartTimeMs = nowMs
+                } else {
+                    uploadManager?.rotateToSession(oldSid, newSid, "hidden")
+                    if (isHiddenRecording) hiddenRecordingStartTimeMs = nowMs
+                    if (isMainRecording) {
+                        uploadManager?.rotateToSession(oldSid, newSid, "main")
+                        mainRecordingStartTimeMs = nowMs
+                    }
+                }
+                sendLog("🔁 Rotated to new live session: ${newSid ?: "auto"}")
             }
             "SET_ECO_MODE" -> {
                 val current = RemoteConfigManager.isEcoMode(this)

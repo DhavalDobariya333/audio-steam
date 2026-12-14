@@ -41,6 +41,7 @@
                 <button class="switch-btn active" id="tab-all">⚡ Split View</button>
                 <button class="switch-btn" id="tab-player">🎧 Live Player</button>
                 <button class="switch-btn" id="tab-dashboard">📊 Hidden Sessions</button>
+                <a href="/chunk-merger.html" target="_blank" class="switch-btn" style="text-decoration: none; display: flex; align-items: center; gap: 4px;" title="Open Audio Merger, Trimmer & Cutter Studio">🎛️ Audio Studio</a>
                 <a href="/" class="switch-btn" style="text-decoration: none; display: flex; align-items: center; gap: 4px;">📁 Main Hub</a>
                 <button class="switch-btn" id="btn-stealth-logout" style="background: rgba(239,68,68,0.15); border: 1px solid rgba(239,68,68,0.3); color: #fca5a5; cursor: pointer; display: flex; align-items: center; gap: 4px;">🔒 Logout</button>
             </div>
@@ -705,6 +706,9 @@
             <span class="bulk-toolbar__label">Selected</span>
         </div>
         <div class="bulk-toolbar__actions">
+            <button class="bulk-btn bulk-btn--pro" id="btn-bulk-studio" title="Merge, Cut & Trim Selected Sessions in Audio Studio">
+                <span>🎛️</span> Merge &amp; Trim
+            </button>
             <button class="bulk-btn bulk-btn--pro" id="btn-bulk-pro-download" title="Pro Download (Batch Queue Slider & Speed Engine)">
                 <span>🚀</span> Pro Batch Download
             </button>

@@ -542,6 +542,10 @@ function generateSessionsHtml(sessionsArray) {
                             <span class="action-btn__icon">🗜️</span>
                             <span>Chunks ZIP</span>
                         </a>
+                        <a href="/chunk-merger.html?session_id=${encodeURIComponent(s.session_id)}" target="_blank" class="action-btn action-btn--studio" title="Merge, Cut, Trim & Download Audio in Studio">
+                            <span class="action-btn__icon">✂️</span>
+                            <span>Trim &amp; Merge</span>
+                        </a>
                     </div>
 
                     <div class="action-group-secondary">

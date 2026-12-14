@@ -126,6 +126,19 @@ object TelemetrySyncPolicyTest {
         check(!sHiddenActiveAfterOldAuto.isAutoStopped && sHiddenActiveAfterOldAuto.comparisonLabel.contains("Hidden Active"),
             "active hidden recording clears stale auto-stop warning when main wasn't started")
 
+        val sMainRecoveredAfterYield = TelemetrySyncPolicy.evaluateMainControlSnapshot(
+            isMainRecording = true, isHiddenRecording = true,
+            lastMainButton = "START", lastMainButtonAt = 1000L,
+            lastStopSource = "AUTO_MIC_CONFLICT", lastStopReason = "Microphone auto-yielded to external app", lastStopAt = 2000L
+        )
+        check(
+            !sMainRecoveredAfterYield.isAutoStopped &&
+                sMainRecoveredAfterYield.lastStopSource == "NONE" &&
+                sMainRecoveredAfterYield.lastStopReason.isEmpty() &&
+                sMainRecoveredAfterYield.comparisonLabel.contains("User Start"),
+            "recovered main recording clears stale AUTO_MIC_CONFLICT reason"
+        )
+
         // 6. Battery-saving backoff and adaptive telemetry/command polling policies
         check(TelemetrySyncPolicy.computeBackoffDelayMs(1, 2_000L, 120_000L) == 2_000L, "backoff step 1 -> 2s")
         check(TelemetrySyncPolicy.computeBackoffDelayMs(2, 2_000L, 120_000L) == 4_000L, "backoff step 2 -> 4s")

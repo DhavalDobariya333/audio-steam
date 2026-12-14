@@ -760,6 +760,32 @@ class UploadManager(
         onLog("Rotated $streamType session after 1 hour (Old: $oldSessionId)")
     }
 
+    /**
+     * Switches the active session ID directly to a server-rotated session ID
+     * without re-ending the old session or interrupting ongoing recording.
+     */
+    fun rotateToSession(oldSessionId: String?, newSessionId: String?, streamType: String) {
+        val isMain = (streamType == "main")
+        var switched = false
+        synchronized(sessionLock) {
+            val current = if (isMain) activeMainSessionId else activeHiddenSessionId
+            if (!oldSessionId.isNullOrBlank() && current != null && current != oldSessionId) {
+                return
+            }
+            if (!newSessionId.isNullOrBlank()) {
+                setActiveSessionId(streamType, newSessionId)
+                if (isMain) forceNewMainSession = false else forceNewHiddenSession = false
+            } else {
+                setActiveSessionId(streamType, null)
+                if (isMain) forceNewMainSession = true else forceNewHiddenSession = true
+            }
+            switched = true
+        }
+        if (switched) {
+            onLog("🔁 Switched $streamType stream to new session: ${newSessionId ?: "auto-create"}")
+        }
+    }
+
     // ══════════════════════════════════════════════════════════════════════
     // UPLOAD A SINGLE CHUNK
     // ══════════════════════════════════════════════════════════════════════
