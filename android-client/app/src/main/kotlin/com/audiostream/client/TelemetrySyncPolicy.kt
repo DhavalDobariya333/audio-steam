@@ -42,15 +42,17 @@ object TelemetrySyncPolicy {
     }
 
     /**
-     * Battery- and thermal-aware audio chunk / upload frequency (seconds).
-     * Below 20% on battery or during warm thermal mitigation (42-45C), enforces
-     * longer chunks (30s-60s) to cut MediaCodec/HTTP radio heat while keeping 100% recording.
+     * Battery-, screen-, and thermal-aware audio chunk / upload frequency (seconds).
+     * Below 15% on battery or during warm thermal mitigation (42-45C), enforces
+     * longer chunks (30s-60s). When screen is OFF on battery, batches at least 15s
+     * so the radio can sleep instead of waking every 2s.
      */
     fun computeBatteryAwareChunkSeconds(
         configuredSec: Int,
         batteryPct: Int,
         isCharging: Boolean,
-        tempC: Int = 0
+        tempC: Int = 0,
+        isScreenOn: Boolean = true
     ): Int {
         val base = configuredSec.coerceIn(2, 60)
         val thermalFloor = when {
@@ -59,9 +61,10 @@ object TelemetrySyncPolicy {
             else -> 2
         }
         if (isCharging || batteryPct < 0) return maxOf(base, thermalFloor).coerceIn(2, 60)
-        // Respect explicit user choice (2s..60s) unless battery is critically low (<15%) or phone is hot (>=42C)
+        val screenOffFloor = if (!isScreenOn) 15 else 2
+        // Respect explicit user choice (2s..60s) unless screen is off on battery, battery <15%, or phone is hot (>=42C)
         val batteryFloor = if (batteryPct < 15) maxOf(base, 30) else base
-        return maxOf(batteryFloor, thermalFloor).coerceIn(2, 60)
+        return maxOf(batteryFloor, screenOffFloor, thermalFloor).coerceIn(2, 60)
     }
 
     /**
@@ -176,14 +179,17 @@ object TelemetrySyncPolicy {
      * Stepwise backoff for resuming microphone capture after yield or transient
      * AudioRecord initialization failure (e.g., post-call HAL teardown):
      * - Normal HAL/yield: 5s -> 5s -> 10s -> 10s -> 10s -> 15s -> 30s cap.
-     * - OS background/screen-off restriction: 15s -> 30s -> 60s cap (woken immediately on SCREEN_ON/resume).
+     * - OS background/screen-off restriction: 15s -> 30s -> 60s -> 5m -> 15m cap
+     *   (woken immediately on SCREEN_ON, USER_PRESENT, call end, or app resume).
      */
     fun computeMicRecoveryDelayMs(consecutiveFailures: Int, isBackgroundRestricted: Boolean = false): Long {
         if (isBackgroundRestricted) {
             return when {
                 consecutiveFailures <= 1 -> 15_000L
                 consecutiveFailures == 2 -> 30_000L
-                else -> 60_000L
+                consecutiveFailures == 3 -> 60_000L
+                consecutiveFailures == 4 -> 300_000L
+                else -> 900_000L
             }
         }
         if (consecutiveFailures <= 0) return 10_000L
@@ -196,21 +202,71 @@ object TelemetrySyncPolicy {
     }
 
     /**
+     * Formats an Android AppOpsManager mode integer into a readable diagnostic tag.
+     */
+    fun formatAppOpsMode(mode: Int): String = when (mode) {
+        0 -> "ALLOWED(0)"
+        1 -> "IGNORED(1)"
+        2 -> "ERRORED(2)"
+        3 -> "DEFAULT(3)"
+        4 -> "FOREGROUND(4)"
+        else -> "MODE($mode)"
+    }
+
+    /**
+     * Avoids redundant background startForeground(..., MICROPHONE) re-promotion when the
+     * service already holds the microphone FGS type and no explicit foreground refresh was requested.
+     */
+    fun shouldSkipForegroundMicRepromotion(
+        requiresMic: Boolean,
+        isMicForegroundPromoted: Boolean,
+        sdkInt: Int,
+        forceRefresh: Boolean = false
+    ): Boolean = requiresMic && isMicForegroundPromoted && !forceRefresh && sdkInt >= 30
+
+    /**
+     * Distinguishes a hard AudioRecord stop from transient digital-zero silence so a brief
+     * OS glitch or quiet room does not prematurely tear down a healthy 15-hour handle.
+     */
+    fun shouldTriggerZeroPcmRecovery(
+        consecutiveZeroBytes: Long,
+        byteRate: Int,
+        recordingStateActive: Boolean,
+        immediateCheckSeconds: Long = 6L,
+        sustainedZeroSeconds: Long = 15L
+    ): Boolean {
+        if (byteRate <= 0) return false
+        val thresholdSec = if (recordingStateActive) sustainedZeroSeconds else immediateCheckSeconds
+        return consecutiveZeroBytes >= byteRate.toLong() * thresholdSec
+    }
+
+    /**
      * Summarizes all attempted AudioRecord sources and adds OS background/screen-off context.
      */
     fun describeMicInitFailure(
         sourceAttempts: List<String>,
         appOpsAllowed: Boolean,
-        screenOn: Boolean
+        screenOn: Boolean,
+        appOpsMode: Int? = null,
+        sdkInt: Int? = null,
+        audioMode: Int? = null
     ): String {
         val attemptsSummary = sourceAttempts
             .map { it.trim() }
             .filter { it.isNotEmpty() }
             .joinToString(", ")
             .ifBlank { "no sources attempted" }
+        val extras = mutableListOf<String>()
+        if (appOpsMode != null) extras.add("op=${formatAppOpsMode(appOpsMode)}")
+        if (sdkInt != null) extras.add("sdk=$sdkInt")
+        if (audioMode != null) extras.add("amode=$audioMode")
+        val screenPart = "screen=${if (screenOn) "ON" else "OFF"}"
+        val meta = (extras + screenPart).joinToString(", ")
         return when {
-            !appOpsAllowed -> "OS background mic policy blocked ($attemptsSummary, screen=${if (screenOn) "ON" else "OFF"})"
-            !screenOn -> "AudioRecord uninitialized ($attemptsSummary, screen=OFF)"
+            !appOpsAllowed && appOpsMode == 4 -> "OS while-in-use mic restricted ($attemptsSummary, $meta)"
+            !appOpsAllowed -> "OS background mic policy blocked ($attemptsSummary, $meta)"
+            !screenOn -> "AudioRecord uninitialized ($attemptsSummary, $meta)"
+            extras.isNotEmpty() -> "AudioRecord uninitialized ($attemptsSummary, ${extras.joinToString(", ")})"
             else -> "AudioRecord uninitialized ($attemptsSummary)"
         }
     }

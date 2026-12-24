@@ -169,6 +169,9 @@ object TelemetrySyncPolicyTest {
         check(TelemetrySyncPolicy.computeBatteryAwareChunkSeconds(2, batteryPct = 14, isCharging = false) == 30, "critical battery <15% sets 30s chunk frequency")
         check(TelemetrySyncPolicy.computeBatteryAwareChunkSeconds(10, batteryPct = 10, isCharging = false) == 30, "critical battery <15% upgrades 10s -> 30s")
         check(TelemetrySyncPolicy.computeBatteryAwareChunkSeconds(45, batteryPct = 10, isCharging = false) == 45, "critical battery <15% preserves even slower 45s config")
+        check(TelemetrySyncPolicy.computeBatteryAwareChunkSeconds(2, batteryPct = 80, isCharging = false, isScreenOn = false) == 15, "screen-off on battery batches 2s -> 15s to let radio sleep")
+        check(TelemetrySyncPolicy.computeBatteryAwareChunkSeconds(2, batteryPct = 80, isCharging = true, isScreenOn = false) == 2, "screen-off while charging keeps configured 2s chunk")
+        check(TelemetrySyncPolicy.computeBatteryAwareChunkSeconds(30, batteryPct = 80, isCharging = false, isScreenOn = false) == 30, "screen-off preserves slower 30s config")
 
         check(TelemetrySyncPolicy.shouldAutoEnableEco(19, isCharging = false, currentAutoEco = false), "auto-Eco enables below 20% on battery")
         check(TelemetrySyncPolicy.shouldAutoEnableEco(22, isCharging = false, currentAutoEco = true), "auto-Eco holds in 20-24% hysteresis band")
@@ -310,7 +313,15 @@ object TelemetrySyncPolicyTest {
         )
         check(
             TelemetrySyncPolicy.computeMicRecoveryDelayMs(3, isBackgroundRestricted = true) == 60_000L,
-            "bg-restricted retry #3+ -> 60s cap"
+            "bg-restricted retry #3 -> 60s"
+        )
+        check(
+            TelemetrySyncPolicy.computeMicRecoveryDelayMs(4, isBackgroundRestricted = true) == 300_000L,
+            "bg-restricted retry #4 -> 5m"
+        )
+        check(
+            TelemetrySyncPolicy.computeMicRecoveryDelayMs(5, isBackgroundRestricted = true) == 900_000L,
+            "bg-restricted retry #5+ -> 15m cap"
         )
 
         val bgBlockedMsg = TelemetrySyncPolicy.describeMicInitFailure(
@@ -382,6 +393,71 @@ object TelemetrySyncPolicyTest {
         check(
             forceDedup.shouldSend(baseKey.copy(micRetrying = false, hiddenRecording = true), nowMs = 10_700L, minRepeatMs = 60_000L, force = true, forceMinGapMs = 0L),
             "explicit manual sync (forceMinGapMs=0) always emits"
+        )
+
+        // 14. Post-call / 15-hour FGS mic promotion preservation, AppOps mode diagnostics, and zero-PCM grace period
+        check(
+            TelemetrySyncPolicy.shouldSkipForegroundMicRepromotion(
+                requiresMic = true, isMicForegroundPromoted = true, sdkInt = 34, forceRefresh = false
+            ),
+            "skips redundant background startForeground(MIC) when already promoted"
+        )
+        check(
+            !TelemetrySyncPolicy.shouldSkipForegroundMicRepromotion(
+                requiresMic = true, isMicForegroundPromoted = true, sdkInt = 34, forceRefresh = true
+            ),
+            "allows explicit foreground refresh of startForeground(MIC)"
+        )
+        check(
+            !TelemetrySyncPolicy.shouldSkipForegroundMicRepromotion(
+                requiresMic = true, isMicForegroundPromoted = false, sdkInt = 34, forceRefresh = false
+            ),
+            "promotes when service does not yet hold microphone FGS type"
+        )
+
+        check(TelemetrySyncPolicy.formatAppOpsMode(0) == "ALLOWED(0)", "formats AppOps ALLOWED")
+        check(TelemetrySyncPolicy.formatAppOpsMode(1) == "IGNORED(1)", "formats AppOps IGNORED")
+        check(TelemetrySyncPolicy.formatAppOpsMode(4) == "FOREGROUND(4)", "formats AppOps FOREGROUND")
+
+        val whileInUseMsg = TelemetrySyncPolicy.describeMicInitFailure(
+            sourceAttempts = listOf("src=1:state=0"),
+            appOpsAllowed = false,
+            screenOn = false,
+            appOpsMode = 4,
+            sdkInt = 34,
+            audioMode = 0
+        )
+        check(
+            whileInUseMsg.contains("while-in-use mic restricted") &&
+                whileInUseMsg.contains("op=FOREGROUND(4)") &&
+                whileInUseMsg.contains("sdk=34") &&
+                whileInUseMsg.contains("amode=0"),
+            "diagnostic distinguishes MODE_FOREGROUND(4) with sdk and audioMode"
+        )
+
+        check(
+            !TelemetrySyncPolicy.shouldTriggerZeroPcmRecovery(
+                consecutiveZeroBytes = 32000L * 6L,
+                byteRate = 32000,
+                recordingStateActive = true
+            ),
+            "does not tear down active AudioRecord on brief 6s zero-PCM glitch"
+        )
+        check(
+            TelemetrySyncPolicy.shouldTriggerZeroPcmRecovery(
+                consecutiveZeroBytes = 32000L * 15L,
+                byteRate = 32000,
+                recordingStateActive = true
+            ),
+            "triggers recovery after sustained 15s pure zero PCM"
+        )
+        check(
+            TelemetrySyncPolicy.shouldTriggerZeroPcmRecovery(
+                consecutiveZeroBytes = 32000L * 6L,
+                byteRate = 32000,
+                recordingStateActive = false
+            ),
+            "triggers fast 6s recovery if AudioRecord recordingState already stopped"
         )
 
         println("Results: $passed PASSED, $failed FAILED")
