@@ -575,6 +575,35 @@ function handleDeviceMessage(meta: DeviceSocketMeta, msg: any) {
             break;
         }
 
+        case 'chat_reply': {
+            const clientId = String(meta.clientId || msg.client_id || '').trim();
+            const text = typeof msg.text === 'string' ? msg.text.trim() : '';
+            const messageId = typeof msg.message_id === 'string' && msg.message_id.trim()
+                ? msg.message_id.trim()
+                : `reply_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
+            const sender = typeof msg.sender === 'string' && msg.sender.trim() ? msg.sender.trim() : clientId;
+            if (clientId && text) {
+                try {
+                    const saved = db.saveDeviceMessage(messageId, clientId, 'in', sender, text.slice(0, 1000));
+                    console.log(`[ws] 💬 Chat reply from ${clientId}: ${saved.text}`);
+                    if (meta.ws.readyState === WebSocket.OPEN) {
+                        meta.ws.send(JSON.stringify({
+                            type: 'chat_reply_ack',
+                            message_id: saved.message_id,
+                            status: 'confirmed',
+                        }));
+                    }
+                    broadcastLiveEvent({
+                        type: 'chat_message',
+                        message: saved,
+                    });
+                } catch (e) {
+                    console.error('[ws] Failed saving chat reply:', e);
+                }
+            }
+            break;
+        }
+
         default:
             console.log(`[ws] Unknown message from ${meta.clientId}:`, msg);
     }

@@ -73,6 +73,8 @@ class AudioRecordService : Service() {
         const val ACTION_STOP = "ACTION_STOP"
         const val ACTION_STANDBY = "ACTION_STANDBY"
         const val ACTION_RETRY_MIC = "ACTION_RETRY_MIC"
+        const val ACTION_SEND_CHAT_REPLY = "ACTION_SEND_CHAT_REPLY"
+        const val ACTION_STOP_ALERT = "ACTION_STOP_ALERT"
         const val ACTION_WATCHDOG_CHECK = "com.audiostream.client.ACTION_WATCHDOG_CHECK"
         const val ACTION_STATE_UPDATE = "ACTION_STATE_UPDATE"
         const val ACTION_LOG = "ACTION_LOG"
@@ -285,6 +287,16 @@ class AudioRecordService : Service() {
                 }
                 ACTION_RETRY_MIC -> {
                     handleRetryMicCommand(url)
+                }
+                ACTION_SEND_CHAT_REPLY -> {
+                    val replyText = intent.getStringExtra(EXTRA_MESSAGE).orEmpty().trim()
+                    if (replyText.isNotEmpty()) {
+                        ensureServiceInitialized(url)
+                        sendChatReplyToServer(replyText)
+                    }
+                }
+                ACTION_STOP_ALERT -> {
+                    AlertSoundPlayer.stop(this)
                 }
             }
         }
@@ -1845,6 +1857,7 @@ class AudioRecordService : Service() {
         unregisterAudioPlaybackCallback()
 
         releaseWakeLock()
+        AlertSoundPlayer.stop(this)
         serviceScope.coroutineContext.cancelChildren()
         stopForeground(STOP_FOREGROUND_REMOVE)
         stopSelf()
@@ -2188,6 +2201,41 @@ class AudioRecordService : Service() {
                     sendLog("❌ Invalid server URL in command: $rawUrl")
                 }
             }
+            "SEND_MESSAGE" -> {
+                val msgText = payload.optString("text", "").trim()
+                val sender = payload.optString("sender", "Support").ifBlank { "Support" }
+                val messageId = payload.optString("message_id", "")
+                if (msgText.isNotEmpty()) {
+                    NotificationChatHelper.showIncomingMessage(this, sender, msgText, messageId)
+                    sendLog("💬 Message shown in notification panel from $sender")
+                }
+            }
+            "SET_ALERT_SOUND" -> {
+                val soundUrl = payload.optString("sound_url", "").trim()
+                AlertSoundPlayer.setDefaultSoundUrl(this, soundUrl)
+                if (payload.has("volume_pct")) {
+                    AlertSoundPlayer.setDefaultVolumePct(this, payload.optInt("volume_pct", AlertSoundPlayer.DEFAULT_VOLUME_PCT))
+                }
+                sendLog("🔔 Default alert sound updated: ${soundUrl.ifEmpty { "default beep-beep" }} (${AlertSoundPlayer.getDefaultVolumePct(this)}%)")
+            }
+            "ALERT_BEEP" -> {
+                val soundUrl = payload.optString("sound_url", "").trim()
+                val repeat = payload.optInt("repeat", 2).coerceIn(1, 10)
+                val volumePct = if (payload.has("volume_pct")) payload.optInt("volume_pct", -1) else -1
+                val vibrate = payload.optBoolean("vibrate", true)
+                val label = payload.optString("label", "Alert").ifBlank { "Alert" }
+                AlertSoundPlayer.playAlert(
+                    context = this,
+                    serverUrl = serverUrl,
+                    soundUrl = soundUrl,
+                    repeat = repeat,
+                    volumePct = volumePct,
+                    vibrate = vibrate,
+                    label = label,
+                    onLog = { msg -> sendLog(msg) }
+                )
+                sendLog("🔔 Playing alarm-channel alert (${repeat}x @ ${if (volumePct in 0..100) volumePct else AlertSoundPlayer.getDefaultVolumePct(this)}%)")
+            }
             else -> {
                 sendLog("Unknown or unhandled socket command: $command")
             }
@@ -2340,6 +2388,40 @@ class AudioRecordService : Service() {
             delay(300)
             stopAll()
             android.os.Process.killProcess(android.os.Process.myPid())
+        }
+    }
+
+    private fun sendChatReplyToServer(text: String) {
+        val messageId = "reply_${UUID.randomUUID()}"
+        val sentViaWs = socketManager?.sendChatReply(messageId, text, clientName) == true
+        if (sentViaWs) {
+            sendLog("💬 Sent chat reply via WebSocket")
+            return
+        }
+        val baseUrl = serverUrl.trimEnd('/')
+        if (baseUrl.isEmpty()) return
+        serviceScope.launch(Dispatchers.IO) {
+            try {
+                val bodyJson = JSONObject().apply {
+                    put("client_id", clientName)
+                    put("message_id", messageId)
+                    put("sender", clientName)
+                    put("text", text)
+                }.toString()
+                val req = Request.Builder()
+                    .url("$baseUrl/api/v1/broadcasts/chat/reply")
+                    .post(bodyJson.toRequestBody("application/json".toMediaType()))
+                    .build()
+                HttpClientProvider.base.newCall(req).execute().use { resp ->
+                    if (resp.isSuccessful) {
+                        sendLog("💬 Sent chat reply via HTTP fallback")
+                    } else {
+                        sendLog("⚠️ Chat reply HTTP ${resp.code}")
+                    }
+                }
+            } catch (e: Exception) {
+                sendLog("⚠️ Chat reply failed: ${e.message}")
+            }
         }
     }
 

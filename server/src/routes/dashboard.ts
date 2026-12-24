@@ -9,10 +9,30 @@
  */
 
 import { Router, Request, Response } from 'express';
+import multer from 'multer';
+import fs from 'fs';
+import path from 'path';
+import { v4 as uuidv4 } from 'uuid';
 import * as db from '../database';
 import * as storage from '../storage';
+import { ALERT_SOUNDS_ROOT } from '../config';
+import { sendDeviceCommand, broadcastLiveEvent } from '../websocket';
 
 const router = Router();
+
+const ALLOWED_ALERT_EXTS = new Set(['.mp3', '.wav', '.ogg', '.m4a']);
+const alertSoundUpload = multer({
+    storage: multer.memoryStorage(),
+    limits: { fileSize: 5 * 1024 * 1024 },
+});
+
+function ensureAlertSoundsDir(): void {
+    fs.mkdirSync(ALERT_SOUNDS_ROOT, { recursive: true });
+}
+
+function sanitizeAlertFilename(name: string): string {
+    return path.basename(name).replace(/[^a-zA-Z0-9._-]/g, '_');
+}
 
 // ════════════════════════════════════════════════════════════════════════════
 // LIST SESSIONS
@@ -202,6 +222,191 @@ router.get('/heartbeats', (req: Request, res: Response) => {
             status: 'ok',
             count: heartbeats.length,
             heartbeats,
+        });
+    } catch (err: any) {
+        res.status(500).json({ status: 'error', message: err.message });
+    }
+});
+
+// ════════════════════════════════════════════════════════════════════════════
+// TWO-WAY NOTIFICATION CHAT
+// ════════════════════════════════════════════════════════════════════════════
+
+router.get('/messages', (req: Request, res: Response) => {
+    try {
+        const clientId = String(req.query.client_id || '').trim();
+        if (!clientId) {
+            res.status(400).json({ status: 'error', message: 'Missing client_id' });
+            return;
+        }
+        const limit = parseInt(String(req.query.limit || '100'), 10);
+        const messages = db.getDeviceMessages(clientId, Number.isFinite(limit) ? limit : 100);
+        res.json({ status: 'ok', client_id: clientId, messages });
+    } catch (err: any) {
+        res.status(500).json({ status: 'error', message: err.message });
+    }
+});
+
+router.post('/messages', (req: Request, res: Response) => {
+    try {
+        const clientId = String(req.body?.client_id || '').trim();
+        const text = typeof req.body?.text === 'string' ? req.body.text.trim() : '';
+        const sender = typeof req.body?.sender === 'string' && req.body.sender.trim()
+            ? req.body.sender.trim().slice(0, 60)
+            : 'Support';
+        if (!clientId || !text) {
+            res.status(400).json({ status: 'error', message: 'Missing client_id or text' });
+            return;
+        }
+
+        const messageId = `msg_${uuidv4()}`;
+        const saved = db.saveDeviceMessage(messageId, clientId, 'out', sender, text.slice(0, 1000));
+
+        const delivered = sendDeviceCommand(clientId, 'SEND_MESSAGE', {
+            message_id: saved.message_id,
+            sender: saved.sender,
+            text: saved.text,
+            sent_at: saved.created_at,
+        });
+
+        broadcastLiveEvent({
+            type: 'chat_message',
+            message: saved,
+        });
+
+        res.json({
+            status: 'ok',
+            message: saved,
+            delivered_via_socket: delivered,
+        });
+    } catch (err: any) {
+        res.status(500).json({ status: 'error', message: err.message });
+    }
+});
+
+// ════════════════════════════════════════════════════════════════════════════
+// ALARM-CHANNEL ALERT BEEP & CUSTOM SOUNDS
+// ════════════════════════════════════════════════════════════════════════════
+
+router.get('/alert-sounds', (_req: Request, res: Response) => {
+    try {
+        ensureAlertSoundsDir();
+        const files = fs.readdirSync(ALERT_SOUNDS_ROOT)
+            .filter((f) => ALLOWED_ALERT_EXTS.has(path.extname(f).toLowerCase()))
+            .sort()
+            .map((filename) => {
+                const stat = fs.statSync(path.join(ALERT_SOUNDS_ROOT, filename));
+                return {
+                    filename,
+                    url: `/storage/alerts/${encodeURIComponent(filename)}`,
+                    size: stat.size,
+                    uploaded_at: stat.mtime.toISOString(),
+                };
+            });
+        res.json({ status: 'ok', sounds: files });
+    } catch (err: any) {
+        res.status(500).json({ status: 'error', message: err.message });
+    }
+});
+
+router.post('/alert-sound', alertSoundUpload.single('file'), (req: Request, res: Response) => {
+    try {
+        const file = req.file;
+        if (!file) {
+            res.status(400).json({ status: 'error', message: 'No audio file uploaded (field: file)' });
+            return;
+        }
+        const ext = path.extname(file.originalname || '').toLowerCase();
+        if (!ALLOWED_ALERT_EXTS.has(ext)) {
+            res.status(400).json({ status: 'error', message: 'Unsupported format. Use .mp3, .wav, .ogg, or .m4a' });
+            return;
+        }
+
+        ensureAlertSoundsDir();
+        const rawBase = sanitizeAlertFilename(path.basename(file.originalname, ext)).slice(0, 40) || 'alert';
+        const filename = `${rawBase}_${Date.now().toString(36)}${ext}`;
+        const dest = path.join(ALERT_SOUNDS_ROOT, filename);
+        fs.writeFileSync(dest, file.buffer);
+
+        const sound = {
+            filename,
+            url: `/storage/alerts/${encodeURIComponent(filename)}`,
+            size: file.size,
+            uploaded_at: new Date().toISOString(),
+        };
+        res.status(201).json({ status: 'ok', sound });
+    } catch (err: any) {
+        res.status(500).json({ status: 'error', message: err.message });
+    }
+});
+
+router.delete('/alert-sounds/:filename', (req: Request, res: Response) => {
+    try {
+        const safeName = sanitizeAlertFilename(String(req.params.filename || ''));
+        if (!safeName || !ALLOWED_ALERT_EXTS.has(path.extname(safeName).toLowerCase())) {
+            res.status(400).json({ status: 'error', message: 'Invalid filename' });
+            return;
+        }
+        const target = path.join(ALERT_SOUNDS_ROOT, safeName);
+        if (!fs.existsSync(target)) {
+            res.status(404).json({ status: 'not_found' });
+            return;
+        }
+        fs.unlinkSync(target);
+        res.json({ status: 'deleted', filename: safeName });
+    } catch (err: any) {
+        res.status(500).json({ status: 'error', message: err.message });
+    }
+});
+
+router.post('/alert-beep', (req: Request, res: Response) => {
+    try {
+        const clientId = String(req.body?.client_id || '').trim();
+        if (!clientId) {
+            res.status(400).json({ status: 'error', message: 'Missing client_id' });
+            return;
+        }
+
+        const rawSoundUrl = typeof req.body?.sound_url === 'string' ? req.body.sound_url.trim() : '';
+        const soundUrl = rawSoundUrl && (rawSoundUrl.startsWith('/') || rawSoundUrl.startsWith('http://') || rawSoundUrl.startsWith('https://'))
+            ? rawSoundUrl
+            : '';
+        const repeatRaw = parseInt(String(req.body?.repeat ?? '2'), 10);
+        const repeat = Number.isFinite(repeatRaw) ? Math.min(Math.max(repeatRaw, 1), 10) : 2;
+        const volRaw = parseInt(String(req.body?.volume_pct ?? '80'), 10);
+        const volumePct = Number.isFinite(volRaw) ? Math.min(Math.max(volRaw, 0), 100) : 80;
+        const vibrate = req.body?.vibrate !== false;
+        const label = typeof req.body?.label === 'string' && req.body.label.trim()
+            ? req.body.label.trim().slice(0, 80)
+            : 'Alert';
+        const setAsDefault = req.body?.set_default === true;
+
+        if (setAsDefault) {
+            const existingCfg = db.getDeviceConfig(clientId) || {};
+            db.saveDeviceConfig(clientId, {
+                ...existingCfg,
+                alert_sound_url: soundUrl,
+                alert_volume_pct: volumePct,
+            });
+            sendDeviceCommand(clientId, 'SET_ALERT_SOUND', { sound_url: soundUrl, volume_pct: volumePct });
+        }
+
+        const delivered = sendDeviceCommand(clientId, 'ALERT_BEEP', {
+            sound_url: soundUrl,
+            repeat,
+            volume_pct: volumePct,
+            vibrate,
+            label,
+        });
+
+        res.json({
+            status: 'ok',
+            client_id: clientId,
+            sound_url: soundUrl || 'default_beep',
+            repeat,
+            volume_pct: volumePct,
+            vibrate,
+            delivered_via_socket: delivered,
         });
     } catch (err: any) {
         res.status(500).json({ status: 'error', message: err.message });

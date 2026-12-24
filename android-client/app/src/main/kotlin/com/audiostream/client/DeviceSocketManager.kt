@@ -415,5 +415,28 @@ class DeviceSocketManager(
         }
     }
 
+    /**
+     * Send an inline notification chat reply back to the server over WebSocket.
+     * Returns true if queued onto the active socket, false if offline.
+     */
+    fun sendChatReply(messageId: String, text: String, sender: String = clientId): Boolean {
+        if (!isConnected.get() || text.isBlank()) return false
+        val ws = webSocket ?: return false
+        return try {
+            val payload = JSONObject().apply {
+                put("type", "chat_reply")
+                put("client_id", clientId)
+                put("message_id", messageId)
+                put("sender", sender)
+                put("text", text)
+                put("timestamp", System.currentTimeMillis())
+            }.toString()
+            ws.send(payload)
+        } catch (e: Exception) {
+            onLog("Error sending chat reply over WebSocket: ${e.message}")
+            false
+        }
+    }
+
     fun isConnected(): Boolean = isConnected.get()
 }

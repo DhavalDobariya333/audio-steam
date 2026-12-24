@@ -567,6 +567,71 @@
                     </div>
                     </div>
                 </section>
+
+                <!-- NOTIFICATION CHAT & ALARM BEEP ALERT -->
+                <section class="section-card" id="sec-chat-alert">
+                    <div class="card-head">
+                        <div class="card-head__info">
+                            <h2 class="card-title" style="color: #fde68a;">💬 Notification Chat &amp; Alert Beep</h2>
+                            <div class="card-sub">Two-way notification replies + Alarm-volume beep (works on Silent / Media 0)</div>
+                        </div>
+                        <div class="card-head__actions">
+                            <button type="button" class="card-collapse-btn" data-collapse-card="sec-chat-alert" aria-expanded="true">▾ Hide</button>
+                        </div>
+                    </div>
+                    <div class="section-card__body" style="display: flex; flex-direction: column; gap: 14px;">
+                        <!-- Chat Panel -->
+                        <div style="padding: 12px 14px; background: rgba(15, 23, 42, 0.55); border: 1px solid rgba(148, 163, 184, 0.22); border-radius: 10px;">
+                            <div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 8px; gap: 8px; flex-wrap: wrap;">
+                                <span style="font-weight: 600; color: #e2e8f0;">💬 Live Chat Thread</span>
+                                <input type="text" id="chat-sender-input" class="select-field" value="Support" placeholder="Sender name" style="max-width: 150px; padding: 6px 10px; font-size: 0.8rem;" title="Name shown on the phone notification">
+                            </div>
+                            <div id="chat-messages-box" style="max-height: 220px; min-height: 90px; overflow-y: auto; display: flex; flex-direction: column; gap: 6px; padding: 8px; background: rgba(9, 9, 18, 0.65); border: 1px solid rgba(148, 163, 184, 0.14); border-radius: 8px; font-size: 0.85rem;">
+                                <div style="color: #64748b; text-align: center; padding: 14px 0;">Select a target device to view or send messages</div>
+                            </div>
+                            <div style="display: flex; gap: 8px; margin-top: 8px; flex-wrap: wrap;">
+                                <input type="text" id="chat-message-input" class="select-field" placeholder="Type a message (shows in phone notification with Reply)..." style="flex: 1 1 200px; min-width: 0;">
+                                <button type="button" class="btn btn--secondary" id="btn-chat-send" style="padding: 10px 16px; white-space: nowrap; background: rgba(16, 185, 129, 0.22); border-color: #10b981; color: #a7f3d0;">📤 Send</button>
+                            </div>
+                        </div>
+
+                        <!-- Alert Beep Panel -->
+                        <div style="padding: 12px 14px; background: rgba(245, 158, 11, 0.08); border: 1px solid rgba(245, 158, 11, 0.28); border-radius: 10px;">
+                            <div style="font-weight: 600; color: #fcd34d; margin-bottom: 4px;">🔔 Alarm-Channel Alert Beep</div>
+                            <div style="font-size: 0.78rem; color: var(--text-muted); margin-bottom: 10px;">
+                                Plays on Android Alarm volume (bypasses Silent/Vibrate &amp; Media 0; muted only if Alarm volume = 0 or DND Total Silence).
+                            </div>
+                            <div style="display: flex; gap: 8px; flex-wrap: wrap; align-items: center;">
+                                <select id="alert-sound-select" class="select-field" style="flex: 1 1 160px; min-width: 0;">
+                                    <option value="">Default: Beep-Beep</option>
+                                </select>
+                                <select id="alert-repeat-select" class="select-field" style="width: 90px;">
+                                    <option value="1">1x</option>
+                                    <option value="2" selected>2x</option>
+                                    <option value="3">3x</option>
+                                    <option value="5">5x</option>
+                                    <option value="10">10x</option>
+                                </select>
+                                <label style="display: inline-flex; align-items: center; gap: 5px; font-size: 0.82rem; color: #fde68a; cursor: pointer;">
+                                    <input type="checkbox" id="alert-vibrate-check" checked> Vibrate
+                                </label>
+                            </div>
+                            <div style="display: flex; gap: 10px; margin-top: 10px; align-items: center; flex-wrap: wrap;">
+                                <label for="alert-volume-slider" style="font-size: 0.8rem; color: #fcd34d; white-space: nowrap;">🔊 Volume:</label>
+                                <input type="range" id="alert-volume-slider" min="0" max="100" step="5" value="80" style="flex: 1 1 140px; min-width: 100px; accent-color: #f59e0b; cursor: pointer;">
+                                <span id="alert-volume-value" style="min-width: 40px; text-align: right; font-size: 0.82rem; font-weight: 600; color: #fef3c7;">80%</span>
+                            </div>
+                            <div style="display: flex; gap: 8px; margin-top: 10px; flex-wrap: wrap; align-items: center;">
+                                <button type="button" class="btn btn--secondary" id="btn-alert-send" style="padding: 10px 16px; background: rgba(245, 158, 11, 0.25); border-color: #f59e0b; color: #fef3c7;">🔔 Send Beep Alert</button>
+                                <button type="button" class="btn btn--secondary" id="btn-alert-set-default" style="padding: 10px 14px; font-size: 0.8rem;">⭐ Save as Default</button>
+                                <label style="display: inline-flex; align-items: center; gap: 6px; padding: 9px 12px; border: 1px dashed rgba(245, 158, 11, 0.45); border-radius: 8px; cursor: pointer; font-size: 0.8rem; color: #fde68a;">
+                                    ⬆️ Upload Sound
+                                    <input type="file" id="alert-sound-upload" accept=".mp3,.wav,.ogg,.m4a,audio/*" style="display: none;">
+                                </label>
+                            </div>
+                        </div>
+                    </div>
+                </section>
             </div>
 
             <!-- RIGHT COLUMN: LIVE TELEMETRY LOGS (ABOVE) & SESSIONS LIST (BELOW) -->

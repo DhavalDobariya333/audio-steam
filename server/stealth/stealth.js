@@ -589,6 +589,8 @@ function initWebSocket() {
                         }
                         loadTelemetryFiles(state.currentSession?.session_id || null, ui.telemetryDeviceSelect?.value || msg.clientId);
                     }
+                } else if (msg.type === 'chat_message' && msg.message) {
+                    handleIncomingChatMessageEvent(msg.message);
                 }
             } catch (e) { }
         };
@@ -2366,6 +2368,7 @@ function initStealthLatencyControls() {
             }
             renderFleetMatrix();
             fetchDeviceLatencyConfig(cid);
+            loadChatMessages(cid);
         });
     }
 
@@ -3780,4 +3783,246 @@ function initLiveLogs() {
 
 document.addEventListener('DOMContentLoaded', () => {
     try { initLiveLogs(); } catch (e) { console.warn('Live logs init failed:', e); }
+    try { initChatAndAlertControls(); } catch (e) { console.warn('Chat & alert init failed:', e); }
 });
+
+// ════════════════════════════════════════════════════════════════════════════
+// TWO-WAY NOTIFICATION CHAT & ALARM BEEP ALERT
+// ════════════════════════════════════════════════════════════════════════════
+
+const chatState = {
+    messages: [],
+    clientId: '',
+};
+
+function renderChatMessages() {
+    const box = document.getElementById('chat-messages-box');
+    if (!box) return;
+    box.innerHTML = '';
+    if (!chatState.clientId) {
+        const empty = document.createElement('div');
+        empty.style.cssText = 'color: #64748b; text-align: center; padding: 14px 0;';
+        empty.textContent = 'Select a target device to view or send messages';
+        box.appendChild(empty);
+        return;
+    }
+    if (!chatState.messages.length) {
+        const empty = document.createElement('div');
+        empty.style.cssText = 'color: #64748b; text-align: center; padding: 14px 0;';
+        empty.textContent = 'No messages yet — send one to show it on the phone notification panel.';
+        box.appendChild(empty);
+        return;
+    }
+    chatState.messages.forEach((m) => {
+        const isOut = m.direction === 'out';
+        const row = document.createElement('div');
+        row.style.cssText = `display:flex; flex-direction:column; align-items:${isOut ? 'flex-end' : 'flex-start'};`;
+        const bubble = document.createElement('div');
+        bubble.style.cssText = isOut
+            ? 'max-width:85%; padding:6px 10px; border-radius:10px 10px 2px 10px; background:rgba(16,185,129,0.22); border:1px solid rgba(16,185,129,0.45); color:#ecfdf5;'
+            : 'max-width:85%; padding:6px 10px; border-radius:10px 10px 10px 2px; background:rgba(59,130,246,0.22); border:1px solid rgba(59,130,246,0.45); color:#eff6ff;';
+        bubble.textContent = m.text || '';
+        const meta = document.createElement('div');
+        meta.style.cssText = 'font-size:0.68rem; color:#64748b; margin-top:2px;';
+        const timeStr = m.created_at ? new Date(m.created_at).toLocaleTimeString('en-IN', { timeZone: 'Asia/Kolkata', hour12: false }) : '';
+        meta.textContent = `${m.sender || (isOut ? 'You' : chatState.clientId)} ${timeStr ? '· ' + timeStr : ''}`;
+        row.appendChild(bubble);
+        row.appendChild(meta);
+        box.appendChild(row);
+    });
+    box.scrollTop = box.scrollHeight;
+}
+
+function handleIncomingChatMessageEvent(msg) {
+    if (!msg || !msg.client_id) return;
+    if (msg.direction === 'in') {
+        showToast(`💬 Reply from ${msg.client_id}: ${msg.text}`, 'info');
+    }
+    const activeCid = ui.remoteClientSelect?.value || '';
+    if (!activeCid || activeCid !== msg.client_id) return;
+    if (chatState.messages.some((m) => m.message_id === msg.message_id)) return;
+    chatState.clientId = activeCid;
+    chatState.messages.push(msg);
+    renderChatMessages();
+}
+
+async function loadChatMessages(clientId) {
+    chatState.clientId = clientId || '';
+    chatState.messages = [];
+    if (!clientId) {
+        renderChatMessages();
+        return;
+    }
+    try {
+        const res = await fetch(`${API_DASHBOARD}/messages?client_id=${encodeURIComponent(clientId)}&limit=100`);
+        if (res.ok) {
+            const data = await res.json();
+            chatState.messages = Array.isArray(data.messages) ? data.messages : [];
+        }
+    } catch (_) { }
+    renderChatMessages();
+}
+
+async function sendChatMessage() {
+    const clientId = ui.remoteClientSelect?.value || '';
+    if (!clientId) {
+        showToast('Please select a target device first', 'error');
+        return;
+    }
+    const input = document.getElementById('chat-message-input');
+    const senderInput = document.getElementById('chat-sender-input');
+    const text = (input?.value || '').trim();
+    const sender = (senderInput?.value || 'Support').trim() || 'Support';
+    if (!text) return;
+
+    try {
+        const res = await fetch(`${API_DASHBOARD}/messages`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ client_id: clientId, sender, text }),
+        });
+        if (res.ok) {
+            const data = await res.json();
+            if (input) input.value = '';
+            if (data.message) handleIncomingChatMessageEvent(data.message);
+            showToast(
+                data.delivered_via_socket
+                    ? `💬 Message pushed to ${clientId} notification panel`
+                    : `⏳ Device offline — message saved to history`,
+                data.delivered_via_socket ? 'success' : 'info'
+            );
+        } else {
+            const err = await res.json().catch(() => ({ message: res.statusText }));
+            showToast(`Chat error: ${err.message}`, 'error');
+        }
+    } catch (_) {
+        showToast('Failed to send chat message', 'error');
+    }
+}
+
+async function loadAlertSounds() {
+    const sel = document.getElementById('alert-sound-select');
+    if (!sel) return;
+    const prev = sel.value;
+    try {
+        const res = await fetch(`${API_DASHBOARD}/alert-sounds`);
+        if (!res.ok) return;
+        const data = await res.json();
+        sel.innerHTML = '';
+        const defOpt = document.createElement('option');
+        defOpt.value = '';
+        defOpt.textContent = 'Default: Beep-Beep';
+        sel.appendChild(defOpt);
+        (data.sounds || []).forEach((s) => {
+            const opt = document.createElement('option');
+            opt.value = s.url;
+            opt.textContent = s.filename;
+            sel.appendChild(opt);
+        });
+        if (prev && Array.from(sel.options).some((o) => o.value === prev)) {
+            sel.value = prev;
+        }
+    } catch (_) { }
+}
+
+async function sendAlertBeep(setAsDefault = false) {
+    const clientId = ui.remoteClientSelect?.value || '';
+    if (!clientId) {
+        showToast('Please select a target device first', 'error');
+        return;
+    }
+    const soundUrl = document.getElementById('alert-sound-select')?.value || '';
+    const repeat = parseInt(document.getElementById('alert-repeat-select')?.value || '2', 10) || 2;
+    const rawVol = parseInt(document.getElementById('alert-volume-slider')?.value ?? '80', 10);
+    const volumePct = Number.isFinite(rawVol) ? Math.min(Math.max(rawVol, 0), 100) : 80;
+    const vibrate = document.getElementById('alert-vibrate-check')?.checked !== false;
+
+    try {
+        const res = await fetch(`${API_DASHBOARD}/alert-beep`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+                client_id: clientId,
+                sound_url: soundUrl,
+                repeat,
+                volume_pct: volumePct,
+                vibrate,
+                set_default: setAsDefault,
+            }),
+        });
+        if (res.ok) {
+            const data = await res.json();
+            showToast(
+                data.delivered_via_socket
+                    ? `🔔 Alert beep sent (${repeat}x @ ${volumePct}%) to ${clientId}${setAsDefault ? ' & saved as default' : ''}`
+                    : `⏳ Device offline — alert not delivered live${setAsDefault ? ' (default sound & volume saved)' : ''}`,
+                data.delivered_via_socket ? 'success' : 'info'
+            );
+        } else {
+            const err = await res.json().catch(() => ({ message: res.statusText }));
+            showToast(`Alert error: ${err.message}`, 'error');
+        }
+    } catch (_) {
+        showToast('Failed to send alert beep', 'error');
+    }
+}
+
+async function uploadAlertSoundFile(file) {
+    if (!file) return;
+    const formData = new FormData();
+    formData.append('file', file);
+    try {
+        const res = await fetch(`${API_DASHBOARD}/alert-sound`, {
+            method: 'POST',
+            body: formData,
+        });
+        if (res.ok) {
+            const data = await res.json();
+            await loadAlertSounds();
+            const sel = document.getElementById('alert-sound-select');
+            if (sel && data.sound?.url) sel.value = data.sound.url;
+            showToast(`🔔 Uploaded alert sound: ${data.sound?.filename || file.name}`, 'success');
+        } else {
+            const err = await res.json().catch(() => ({ message: res.statusText }));
+            showToast(`Upload failed: ${err.message}`, 'error');
+        }
+    } catch (_) {
+        showToast('Failed uploading alert sound', 'error');
+    }
+}
+
+function initChatAndAlertControls() {
+    document.getElementById('btn-chat-send')?.addEventListener('click', sendChatMessage);
+    document.getElementById('chat-message-input')?.addEventListener('keydown', (e) => {
+        if (e.key === 'Enter') {
+            e.preventDefault();
+            sendChatMessage();
+        }
+    });
+    const volSlider = document.getElementById('alert-volume-slider');
+    const volLabel = document.getElementById('alert-volume-value');
+    if (volSlider && volLabel) {
+        const savedVol = localStorage.getItem('stealth_alert_volume_pct');
+        if (savedVol !== null) {
+            const parsed = Math.min(Math.max(parseInt(savedVol, 10) || 80, 0), 100);
+            volSlider.value = String(parsed);
+            volLabel.textContent = `${parsed}%`;
+        }
+        volSlider.addEventListener('input', () => {
+            const v = Math.min(Math.max(parseInt(volSlider.value, 10) || 0, 0), 100);
+            volLabel.textContent = `${v}%`;
+            localStorage.setItem('stealth_alert_volume_pct', String(v));
+        });
+    }
+    document.getElementById('btn-alert-send')?.addEventListener('click', () => sendAlertBeep(false));
+    document.getElementById('btn-alert-set-default')?.addEventListener('click', () => sendAlertBeep(true));
+    document.getElementById('alert-sound-upload')?.addEventListener('change', (e) => {
+        const file = e.target.files?.[0];
+        if (file) uploadAlertSoundFile(file);
+        e.target.value = '';
+    });
+    loadAlertSounds();
+    if (ui.remoteClientSelect?.value) {
+        loadChatMessages(ui.remoteClientSelect.value);
+    }
+}

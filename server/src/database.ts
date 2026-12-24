@@ -124,6 +124,16 @@ export function initDatabase(): void {
             updated_at      TEXT    NOT NULL
         );
 
+        CREATE TABLE IF NOT EXISTS device_messages (
+            id              INTEGER PRIMARY KEY AUTOINCREMENT,
+            message_id      TEXT    UNIQUE NOT NULL,
+            client_id       TEXT    NOT NULL,
+            direction       TEXT    NOT NULL,
+            sender          TEXT    NOT NULL DEFAULT 'Support',
+            text            TEXT    NOT NULL,
+            created_at      TEXT    NOT NULL
+        );
+
         CREATE TABLE IF NOT EXISTS session_redirects (
             old_session_id  TEXT    PRIMARY KEY,
             new_session_id  TEXT    NOT NULL,
@@ -139,6 +149,7 @@ export function initDatabase(): void {
         CREATE INDEX IF NOT EXISTS idx_heartbeats_client ON device_heartbeats(client_id);
         CREATE INDEX IF NOT EXISTS idx_heartbeats_received ON device_heartbeats(received_at);
         CREATE INDEX IF NOT EXISTS idx_configs_client ON device_configs(client_id);
+        CREATE INDEX IF NOT EXISTS idx_messages_client ON device_messages(client_id, created_at DESC);
     `);
 
     // Schema migrations for existing databases
@@ -878,4 +889,45 @@ export function getDeviceConfig(clientId: string): any | null {
     } catch {
         return null;
     }
+}
+
+// ════════════════════════════════════════════════════════════════════════════
+// TWO-WAY NOTIFICATION CHAT MESSAGES
+// ════════════════════════════════════════════════════════════════════════════
+
+export interface DeviceMessage {
+    id: number;
+    message_id: string;
+    client_id: string;
+    direction: 'in' | 'out';
+    sender: string;
+    text: string;
+    created_at: string;
+}
+
+export function saveDeviceMessage(
+    messageId: string,
+    clientId: string,
+    direction: 'in' | 'out',
+    sender: string,
+    text: string
+): DeviceMessage {
+    const now = new Date().toISOString();
+    const existing = queryOne<DeviceMessage>('SELECT * FROM device_messages WHERE message_id = ?', [messageId]);
+    if (existing) return existing;
+    execute(
+        `INSERT INTO device_messages (message_id, client_id, direction, sender, text, created_at)
+         VALUES (?, ?, ?, ?, ?, ?)`,
+        [messageId, clientId, direction, sender, text, now]
+    );
+    return queryOne<DeviceMessage>('SELECT * FROM device_messages WHERE message_id = ?', [messageId])!;
+}
+
+export function getDeviceMessages(clientId: string, limit: number = 100): DeviceMessage[] {
+    const safeLimit = Math.min(Math.max(limit, 1), 300);
+    const rows = queryAll<DeviceMessage>(
+        'SELECT * FROM device_messages WHERE client_id = ? ORDER BY id DESC LIMIT ?',
+        [clientId, safeLimit]
+    );
+    return rows.reverse();
 }

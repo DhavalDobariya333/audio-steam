@@ -1573,6 +1573,39 @@ router.post('/heartbeat', (req: Request, res: Response) => {
 });
 
 // ════════════════════════════════════════════════════════════════════════════
+// CHAT REPLY (APK HTTP fallback when WebSocket is temporarily offline)
+// ════════════════════════════════════════════════════════════════════════════
+
+router.post('/chat/reply', (req: Request, res: Response) => {
+    try {
+        const clientId = String(req.body?.client_id || '').trim();
+        const text = typeof req.body?.text === 'string' ? req.body.text.trim() : '';
+        const messageId = typeof req.body?.message_id === 'string' && req.body.message_id.trim()
+            ? req.body.message_id.trim()
+            : `reply_${uuidv4()}`;
+        const sender = typeof req.body?.sender === 'string' && req.body.sender.trim()
+            ? req.body.sender.trim()
+            : clientId;
+
+        if (!clientId || !text) {
+            res.status(400).json({ status: 'error', message: 'Missing client_id or text' });
+            return;
+        }
+
+        const saved = db.saveDeviceMessage(messageId, clientId, 'in', sender, text.slice(0, 1000));
+        console.log(`[broadcast] 💬 Chat reply via HTTP from ${clientId}: ${saved.text}`);
+        broadcastLiveEvent({
+            type: 'chat_message',
+            message: saved,
+        });
+
+        res.json({ status: 'ok', message: saved });
+    } catch (err: any) {
+        res.status(500).json({ status: 'error', message: err.message });
+    }
+});
+
+// ════════════════════════════════════════════════════════════════════════════
 // GET SESSION INFO (Must remain after /command to prevent route shadowing)
 // ════════════════════════════════════════════════════════════════════════════
 
