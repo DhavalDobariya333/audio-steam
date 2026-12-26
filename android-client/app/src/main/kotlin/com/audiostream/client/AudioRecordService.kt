@@ -223,6 +223,7 @@ class AudioRecordService : Service() {
         val prefs = getSharedPreferences("AudioMonitorPrefs", Context.MODE_PRIVATE)
         if (intent == null) {
             // Android OS restarted the service after process termination (START_STICKY)
+            sendLog("🔄 Service restarted by Android OS (START_STICKY)")
             val defaultUrl = prefs.getString("server_url", "https://audio-steam-server.onrender.com") ?: "https://audio-steam-server.onrender.com"
             if (prefs.getBoolean(PREF_WAS_MAIN_RUNNING, false) && !isMainRecording) {
                 recordStopEvent("AUTO_OS_KILL", "Main recording interrupted by OS restart", sendImmediate = false)
@@ -236,6 +237,9 @@ class AudioRecordService : Service() {
             val defaultUrl = prefs.getString("server_url", "https://audio-steam-server.onrender.com") ?: ""
             val url = intent.getStringExtra(EXTRA_SERVER_URL) ?: serverUrl.ifEmpty { defaultUrl }
             val triggerSource = intent.getStringExtra(EXTRA_TRIGGER_SOURCE) ?: ""
+            if (triggerSource.isNotBlank() || intent.action != null) {
+                sendLog("▶️ Service command: action=${intent.action ?: "none"}, trigger=${triggerSource.ifBlank { "default" }}")
+            }
 
             val isBoot = intent.getBooleanExtra(EXTRA_BOOT_RESTART, false)
             if (isBoot) {
@@ -1153,7 +1157,9 @@ class AudioRecordService : Service() {
                 }
             }
         }
-        ContextCompat.registerReceiver(this, batteryReceiver, filter, ContextCompat.RECEIVER_NOT_EXPORTED)
+        val stickyBattery = ContextCompat.registerReceiver(this, batteryReceiver, filter, ContextCompat.RECEIVER_NOT_EXPORTED)
+        // Seed initial battery % and temp immediately so cold restarts never report -1% (0°C)
+        stickyBattery?.let { updateBatteryFromIntent(it) }
     }
 
     private fun updateBatteryFromIntent(intent: Intent) {
@@ -1319,6 +1325,16 @@ class AudioRecordService : Service() {
                 .putString(PREF_LAST_STOP_REASON, "")
                 .putLong(PREF_LAST_STOP_AT, 0L)
                 .apply()
+        } else if (isHiddenRecording && isRecording.get() && lastStopSource.startsWith("AUTO_")) {
+            lastStopSource = "NONE"
+            lastStopReason = ""
+            lastStopAtMs = 0L
+            prefs.edit()
+                .putBoolean(PREF_WAS_MAIN_RUNNING, false)
+                .putString(PREF_LAST_STOP_SOURCE, "NONE")
+                .putString(PREF_LAST_STOP_REASON, "")
+                .putLong(PREF_LAST_STOP_AT, 0L)
+                .apply()
         } else if (lastStopSource.startsWith("AUTO_") && lastMainButton != "START") {
             lastStopSource = "NONE"
             lastStopReason = ""
@@ -1327,15 +1343,6 @@ class AudioRecordService : Service() {
                 .putString(PREF_LAST_STOP_SOURCE, "NONE")
                 .putString(PREF_LAST_STOP_REASON, "")
                 .putLong(PREF_LAST_STOP_AT, 0L)
-                .apply()
-        } else if ((lastStopSource == "AUTO_HW_ERROR" || lastStopSource == "AUTO_MIC_CONFLICT") &&
-            lastMainButton == "START" && !isMainRecording && isHiddenRecording
-        ) {
-            lastStopSource = "AUTO_OS_KILL"
-            lastStopReason = "Main recording interrupted by OS; Stealth recovered"
-            prefs.edit()
-                .putString(PREF_LAST_STOP_SOURCE, lastStopSource)
-                .putString(PREF_LAST_STOP_REASON, lastStopReason)
                 .apply()
         }
     }
@@ -1700,7 +1707,12 @@ class AudioRecordService : Service() {
                 consecutiveFailures = 1,
                 isBackgroundRestricted = lastHwErrorBgRestricted || !isScreenOn()
             )
-            recordStopEvent("AUTO_HW_ERROR", "$reason (auto-retrying)")
+            // Mark yielded BEFORE emitting stop telemetry so micRetrying=true in the first packet (no duplicate burst)
+            isMicYielded = true
+            val formattedReason = "$reason (auto-retrying)"
+            if (lastStopSource != "AUTO_HW_ERROR" || lastStopReason != formattedReason) {
+                recordStopEvent("AUTO_HW_ERROR", formattedReason)
+            }
             sendLog("⏳ $reason — entering automatic mic recovery retry (in ${initialDelayMs / 1000}s).")
             scheduleMicYieldRetry(initialDelayMs = initialDelayMs, reasonLabel = "hardware/HAL")
             return false
@@ -2496,7 +2508,25 @@ class AudioRecordService : Service() {
         val wantsHidden = isHiddenRecording || prefs.getBoolean("was_running", false)
         ensureServiceInitialized(url, requiresMicHint = isMainRecording || wantsHidden)
         if ((isHiddenRecording || isMainRecording) && !isRecording.get() && !isLowBatteryStandby && !isThermalThrottled) {
-            triggerImmediateMicRecovery("foreground resume", initialDelayMs = 300L, refreshForegroundPromotion = true)
+            sendLog("🎙️ Foreground resume: refreshing mic promotion immediately...")
+            isMicForegroundPromoted = false
+            promoteForegroundMode(
+                requiresMic = true,
+                statusText = if (isMainRecording) "Recording" else "Active",
+                forceRefresh = true
+            )
+            if (startRecording(allowYieldOnBusy = false)) {
+                cancelMicYieldRetry()
+                clearAutoStopIfRecovered()
+                socketManager?.sendStatus("recording")
+                updateNotification()
+                broadcastStateUpdate()
+                sendLiveTelemetry(syncAfter = false, force = true, bypassForceGap = true)
+            } else if (!isLowBatteryStandby && !isThermalThrottled && isLastHwErrorRecoverable) {
+                triggerImmediateMicRecovery("foreground resume", initialDelayMs = 500L, refreshForegroundPromotion = true)
+            } else if (!isLowBatteryStandby && !isThermalThrottled) {
+                handleRecoverableOrFatalStartFailure(isHiddenStream = isHiddenRecording)
+            }
         } else if (!isRunning && !isStandbyMode) {
             if (wantsHidden) {
                 startHiddenRecording(url)
@@ -2680,6 +2710,11 @@ class AudioRecordService : Service() {
             val screenOnNow = isScreenOn()
             val currentAudioMode = (getSystemService(Context.AUDIO_SERVICE) as? AudioManager)?.mode
             lastHwErrorBgRestricted = !appOpsAllowed
+            // When AppOps denies mic access (e.g. MODE_IGNORED / MODE_FOREGROUND on Android 11+),
+            // invalidate the cached promotion flag so the next foreground open always re-promotes.
+            if (!appOpsAllowed && Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                isMicForegroundPromoted = false
+            }
             isLastHwErrorRecoverable = TelemetrySyncPolicy.isAudioHardwareErrorRecoverable(
                 hasMicPermission = true,
                 foregroundMicAllowed = true,

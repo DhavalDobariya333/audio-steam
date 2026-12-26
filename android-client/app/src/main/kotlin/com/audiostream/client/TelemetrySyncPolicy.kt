@@ -354,6 +354,13 @@ object TelemetrySyncPolicy {
             isMainRecording -> {
                 false to if (normBtn == "START") "🟢 Main Active (User Start)" else "🟢 Main Active"
             }
+            isHiddenRecording && normBtn == "START" -> {
+                if (normSrc.startsWith("AUTO_")) {
+                    false to "🟢 Mic Active (Stealth Recovered)"
+                } else {
+                    false to "🟢 Mic Active (Stealth)"
+                }
+            }
             isHiddenRecording && normBtn != "START" -> {
                 false to "🕵️ Remote/Hidden Active (Main Idle)"
             }
@@ -383,8 +390,9 @@ object TelemetrySyncPolicy {
             }
         }
 
-        val effectiveStopSrc = if (isMainRecording && normSrc.startsWith("AUTO_")) "NONE" else normSrc
-        val effectiveStopReason = if (isMainRecording && normSrc.startsWith("AUTO_")) "" else cleanReason
+        val isAnyRecActive = isMainRecording || isHiddenRecording
+        val effectiveStopSrc = if (isAnyRecActive && normSrc.startsWith("AUTO_")) "NONE" else normSrc
+        val effectiveStopReason = if (isAnyRecActive && normSrc.startsWith("AUTO_")) "" else cleanReason
 
         return MainControlSnapshot(
             lastMainButton = normBtn,

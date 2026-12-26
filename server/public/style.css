@@ -2674,6 +2674,13 @@ body {
     background: rgba(255, 255, 255, 0.04);
 }
 
+.tel-line--rec {
+    color: #6ee7b7;
+    background: rgba(16, 185, 129, 0.10);
+    border-left: 3px solid #10b981;
+    padding-left: 6px;
+}
+
 .tel-line--alert {
     color: #fca5a5;
     background: rgba(239, 68, 68, 0.08);
@@ -2697,6 +2704,10 @@ body {
     color: #c4b5fd;
     font-weight: 700;
     margin-right: 6px;
+}
+
+.tel-line--rec .tel-line__evt {
+    color: #34d399;
 }
 
 .tel-line--alert .tel-line__evt {

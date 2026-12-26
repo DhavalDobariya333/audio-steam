@@ -139,6 +139,31 @@ object TelemetrySyncPolicyTest {
             "recovered main recording clears stale AUTO_MIC_CONFLICT reason"
         )
 
+        val sStealthRecoveredAfterMainStart = TelemetrySyncPolicy.evaluateMainControlSnapshot(
+            isMainRecording = false, isHiddenRecording = true,
+            lastMainButton = "START", lastMainButtonAt = 1000L,
+            lastStopSource = "AUTO_OS_KILL", lastStopReason = "Main recording interrupted by OS; Stealth recovered", lastStopAt = 2000L
+        )
+        check(
+            !sStealthRecoveredAfterMainStart.isAutoStopped &&
+                sStealthRecoveredAfterMainStart.lastStopSource == "NONE" &&
+                sStealthRecoveredAfterMainStart.lastStopReason.isEmpty() &&
+                sStealthRecoveredAfterMainStart.comparisonLabel.contains("Stealth Recovered") &&
+                sStealthRecoveredAfterMainStart.comparisonLabel.contains("🟢"),
+            "active stealth recording after user START shows green recovered status instead of auto-stop error"
+        )
+
+        val sStealthActiveWithMainStart = TelemetrySyncPolicy.evaluateMainControlSnapshot(
+            isMainRecording = false, isHiddenRecording = true,
+            lastMainButton = "START", lastMainButtonAt = 1000L,
+            lastStopSource = "NONE", lastStopReason = "", lastStopAt = 0L
+        )
+        check(
+            !sStealthActiveWithMainStart.isAutoStopped &&
+                sStealthActiveWithMainStart.comparisonLabel.contains("🟢 Mic Active"),
+            "active stealth recording with main START button shows green Mic Active"
+        )
+
         // 6. Battery-saving backoff and adaptive telemetry/command polling policies
         check(TelemetrySyncPolicy.computeBackoffDelayMs(1, 2_000L, 120_000L) == 2_000L, "backoff step 1 -> 2s")
         check(TelemetrySyncPolicy.computeBackoffDelayMs(2, 2_000L, 120_000L) == 4_000L, "backoff step 2 -> 4s")

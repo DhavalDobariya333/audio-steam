@@ -178,6 +178,7 @@
         .row--call { background: rgba(16,185,129,0.07); }
         .row--lowbat { background: rgba(239,68,68,0.07); }
         .row--autostop { background: rgba(239,68,68,0.14); }
+        .row--active { background: rgba(16,185,129,0.14); color: #d1fae5; }
 
         pre.raw-log {
             margin: 0; padding: 12px; max-height: 520px; overflow: auto;
@@ -717,7 +718,9 @@
         const inCall = call && !/Idle/i.test(call);
         const dndOn = /DND:\s*ON/i.test(dnd);
         const isNetOff = /Net:\s*OFF|📵/i.test(net);
-        const isAutoStopped = /AUTO[_-]?STOP|Not User Click/i.test(ctrl);
+        const isMicActive = /Stealth Recovered|Mic Active|Main Active|Hidden Active|REC\s*ON|Stealth:ON|Main:ON/i.test(ctrl)
+            && !/Mic init failed|IGNORED\(1\)|OS background mic policy/i.test(ctrl);
+        const isAutoStopped = !isMicActive && /AUTO[_-]?STOP|Not User Click/i.test(ctrl);
 
         return {
             time,
@@ -737,6 +740,7 @@
             netText: net,
             isNetOff,
             ctrlText: ctrl,
+            isMicActive,
             isAutoStopped,
             raw: line,
         };
@@ -911,9 +915,11 @@
             let html = '';
             for (let i = 0; i < limit; i++) {
                 const r = rows[i];
-                const cls = r.isAutoStopped
-                    ? 'row--autostop'
-                    : (r.inCall ? 'row--call' : (r.batteryPct !== null && r.batteryPct >= 0 && r.batteryPct <= 15 ? 'row--lowbat' : ''));
+                const cls = r.isMicActive
+                    ? 'row--active'
+                    : (r.isAutoStopped
+                        ? 'row--autostop'
+                        : (r.inCall ? 'row--call' : (r.batteryPct !== null && r.batteryPct >= 0 && r.batteryPct <= 15 ? 'row--lowbat' : '')));
                 html += `<tr class="${cls}">
                     <td style="font-family:var(--mono); color:#93c5fd;">${esc(r.time || '—')}</td>
                     <td>${esc(r.batteryText)}</td>

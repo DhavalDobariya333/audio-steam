@@ -972,7 +972,7 @@ function renderFleetMatrix() {
         const tel = state.telemetryByClient[cid] || dev?.last_telemetry || {};
         const status = dev?.status || 'offline';
         const isActive = cid === activeTarget;
-        const isAutoStop = Boolean(tel.autoStopped);
+        const isAutoStop = Boolean(tel.autoStopped) && !tel.mainRecording && !tel.hiddenRecording;
 
         let statusColor = '#64748b';
         let statusLabel = '● OFFLINE';
@@ -1569,14 +1569,16 @@ function applyMainControlTelemetry(msg) {
         }
     }
     if (ui.telemetryStopReasonBadge && (msg.controlComparison !== undefined || msg.autoStopped !== undefined || msg.lastStopSource !== undefined)) {
-        const cmp = msg.controlComparison || (msg.lastStopReason ? `${msg.lastStopSource}: ${msg.lastStopReason}` : '🛑 Idle');
+        const micActive = Boolean(msg.mainRecording || msg.hiddenRecording);
+        const rawCmp = msg.controlComparison || (msg.lastStopReason ? `${msg.lastStopSource}: ${msg.lastStopReason}` : '🛑 Idle');
+        const cmp = (micActive && /AUTO[_-]?STOP|Not User Click/i.test(rawCmp)) ? '🟢 Mic Active (Stealth Recovered)' : rawCmp;
         const atStr = formatTelemetryTimeShort(msg.lastStopAt);
-        const fullText = (msg.autoStopped && atStr && !cmp.includes('IST')) ? `${cmp} @ ${atStr}` : cmp;
+        const fullText = (!micActive && msg.autoStopped && atStr && !cmp.includes('IST')) ? `${cmp} @ ${atStr}` : cmp;
         ui.telemetryStopReasonBadge.textContent = fullText;
-        if (msg.autoStopped) {
-            ui.telemetryStopReasonBadge.className = 'status-badge status-badge--red';
-        } else if (msg.mainRecording) {
+        if (micActive) {
             ui.telemetryStopReasonBadge.className = 'status-badge status-badge--green';
+        } else if (msg.autoStopped) {
+            ui.telemetryStopReasonBadge.className = 'status-badge status-badge--red';
         } else if (msg.lastStopSource === 'USER_CLICK') {
             ui.telemetryStopReasonBadge.className = 'status-badge status-badge--cyan';
         } else {
@@ -3192,6 +3194,9 @@ window.viewTelemetryArchiveFromBtn = function(btn) {
 
 function classifyTelemetryArchiveLine(line) {
     const upper = line.toUpperCase();
+    const isMicRecoveredOrOn = /STEALTH RECOVERED|MIC ACTIVE|MAIN ACTIVE|HIDDEN ACTIVE|STEALTH:ON|MAIN:ON|REC\s*ON/.test(upper)
+        && !/MIC INIT FAILED|IGNORED\(1\)|OS BACKGROUND MIC POLICY/.test(upper);
+    if (isMicRecoveredOrOn) return 'rec';
     if (/AUTO.?STOP|ERROR|FAIL|OFFLINE|CRITICAL|4\d°C|5\d°C|LOW BAT/.test(upper)) return 'alert';
     if (/CALL|WHATSAPP|INSTAGRAM|TELEGRAM|ZOOM|MEET|CELLULAR|VOIP|SPEECH|VOICE|AWA|AIG|ATG|ACELL|AMIC/.test(upper)) return 'call';
     if (/BAT|CHARG|USB|AC|WIRELESS|SCREEN|UNLOCK|LOCK|POCKET|DESK/.test(upper)) return 'power';
@@ -3238,9 +3243,11 @@ function renderTelemetryArchivePreview() {
     const slice = matched.length > 600 ? matched.slice(matched.length - 600) : matched;
     const html = slice.map((line) => {
         const kind = classifyTelemetryArchiveLine(line);
-        const cls = kind === 'alert'
-            ? 'tel-line tel-line--alert'
-            : (kind === 'call' ? 'tel-line tel-line--call' : (kind === 'power' ? 'tel-line tel-line--power' : 'tel-line'));
+        const cls = kind === 'rec'
+            ? 'tel-line tel-line--rec'
+            : (kind === 'alert'
+                ? 'tel-line tel-line--alert'
+                : (kind === 'call' ? 'tel-line tel-line--call' : (kind === 'power' ? 'tel-line tel-line--power' : 'tel-line')));
         const parts = line.split(' | ');
         if (parts.length >= 2) {
             const ts = escapeHtml(parts[0]);
@@ -3412,6 +3419,7 @@ function formatTelemetryLogMessageHtml(message) {
     const dev = clean.slice(0, colonIdx);
     const body = clean.slice(colonIdx + 2);
     const isMainOnly = /Stealth:OFF\b/i.test(body) && /Main:ON\b/i.test(body);
+    const isAnyMicOn = /●\s*REC\s*ON|🎙️\s*Rec:ON|Stealth:ON|Main:ON/i.test(body);
     const parts = body.split(/\s*\|\s*/).map((seg) => {
         const s = seg.trim();
         let cls = 'livelog-seg';
@@ -3421,6 +3429,8 @@ function formatTelemetryLogMessageHtml(message) {
             cls = 'livelog-rec livelog-rec--red';
         } else if (/^●\s*MAIN\s*ON/i.test(s) || /^📱\s*Main:ON/i.test(s)) {
             cls = 'livelog-rec livelog-rec--yellow';
+        } else if (/^(?:Stealth:ON|Main:ON|🟢\s*(?:Mic|Main)\s*Active|🕵️\s*Remote\/Hidden\s*Active)/i.test(s)) {
+            cls = 'livelog-rec livelog-rec--green';
         } else if (/^📞\s*(?!Idle\b).+/i.test(s)) {
             cls = 'livelog-rec livelog-rec--purple';
         } else if (/^⚪\s*ON\s*\(Unlocked\)/i.test(s) || /^📱\s*ON\s*\(Unlocked\)/i.test(s)) {
@@ -3430,7 +3440,9 @@ function formatTelemetryLogMessageHtml(message) {
         } else if (/^🌑\s*Screen\s*OFF/i.test(s)) {
             cls += ' livelog-seg--scr-off';
         } else if (/^Err:|AUTO-STOP/i.test(s)) {
-            cls = 'livelog-rec livelog-rec--maroon';
+            cls = (isAnyMicOn && /Stealth recovered|Mic Active/i.test(s))
+                ? 'livelog-rec livelog-rec--green'
+                : 'livelog-rec livelog-rec--maroon';
         }
         return `<span class="${cls}">${liveLogEscapeHtml(s)}</span>`;
     });
@@ -3446,12 +3458,13 @@ function createLiveLogRow(entry) {
         : rawMsg;
 
     let rowStateClass = '';
-    if (entry.level === 'error' || /\bErr:|AUTO-STOP/i.test(cleanMsg)) {
+    const isMicOnRow = /●\s*REC\s*ON|🎙️\s*Rec:ON|Stealth:ON|Main:ON|🟢\s*(?:Mic|Main)\s*Active/i.test(cleanMsg);
+    if (isMicOnRow && entry.level !== 'error') {
+        rowStateClass = ' livelog-row--rec';
+    } else if (entry.level === 'error' || /\bErr:|AUTO-STOP/i.test(cleanMsg)) {
         rowStateClass = ' livelog-row--err';
     } else if (/📞\s*(?!Idle\b)[^|]+/i.test(cleanMsg)) {
         rowStateClass = ' livelog-row--call';
-    } else if (/●\s*REC\s*ON|🎙️\s*Rec:ON/i.test(cleanMsg)) {
-        rowStateClass = ' livelog-row--rec';
     } else if (/●\s*REC\s*OFF|🎙️\s*Rec:OFF/i.test(cleanMsg)) {
         rowStateClass = ' livelog-row--stop';
     }
