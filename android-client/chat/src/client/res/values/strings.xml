@@ -1,0 +1,5 @@
+<resources>
+    <string name="app_name">QuickChat</string>
+    <string name="auth_title">QuickChat</string>
+    <string name="auth_subtitle">Enter your name and invite code to start chatting</string>
+</resources>

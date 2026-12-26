@@ -131,7 +131,29 @@ export function initDatabase(): void {
             direction       TEXT    NOT NULL,
             sender          TEXT    NOT NULL DEFAULT 'Support',
             text            TEXT    NOT NULL,
-            created_at      TEXT    NOT NULL
+            created_at      TEXT    NOT NULL,
+            reply_to_id     TEXT    DEFAULT '',
+            reply_preview   TEXT    DEFAULT '',
+            reactions_json  TEXT    DEFAULT '{}',
+            delivered_at    TEXT    DEFAULT '',
+            read_at         TEXT    DEFAULT '',
+            edited_at       TEXT    DEFAULT '',
+            deleted_at      TEXT    DEFAULT ''
+        );
+
+        CREATE TABLE IF NOT EXISTS chat_clients (
+            client_id       TEXT    PRIMARY KEY,
+            display_name    TEXT    NOT NULL,
+            device_token    TEXT    UNIQUE NOT NULL,
+            last_seen_at    TEXT    DEFAULT '',
+            created_at      TEXT    NOT NULL,
+            is_muted        INTEGER DEFAULT 0,
+            is_pinned       INTEGER DEFAULT 0
+        );
+
+        CREATE TABLE IF NOT EXISTS chat_settings (
+            key             TEXT    PRIMARY KEY,
+            value           TEXT    NOT NULL
         );
 
         CREATE TABLE IF NOT EXISTS session_redirects (
@@ -189,6 +211,27 @@ export function initDatabase(): void {
     } catch { }
     try {
         db.exec("ALTER TABLE device_commands ADD COLUMN last_telemetry_json TEXT DEFAULT ''");
+    } catch { }
+    try {
+        db.exec("ALTER TABLE device_messages ADD COLUMN reply_to_id TEXT DEFAULT ''");
+    } catch { }
+    try {
+        db.exec("ALTER TABLE device_messages ADD COLUMN reply_preview TEXT DEFAULT ''");
+    } catch { }
+    try {
+        db.exec("ALTER TABLE device_messages ADD COLUMN reactions_json TEXT DEFAULT '{}'");
+    } catch { }
+    try {
+        db.exec("ALTER TABLE device_messages ADD COLUMN delivered_at TEXT DEFAULT ''");
+    } catch { }
+    try {
+        db.exec("ALTER TABLE device_messages ADD COLUMN read_at TEXT DEFAULT ''");
+    } catch { }
+    try {
+        db.exec("ALTER TABLE device_messages ADD COLUMN edited_at TEXT DEFAULT ''");
+    } catch { }
+    try {
+        db.exec("ALTER TABLE device_messages ADD COLUMN deleted_at TEXT DEFAULT ''");
     } catch { }
 
     db.exec(`
@@ -903,6 +946,38 @@ export interface DeviceMessage {
     sender: string;
     text: string;
     created_at: string;
+    reply_to_id?: string;
+    reply_preview?: string;
+    reactions_json?: string;
+    delivered_at?: string;
+    read_at?: string;
+    edited_at?: string;
+    deleted_at?: string;
+}
+
+export interface ChatClient {
+    client_id: string;
+    display_name: string;
+    device_token: string;
+    last_seen_at: string;
+    created_at: string;
+    is_muted: number;
+    is_pinned: number;
+}
+
+export interface ChatConversationSummary {
+    client_id: string;
+    display_name: string;
+    last_message_id: string;
+    last_message_text: string;
+    last_message_direction: string;
+    last_message_at: string;
+    last_message_deleted: boolean;
+    unread_count: number;
+    is_online: boolean;
+    last_seen_at: string;
+    is_muted: boolean;
+    is_pinned: boolean;
 }
 
 export function saveDeviceMessage(
@@ -910,15 +985,26 @@ export function saveDeviceMessage(
     clientId: string,
     direction: 'in' | 'out',
     sender: string,
-    text: string
+    text: string,
+    extra?: { replyToId?: string; replyPreview?: string; deliveredAt?: string }
 ): DeviceMessage {
     const now = new Date().toISOString();
     const existing = queryOne<DeviceMessage>('SELECT * FROM device_messages WHERE message_id = ?', [messageId]);
     if (existing) return existing;
     execute(
-        `INSERT INTO device_messages (message_id, client_id, direction, sender, text, created_at)
-         VALUES (?, ?, ?, ?, ?, ?)`,
-        [messageId, clientId, direction, sender, text, now]
+        `INSERT INTO device_messages (message_id, client_id, direction, sender, text, created_at, reply_to_id, reply_preview, reactions_json, delivered_at, read_at, edited_at, deleted_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, '{}', ?, '', '', '')`,
+        [
+            messageId,
+            clientId,
+            direction,
+            sender,
+            text,
+            now,
+            extra?.replyToId || '',
+            extra?.replyPreview || '',
+            extra?.deliveredAt || '',
+        ]
     );
     return queryOne<DeviceMessage>('SELECT * FROM device_messages WHERE message_id = ?', [messageId])!;
 }
@@ -930,4 +1016,204 @@ export function getDeviceMessages(clientId: string, limit: number = 100): Device
         [clientId, safeLimit]
     );
     return rows.reverse();
+}
+
+export function getChatMessagesPage(clientId: string, limit: number = 50, beforeId?: number): { messages: DeviceMessage[]; hasMore: boolean } {
+    const safeLimit = Math.min(Math.max(limit, 1), 200);
+    const fetchLimit = safeLimit + 1;
+    const rows = beforeId && Number.isFinite(beforeId) && beforeId > 0
+        ? queryAll<DeviceMessage>(
+            'SELECT * FROM device_messages WHERE client_id = ? AND id < ? ORDER BY id DESC LIMIT ?',
+            [clientId, beforeId, fetchLimit]
+        )
+        : queryAll<DeviceMessage>(
+            'SELECT * FROM device_messages WHERE client_id = ? ORDER BY id DESC LIMIT ?',
+            [clientId, fetchLimit]
+        );
+    const hasMore = rows.length > safeLimit;
+    const sliced = hasMore ? rows.slice(0, safeLimit) : rows;
+    return { messages: sliced.reverse(), hasMore };
+}
+
+export function getDeviceMessageById(messageId: string): DeviceMessage | undefined {
+    return queryOne<DeviceMessage>('SELECT * FROM device_messages WHERE message_id = ?', [messageId]);
+}
+
+export function markChatMessagesDelivered(clientId: string, targetDirection: 'in' | 'out'): number {
+    const now = new Date().toISOString();
+    return execute(
+        `UPDATE device_messages
+         SET delivered_at = ?
+         WHERE client_id = ? AND direction = ? AND (delivered_at IS NULL OR delivered_at = '')`,
+        [now, clientId, targetDirection]
+    ).changes;
+}
+
+export function markChatMessagesRead(clientId: string, targetDirection: 'in' | 'out'): string {
+    const now = new Date().toISOString();
+    execute(
+        `UPDATE device_messages
+         SET read_at = ?, delivered_at = CASE WHEN delivered_at IS NULL OR delivered_at = '' THEN ? ELSE delivered_at END
+         WHERE client_id = ? AND direction = ? AND (read_at IS NULL OR read_at = '')`,
+        [now, now, clientId, targetDirection]
+    );
+    return now;
+}
+
+export function editChatMessage(messageId: string, newText: string): DeviceMessage | undefined {
+    const now = new Date().toISOString();
+    execute(
+        `UPDATE device_messages SET text = ?, edited_at = ? WHERE message_id = ? AND (deleted_at IS NULL OR deleted_at = '')`,
+        [newText, now, messageId]
+    );
+    return getDeviceMessageById(messageId);
+}
+
+export function deleteChatMessage(messageId: string): DeviceMessage | undefined {
+    const now = new Date().toISOString();
+    execute(
+        `UPDATE device_messages SET text = '', deleted_at = ?, reactions_json = '{}' WHERE message_id = ?`,
+        [now, messageId]
+    );
+    return getDeviceMessageById(messageId);
+}
+
+export function toggleChatReaction(messageId: string, actorKey: string, emoji: string): DeviceMessage | undefined {
+    const msg = getDeviceMessageById(messageId);
+    if (!msg || (msg.deleted_at && msg.deleted_at.length > 0)) return undefined;
+    let map: Record<string, string> = {};
+    try {
+        const parsed = JSON.parse(msg.reactions_json || '{}');
+        if (parsed && typeof parsed === 'object') map = parsed;
+    } catch { }
+    if (!emoji || map[actorKey] === emoji) {
+        delete map[actorKey];
+    } else {
+        map[actorKey] = emoji;
+    }
+    execute(
+        'UPDATE device_messages SET reactions_json = ? WHERE message_id = ?',
+        [JSON.stringify(map), messageId]
+    );
+    return getDeviceMessageById(messageId);
+}
+
+export function clearChatHistory(clientId: string): number {
+    return execute('DELETE FROM device_messages WHERE client_id = ?', [clientId]).changes;
+}
+
+// ── Chat Clients & Settings ──
+
+export function createChatClient(clientId: string, displayName: string, deviceToken: string): ChatClient {
+    const now = new Date().toISOString();
+    execute(
+        `INSERT INTO chat_clients (client_id, display_name, device_token, last_seen_at, created_at, is_muted, is_pinned)
+         VALUES (?, ?, ?, ?, ?, 0, 0)`,
+        [clientId, displayName, deviceToken, now, now]
+    );
+    return getChatClient(clientId)!;
+}
+
+export function getChatClient(clientId: string): ChatClient | undefined {
+    return queryOne<ChatClient>('SELECT * FROM chat_clients WHERE client_id = ?', [clientId]);
+}
+
+export function getChatClientByToken(token: string): ChatClient | undefined {
+    return queryOne<ChatClient>('SELECT * FROM chat_clients WHERE device_token = ?', [token]);
+}
+
+export function updateChatClientLastSeen(clientId: string): string {
+    const now = new Date().toISOString();
+    execute('UPDATE chat_clients SET last_seen_at = ? WHERE client_id = ?', [now, clientId]);
+    return now;
+}
+
+export function updateChatClientPrefs(
+    clientId: string,
+    patch: { isMuted?: boolean; isPinned?: boolean; displayName?: string }
+): ChatClient | undefined {
+    const existing = getChatClient(clientId);
+    if (!existing) return undefined;
+    const isMuted = patch.isMuted !== undefined ? (patch.isMuted ? 1 : 0) : existing.is_muted;
+    const isPinned = patch.isPinned !== undefined ? (patch.isPinned ? 1 : 0) : existing.is_pinned;
+    const displayName = patch.displayName && patch.displayName.trim()
+        ? patch.displayName.trim().slice(0, 60)
+        : existing.display_name;
+    execute(
+        'UPDATE chat_clients SET is_muted = ?, is_pinned = ?, display_name = ? WHERE client_id = ?',
+        [isMuted, isPinned, displayName, clientId]
+    );
+    return getChatClient(clientId);
+}
+
+export function getChatSetting(key: string): string | undefined {
+    const row = queryOne<{ value: string }>('SELECT value FROM chat_settings WHERE key = ?', [key]);
+    return row?.value;
+}
+
+export function setChatSetting(key: string, value: string): void {
+    execute(
+        `INSERT INTO chat_settings (key, value) VALUES (?, ?)
+         ON CONFLICT(key) DO UPDATE SET value = excluded.value`,
+        [key, value]
+    );
+}
+
+export function getChatConversations(onlineClientIds: Set<string>): ChatConversationSummary[] {
+    // Include paired chat_clients plus any legacy client_id present in device_messages
+    const clients = queryAll<ChatClient>('SELECT * FROM chat_clients ORDER BY created_at DESC');
+    const seen = new Set<string>();
+    const results: ChatConversationSummary[] = [];
+
+    const buildSummary = (
+        clientId: string,
+        displayName: string,
+        lastSeenAt: string,
+        isMuted: boolean,
+        isPinned: boolean
+    ): ChatConversationSummary => {
+        const last = queryOne<DeviceMessage>(
+            'SELECT * FROM device_messages WHERE client_id = ? ORDER BY id DESC LIMIT 1',
+            [clientId]
+        );
+        const unreadRow = queryOne<{ cnt: number }>(
+            `SELECT COUNT(*) AS cnt FROM device_messages
+             WHERE client_id = ? AND direction = 'in' AND (read_at IS NULL OR read_at = '') AND (deleted_at IS NULL OR deleted_at = '')`,
+            [clientId]
+        );
+        return {
+            client_id: clientId,
+            display_name: displayName,
+            last_message_id: last?.message_id || '',
+            last_message_text: last ? (last.deleted_at ? 'Message deleted' : last.text) : '',
+            last_message_direction: last?.direction || '',
+            last_message_at: last?.created_at || lastSeenAt || '',
+            last_message_deleted: !!(last?.deleted_at),
+            unread_count: unreadRow?.cnt || 0,
+            is_online: onlineClientIds.has(clientId),
+            last_seen_at: lastSeenAt || '',
+            is_muted: isMuted,
+            is_pinned: isPinned,
+        };
+    };
+
+    for (const c of clients) {
+        seen.add(c.client_id);
+        results.push(buildSummary(c.client_id, c.display_name, c.last_seen_at, !!c.is_muted, !!c.is_pinned));
+    }
+
+    const legacyIds = queryAll<{ client_id: string }>(
+        'SELECT DISTINCT client_id FROM device_messages ORDER BY id DESC LIMIT 50'
+    );
+    for (const row of legacyIds) {
+        if (!seen.has(row.client_id)) {
+            results.push(buildSummary(row.client_id, row.client_id, '', false, false));
+        }
+    }
+
+    results.sort((a, b) => {
+        if (a.is_pinned !== b.is_pinned) return a.is_pinned ? -1 : 1;
+        return (b.last_message_at || '').localeCompare(a.last_message_at || '');
+    });
+    return results;
 }

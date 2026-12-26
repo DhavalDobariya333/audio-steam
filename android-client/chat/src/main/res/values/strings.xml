@@ -1,0 +1,11 @@
+<resources>
+    <string name="support_name">Support</string>
+    <string name="composer_hint">Message</string>
+    <string name="search_hint">Search messages…</string>
+    <string name="online">Online</string>
+    <string name="typing">typing…</string>
+    <string name="connecting">Connecting…</string>
+    <string name="offline">Offline · queued</string>
+    <string name="message_deleted">This message was deleted</string>
+    <string name="edited">edited</string>
+</resources>

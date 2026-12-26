@@ -16,3 +16,4 @@ dependencyResolutionManagement {
 rootProject.name = "AudioStreamClient"
 include(":app")
 include(":monitor")
+include(":chat")

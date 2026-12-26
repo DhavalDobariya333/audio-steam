@@ -1,0 +1,69 @@
+<?xml version="1.0" encoding="utf-8"?>
+<LinearLayout xmlns:android="http://schemas.android.com/apk/res/android"
+    android:layout_width="match_parent"
+    android:layout_height="wrap_content"
+    android:background="@color/chat_surface"
+    android:orientation="vertical"
+    android:padding="16dp">
+
+    <LinearLayout
+        android:id="@+id/reactionRow"
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:layout_marginBottom="14dp"
+        android:gravity="center"
+        android:orientation="horizontal">
+
+        <TextView android:id="@+id/rxThumbs" android:layout_width="0dp" android:layout_height="44dp" android:layout_weight="1" android:gravity="center" android:text="👍" android:textSize="24sp" android:background="?attr/selectableItemBackgroundBorderless" />
+        <TextView android:id="@+id/rxHeart" android:layout_width="0dp" android:layout_height="44dp" android:layout_weight="1" android:gravity="center" android:text="❤️" android:textSize="24sp" android:background="?attr/selectableItemBackgroundBorderless" />
+        <TextView android:id="@+id/rxLaugh" android:layout_width="0dp" android:layout_height="44dp" android:layout_weight="1" android:gravity="center" android:text="😂" android:textSize="24sp" android:background="?attr/selectableItemBackgroundBorderless" />
+        <TextView android:id="@+id/rxWow" android:layout_width="0dp" android:layout_height="44dp" android:layout_weight="1" android:gravity="center" android:text="😮" android:textSize="24sp" android:background="?attr/selectableItemBackgroundBorderless" />
+        <TextView android:id="@+id/rxPray" android:layout_width="0dp" android:layout_height="44dp" android:layout_weight="1" android:gravity="center" android:text="🙏" android:textSize="24sp" android:background="?attr/selectableItemBackgroundBorderless" />
+    </LinearLayout>
+
+    <View android:layout_width="match_parent" android:layout_height="1dp" android:background="@color/chat_divider" />
+
+    <TextView
+        android:id="@+id/actionReply"
+        android:layout_width="match_parent"
+        android:layout_height="48dp"
+        android:background="?attr/selectableItemBackground"
+        android:gravity="center_vertical"
+        android:paddingHorizontal="8dp"
+        android:text="Reply"
+        android:textColor="@color/chat_text_primary"
+        android:textSize="15sp" />
+
+    <TextView
+        android:id="@+id/actionCopy"
+        android:layout_width="match_parent"
+        android:layout_height="48dp"
+        android:background="?attr/selectableItemBackground"
+        android:gravity="center_vertical"
+        android:paddingHorizontal="8dp"
+        android:text="Copy text"
+        android:textColor="@color/chat_text_primary"
+        android:textSize="15sp" />
+
+    <TextView
+        android:id="@+id/actionEdit"
+        android:layout_width="match_parent"
+        android:layout_height="48dp"
+        android:background="?attr/selectableItemBackground"
+        android:gravity="center_vertical"
+        android:paddingHorizontal="8dp"
+        android:text="Edit"
+        android:textColor="@color/chat_text_primary"
+        android:textSize="15sp" />
+
+    <TextView
+        android:id="@+id/actionDelete"
+        android:layout_width="match_parent"
+        android:layout_height="48dp"
+        android:background="?attr/selectableItemBackground"
+        android:gravity="center_vertical"
+        android:paddingHorizontal="8dp"
+        android:text="Delete for everyone"
+        android:textColor="@color/chat_danger"
+        android:textSize="15sp" />
+</LinearLayout>

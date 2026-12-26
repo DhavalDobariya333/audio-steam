@@ -31,7 +31,9 @@ import { checkFfmpeg, finalizeHLS, recordHlsListener, backfillHLS, ensureHlsPlay
 import broadcastRoutes from './routes/broadcast';
 import dashboardRoutes from './routes/dashboard';
 import listenRoutes from './routes/listen';
-import { initWebSocketServer } from './websocket';
+import chatRoutes from './routes/chat';
+import { initWebSocketServer, handleDeviceUpgrade } from './websocket';
+import { initChatWebSocketServer, handleChatUpgrade } from './chatSocket';
 import { initLiveLogCapture, handleLiveLogSse, getRecentEntries, logApi, handleLiveLogDownload, parseLogFilter } from './livelog';
 import { requestInspector } from './requestdebug';
 
@@ -55,8 +57,12 @@ const authMiddleware = (req: express.Request, res: express.Response, next: expre
         req.path === '/style.css' ||
         req.path === '/favicon.ico' ||
         req.path === '/up' ||
+        req.path === '/.well-known/assetlinks.json' ||
+        req.path === '/open' ||
+        req.path.startsWith('/open/') ||
         req.path.startsWith('/api/v1/auth') ||
         req.path.startsWith('/api/v1/broadcasts') || 
+        req.path.startsWith('/api/v1/chat') ||
         req.path === '/api/v1/listen/active' ||
         req.path.startsWith('/api/v1/health') ||
         req.path.startsWith('/storage') ||
@@ -144,6 +150,7 @@ app.get(['/login', '/login.html'], (_req, res) => {
 app.use('/api/v1/broadcasts', broadcastRoutes);
 app.use('/api/v1/dashboard', dashboardRoutes);
 app.use('/api/v1/listen', listenRoutes);
+app.use('/api/v1/chat', chatRoutes);
 
 // ── Health Check ──
 app.get('/api/v1/health', (_req, res) => {
@@ -156,6 +163,60 @@ app.get('/api/v1/health', (_req, res) => {
 
 app.get('/up', (_req, res) => {
     res.type('text/plain').send('up and running');
+});
+
+// ── Android App Links Verification & Fallback Landing Page ──
+const ANDROID_APP_PACKAGE = process.env.ANDROID_APP_PACKAGE || 'com.audiostream.client';
+const ANDROID_APP_SHA256 = (
+    process.env.ANDROID_APP_SHA256 ||
+    '6F:DE:A8:22:AF:B6:73:CD:29:D0:E3:F9:22:AE:43:B4:80:5B:50:F9:D0:5E:28:0B:48:F0:1A:C1:43:7A:F0:84'
+)
+    .split(',')
+    .map((s) => s.trim())
+    .filter(Boolean);
+
+app.get('/.well-known/assetlinks.json', (_req, res) => {
+    res.setHeader('Content-Type', 'application/json; charset=utf-8');
+    res.setHeader('Cache-Control', 'public, max-age=3600');
+    res.json([
+        {
+            relation: ['delegate_permission/common.handle_all_urls'],
+            target: {
+                namespace: 'android_app',
+                package_name: ANDROID_APP_PACKAGE,
+                sha256_cert_fingerprints: ANDROID_APP_SHA256,
+            },
+        },
+    ]);
+});
+
+app.get(['/open', '/open/*'], (req, res) => {
+    const rawHost = req.get('host') || 'audio-steam-server.onrender.com';
+    const host = /^[a-zA-Z0-9.-]+(:\d+)?$/.test(rawHost) ? rawHost : 'audio-steam-server.onrender.com';
+    const intentUrl = `intent://${host}/open#Intent;scheme=https;package=${encodeURIComponent(ANDROID_APP_PACKAGE)};end`;
+    res.setHeader('Content-Type', 'text/html; charset=utf-8');
+    res.setHeader('Cache-Control', 'no-store');
+    res.send(`<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Audio Monitor</title>
+  <style>
+    body { font-family: system-ui, sans-serif; background: #0f172a; color: #e2e8f0; display: flex; min-height: 100vh; align-items: center; justify-content: center; margin: 0; padding: 24px; text-align: center; }
+    .card { max-width: 360px; background: #1e293b; border: 1px solid #334155; border-radius: 14px; padding: 24px; }
+    a.btn { display: inline-block; margin-top: 16px; padding: 12px 20px; border-radius: 10px; background: #2563eb; color: #fff; text-decoration: none; font-weight: 600; }
+    p { color: #94a3b8; font-size: 0.92rem; line-height: 1.45; }
+  </style>
+</head>
+<body>
+  <div class="card">
+    <h2>Audio Monitor</h2>
+    <p>Tap below to open the app on this device.</p>
+    <a class="btn" href="${intentUrl}">Open App</a>
+  </div>
+</body>
+</html>`);
 });
 
 // ── Static File Serving ──
@@ -370,8 +431,24 @@ async function start(): Promise<void> {
         console.log('         with your actual Render domain like "https://your-app.onrender.com")\n');
     });
 
-    // 6. Initialize Real-Time WebSocket Gateway
-    initWebSocketServer(server);
+    // 6. Initialize Real-Time WebSocket Gateways (/ws/device + /ws/chat)
+    initWebSocketServer();
+    initChatWebSocketServer();
+    server.on('upgrade', (req, socket, head) => {
+        try {
+            const rawUrl = req.url || '/';
+            const pathname = rawUrl.split('?')[0];
+            if (pathname === '/ws/device') {
+                handleDeviceUpgrade(req, socket, head);
+            } else if (pathname === '/ws/chat') {
+                handleChatUpgrade(req, socket, head);
+            } else {
+                socket.destroy();
+            }
+        } catch {
+            try { socket.destroy(); } catch { }
+        }
+    });
 
     // ── Graceful Shutdown ──
     const shutdown = (signal: string) => {

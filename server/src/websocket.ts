@@ -8,6 +8,7 @@
  */
 
 import http from 'http';
+import { Duplex } from 'stream';
 import { WebSocketServer, WebSocket } from 'ws';
 import url from 'url';
 import * as db from './database';
@@ -73,10 +74,10 @@ function startStaleSocketSweep(): void {
     if (typeof sweepTimer.unref === 'function') sweepTimer.unref();
 }
 
-export function initWebSocketServer(server: http.Server): WebSocketServer {
+export function initWebSocketServer(_server?: http.Server): WebSocketServer {
+    if (wss) return wss;
     wss = new WebSocketServer({
-        server,
-        path: '/ws/device',
+        noServer: true,
         maxPayload: 20 * 1024 * 1024, // Support compressed offline telemetry uploads
     });
 
@@ -158,6 +159,13 @@ export function initWebSocketServer(server: http.Server): WebSocketServer {
     console.log('[ws] WebSocket Gateway initialized on /ws/device');
     startStaleSocketSweep();
     return wss;
+}
+
+export function handleDeviceUpgrade(req: http.IncomingMessage, socket: Duplex, head: Buffer): void {
+    const server = initWebSocketServer();
+    server.handleUpgrade(req, socket, head, (ws) => {
+        server.emit('connection', ws, req);
+    });
 }
 
 function registerDevice(clientId: string, meta: DeviceSocketMeta) {
@@ -384,12 +392,17 @@ function handleDeviceMessage(meta: DeviceSocketMeta, msg: any) {
                     if (hasMainRec) recDetails.push(`Main:${mainRecording ? 'ON' : 'OFF'}`);
                     summaryParts.push(recDetails.join(' '));
                 }
-                if (autoStopped) {
+                const isAnyMicOn = hiddenRecording || mainRecording;
+                if (autoStopped && !isAnyMicOn) {
                     summaryParts.push(`Err:${lastStopReason || 'AutoStop'}`);
-                } else if (!mainRecording && !hiddenRecording && lastStopReason && lastStopSource && lastStopSource !== 'USER_CLICK') {
+                } else if (!isAnyMicOn && lastStopReason && lastStopSource && lastStopSource !== 'USER_CLICK') {
                     summaryParts.push(`Err:${lastStopReason}`);
                 } else if (controlComparison) {
-                    summaryParts.push(controlComparison);
+                    summaryParts.push(
+                        isAnyMicOn && /AUTO[_-]?STOP|Not User Click/i.test(controlComparison)
+                            ? '🟢 Mic Active (Stealth Recovered)'
+                            : controlComparison
+                    );
                 }
 
                 // Keep tracking thermal / slow cadence timestamp for diagnostics

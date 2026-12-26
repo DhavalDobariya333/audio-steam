@@ -1,0 +1,28 @@
+<resources>
+    <color name="chat_bg">#0B0F17</color>
+    <color name="chat_surface">#121826</color>
+    <color name="chat_surface_alt">#1A2334</color>
+    <color name="chat_divider">#1F293B</color>
+    <color name="chat_accent">#3B82F6</color>
+    <color name="chat_accent_soft">#1E3A5F</color>
+    <color name="chat_accent_pressed">#2563EB</color>
+    <color name="chat_bubble_out">#2563EB</color>
+    <color name="chat_bubble_out_text">#FFFFFF</color>
+    <color name="chat_bubble_out_meta">#BFDBFE</color>
+    <color name="chat_bubble_in">#172033</color>
+    <color name="chat_bubble_in_stroke">#222F47</color>
+    <color name="chat_bubble_in_text">#F1F5F9</color>
+    <color name="chat_bubble_in_meta">#94A3B8</color>
+    <color name="chat_text_primary">#F8FAFC</color>
+    <color name="chat_text_secondary">#94A3B8</color>
+    <color name="chat_text_muted">#64748B</color>
+    <color name="chat_online">#22C55E</color>
+    <color name="chat_offline">#475569</color>
+    <color name="chat_warn">#F59E0B</color>
+    <color name="chat_danger">#EF4444</color>
+    <color name="chat_read_tick">#93C5FD</color>
+    <color name="chat_search_highlight">#713F12</color>
+    <color name="chat_pill_bg">#1A2438</color>
+    <color name="chat_chip_bg">#1A2742</color>
+    <color name="chat_chip_text">#93C5FD</color>
+</resources>

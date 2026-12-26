@@ -32,6 +32,10 @@ export const MAIN_PASSWORD = process.env.MAIN_PASSWORD || process.env.DASHBOARD_
 export const STEALTH_PASSWORD = process.env.STEALTH_PASSWORD || 'stealth#9842';
 export const AUTH_SECRET = process.env.AUTH_SECRET || 'audio-stream-auth-key-secret-9842';
 
+// ── Standalone Minimal Chat App ──
+export const CHAT_INVITE_CODE = (process.env.CHAT_INVITE_CODE || '774200').trim();
+export const CHAT_ADMIN_PASSWORD = process.env.CHAT_ADMIN_PASSWORD || '';
+
 // ── Audio ──
 export const CHUNK_DURATION_MS = 2000;
 export const MAX_UPLOAD_SIZE = 5 * 1024 * 1024; // 5 MB per chunk
