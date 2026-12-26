@@ -40,6 +40,7 @@ class ChatKeepAliveService : Service(), ChatSocketManager.Listener {
         }
         ChatSocketManager.addListener(this)
         ChatSocketManager.start(this)
+        WebRtcCallManager.init(this)
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {

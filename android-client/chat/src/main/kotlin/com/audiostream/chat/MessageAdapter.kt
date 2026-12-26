@@ -21,13 +21,17 @@ sealed class ChatRow {
 class MessageAdapter(
     private val isAdmin: Boolean,
     private val onLongPress: (ChatMessage) -> Unit,
-    private val onRetryClick: (ChatMessage) -> Unit
+    private val onRetryClick: (ChatMessage) -> Unit,
+    private val onCallBackClick: () -> Unit = {},
+    private val onPlayRecordingClick: (ChatMessage) -> Unit = {},
+    private val onSaveRecordingClick: (ChatMessage) -> Unit = {}
 ) : RecyclerView.Adapter<RecyclerView.ViewHolder>() {
 
     companion object {
         private const val TYPE_DATE = 0
         private const val TYPE_OUT = 1
         private const val TYPE_IN = 2
+        private const val TYPE_CALL = 3
     }
 
     private val rows = mutableListOf<ChatRow>()
@@ -66,7 +70,11 @@ class MessageAdapter(
 
     override fun getItemViewType(position: Int): Int = when (val r = rows[position]) {
         is ChatRow.DateDivider -> TYPE_DATE
-        is ChatRow.Msg -> if (r.message.isMine(isAdmin)) TYPE_OUT else TYPE_IN
+        is ChatRow.Msg -> when {
+            r.message.isCall -> TYPE_CALL
+            r.message.isMine(isAdmin) -> TYPE_OUT
+            else -> TYPE_IN
+        }
     }
 
     override fun getItemCount(): Int = rows.size
@@ -75,6 +83,7 @@ class MessageAdapter(
         val inf = LayoutInflater.from(parent.context)
         return when (viewType) {
             TYPE_DATE -> DateVH(inf.inflate(R.layout.item_date_divider, parent, false))
+            TYPE_CALL -> CallBubbleVH(inf.inflate(R.layout.item_call_bubble, parent, false))
             TYPE_OUT -> MsgVH(inf.inflate(R.layout.item_msg_out, parent, false), true)
             else -> MsgVH(inf.inflate(R.layout.item_msg_in, parent, false), false)
         }
@@ -83,7 +92,32 @@ class MessageAdapter(
     override fun onBindViewHolder(holder: RecyclerView.ViewHolder, position: Int) {
         when (val row = rows[position]) {
             is ChatRow.DateDivider -> (holder as DateVH).tvDate.text = row.label
-            is ChatRow.Msg -> (holder as MsgVH).bind(row.message, row.groupedWithNext)
+            is ChatRow.Msg -> {
+                if (row.message.isCall) (holder as CallBubbleVH).bind(row.message)
+                else (holder as MsgVH).bind(row.message, row.groupedWithNext)
+            }
+        }
+    }
+
+    private inner class CallBubbleVH(v: View) : RecyclerView.ViewHolder(v) {
+        private val tvText: TextView = v.findViewById(R.id.tvCallBubbleText)
+        private val tvTime: TextView = v.findViewById(R.id.tvCallBubbleTime)
+        private val tvCallBack: TextView = v.findViewById(R.id.tvCallBackChip)
+        private val tvPlay: TextView = v.findViewById(R.id.tvCallPlayChip)
+        private val tvSave: TextView = v.findViewById(R.id.tvCallSaveChip)
+
+        fun bind(m: ChatMessage) {
+            tvText.text = m.text.ifBlank { "Voice call" }
+            tvTime.text = ChatTime.formatClock(m.createdAt)
+            val isMissed = m.callStatus == "missed" || m.callStatus == "unavailable" || m.callStatus == "declined"
+            tvCallBack.visibility = if (isMissed) View.VISIBLE else View.GONE
+            tvCallBack.setOnClickListener { onCallBackClick() }
+
+            val canPlay = m.hasRecording && m.callId.isNotBlank()
+            tvPlay.visibility = if (canPlay) View.VISIBLE else View.GONE
+            tvSave.visibility = if (canPlay) View.VISIBLE else View.GONE
+            tvPlay.setOnClickListener { onPlayRecordingClick(m) }
+            tvSave.setOnClickListener { onSaveRecordingClick(m) }
         }
     }
 

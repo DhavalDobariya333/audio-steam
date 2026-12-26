@@ -28,6 +28,7 @@ recordings/
 logs/
 server/logs/
 server/public/storage/
+server/private_storage/
 server/storage/
 *.db
 *.db-wal

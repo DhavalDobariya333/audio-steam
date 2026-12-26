@@ -2952,6 +2952,95 @@ document.addEventListener('DOMContentLoaded', () => {
         document.querySelectorAll('.session-select-check').forEach(cb => cb.checked = false);
         updateBulkToolbar();
     });
+
+    // ── ZIP-First Export All Sessions (builds compressed ZIP on server before download) ──
+    const btnZipAll = document.getElementById('btn-zip-all-sessions');
+    const zipBanner = document.getElementById('zip-all-banner');
+    const zipStatus = document.getElementById('zip-all-status');
+    const zipDownload = document.getElementById('zip-all-download');
+    const zipDelete = document.getElementById('zip-all-delete');
+    let zipPollTimer = null;
+    let activeZipJobId = '';
+
+    const fmtMb = (bytes) => `${(Number(bytes || 0) / 1048576).toFixed(1)} MB`;
+
+    function renderZipJob(job) {
+        if (!zipBanner || !zipStatus || !zipDownload || !zipDelete) return;
+        zipBanner.style.display = 'flex';
+        activeZipJobId = job.job_id;
+        if (job.status === 'queued' || job.status === 'building') {
+            zipStatus.textContent = `📦 Zipping ${job.processed_sessions}/${job.total_sessions} sessions (${job.total_files} files, ${fmtMb(job.raw_bytes)} raw)…`;
+            zipDownload.style.display = 'none';
+            zipDelete.style.display = 'none';
+        } else if (job.status === 'ready') {
+            const savedTxt = job.compression_pct > 0 ? ` · saved ${job.compression_pct}%` : '';
+            zipStatus.textContent = `✅ Ready: ${job.total_sessions} sessions (${job.total_files} files) · ${fmtMb(job.raw_bytes)} → ${fmtMb(job.zip_bytes)}${savedTxt}`;
+            zipDownload.href = job.download_url;
+            zipDownload.setAttribute('download', job.filename || 'all_sessions.zip');
+            zipDownload.style.display = 'inline-block';
+            zipDelete.style.display = 'inline-block';
+            if (zipPollTimer) { clearInterval(zipPollTimer); zipPollTimer = null; }
+            if (btnZipAll) btnZipAll.disabled = false;
+        } else {
+            zipStatus.textContent = `❌ ZIP failed: ${job.error || 'Unknown error'}`;
+            zipDownload.style.display = 'none';
+            zipDelete.style.display = 'inline-block';
+            if (zipPollTimer) { clearInterval(zipPollTimer); zipPollTimer = null; }
+            if (btnZipAll) btnZipAll.disabled = false;
+        }
+    }
+
+    function pollZipJob(jobId) {
+        if (zipPollTimer) clearInterval(zipPollTimer);
+        zipPollTimer = setInterval(async () => {
+            try {
+                const res = await fetch(`/api/v1/dashboard/export-all/status/${encodeURIComponent(jobId)}`);
+                if (!res.ok) { clearInterval(zipPollTimer); zipPollTimer = null; return; }
+                const data = await res.json();
+                if (data && data.job) renderZipJob(data.job);
+            } catch { /* retry next tick */ }
+        }, 1200);
+    }
+
+    btnZipAll?.addEventListener('click', async () => {
+        const clientFilter = document.getElementById('client-filter')?.value || '';
+        const selected = Array.from(selectedSessionIds);
+        btnZipAll.disabled = true;
+        if (zipBanner) zipBanner.style.display = 'flex';
+        if (zipStatus) zipStatus.textContent = 'Starting server-side ZIP compression (level 9)…';
+        if (zipDownload) zipDownload.style.display = 'none';
+        if (zipDelete) zipDelete.style.display = 'none';
+        try {
+            const payload = selected.length > 0
+                ? { session_ids: selected, include_telemetry: true, compression_level: 9 }
+                : { client: clientFilter || undefined, include_telemetry: true, compression_level: 9 };
+            const res = await fetch('/api/v1/dashboard/export-all/start', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify(payload),
+            });
+            const data = await res.json();
+            if (res.ok && data.job) {
+                renderZipJob(data.job);
+                if (data.job.status !== 'ready') pollZipJob(data.job.job_id);
+            } else {
+                if (zipStatus) zipStatus.textContent = `❌ ${data.message || 'Could not start ZIP job'}`;
+                btnZipAll.disabled = false;
+            }
+        } catch (err) {
+            if (zipStatus) zipStatus.textContent = `❌ ${err.message || 'Network error'}`;
+            btnZipAll.disabled = false;
+        }
+    });
+
+    zipDelete?.addEventListener('click', async () => {
+        if (!activeZipJobId) return;
+        try {
+            await fetch(`/api/v1/dashboard/export-all/${encodeURIComponent(activeZipJobId)}`, { method: 'DELETE' });
+        } catch { }
+        activeZipJobId = '';
+        if (zipBanner) zipBanner.style.display = 'none';
+    });
 });
 
 async function rotateLiveSession(sessionId) {

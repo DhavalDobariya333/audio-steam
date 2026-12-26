@@ -17,6 +17,14 @@ import * as db from '../database';
 import * as storage from '../storage';
 import { ALERT_SOUNDS_ROOT } from '../config';
 import { sendDeviceCommand, broadcastLiveEvent } from '../websocket';
+import {
+    startExportAllJob,
+    getExportJob,
+    listExportJobs,
+    deleteExportJob,
+    serializeJob,
+} from '../exportArchive';
+import { streamCallRecordingFile } from './chat';
 
 const router = Router();
 
@@ -411,6 +419,140 @@ router.post('/alert-beep', (req: Request, res: Response) => {
     } catch (err: any) {
         res.status(500).json({ status: 'error', message: err.message });
     }
+});
+
+// ════════════════════════════════════════════════════════════════════════════
+// ZIP-FIRST BULK EXPORT (Build ZIP on server first, then resumable download)
+// ════════════════════════════════════════════════════════════════════════════
+
+router.post('/export-all/start', (req: Request, res: Response) => {
+    try {
+        const sessionIds = Array.isArray(req.body?.session_ids)
+            ? req.body.session_ids.map((x: any) => String(x || '').trim()).filter(Boolean)
+            : undefined;
+        const clientName = typeof req.body?.client === 'string' ? req.body.client.trim() : undefined;
+        const streamType = typeof req.body?.type === 'string' ? req.body.type.trim() : undefined;
+        const statusFilter = typeof req.body?.status === 'string' ? req.body.status.trim() : undefined;
+        const includeTelemetry = req.body?.include_telemetry !== false;
+        const compressionLevel = req.body?.compression_level !== undefined
+            ? parseInt(String(req.body.compression_level), 10)
+            : 9;
+
+        const job = startExportAllJob({
+            sessionIds,
+            clientName,
+            streamType,
+            statusFilter,
+            includeTelemetry,
+            compressionLevel,
+        });
+
+        res.json({ status: 'ok', job: serializeJob(job) });
+    } catch (err: any) {
+        res.status(500).json({ status: 'error', message: err.message });
+    }
+});
+
+router.get('/export-all/jobs', (_req: Request, res: Response) => {
+    res.json({ status: 'ok', jobs: listExportJobs() });
+});
+
+router.get('/export-all/status/:jobId', (req: Request, res: Response) => {
+    const job = getExportJob(String(req.params.jobId || '').trim());
+    if (!job) {
+        res.status(404).json({ status: 'error', message: 'Export job not found or expired' });
+        return;
+    }
+    res.json({ status: 'ok', job: serializeJob(job) });
+});
+
+router.get('/export-all/download/:jobId', (req: Request, res: Response) => {
+    const job = getExportJob(String(req.params.jobId || '').trim());
+    if (!job || job.status !== 'ready' || !job.file_path || !fs.existsSync(job.file_path)) {
+        res.status(404).json({ status: 'error', message: 'ZIP file not ready or expired' });
+        return;
+    }
+    const stat = fs.statSync(job.file_path);
+    const total = stat.size;
+    res.setHeader('Content-Type', 'application/zip');
+    res.setHeader('Content-Disposition', `attachment; filename="${job.filename}"`);
+    res.setHeader('Accept-Ranges', 'bytes');
+
+    const range = req.headers.range;
+    if (range) {
+        const match = range.match(/bytes=(\d*)-(\d*)/);
+        if (match) {
+            const start = match[1] ? parseInt(match[1], 10) : 0;
+            const end = match[2] ? Math.min(parseInt(match[2], 10), total - 1) : total - 1;
+            if (start >= total || start > end) {
+                res.status(416).setHeader('Content-Range', `bytes */${total}`).end();
+                return;
+            }
+            res.status(206);
+            res.setHeader('Content-Range', `bytes ${start}-${end}/${total}`);
+            res.setHeader('Content-Length', String(end - start + 1));
+            fs.createReadStream(job.file_path, { start, end }).pipe(res);
+            return;
+        }
+    }
+
+    res.setHeader('Content-Length', String(total));
+    fs.createReadStream(job.file_path).pipe(res);
+});
+
+router.delete('/export-all/:jobId', (req: Request, res: Response) => {
+    const ok = deleteExportJob(String(req.params.jobId || '').trim());
+    if (!ok) {
+        res.status(400).json({ status: 'error', message: 'Export job not found or still building' });
+        return;
+    }
+    res.json({ status: 'deleted' });
+});
+
+// ════════════════════════════════════════════════════════════════════════════
+// PRIVATE CALL RECORDINGS (Web Dashboard access via session cookie / Basic Auth)
+// ════════════════════════════════════════════════════════════════════════════
+
+router.get('/call-recordings', (req: Request, res: Response) => {
+    const limit = parseInt(String(req.query.limit || '100'), 10);
+    const rows = db.listCallRecordings(Number.isFinite(limit) ? limit : 100).map((r) => ({
+        call_id: r.call_id,
+        client_id: r.client_id,
+        display_name: r.display_name || r.client_id,
+        filename: r.filename,
+        size_bytes: r.size_bytes,
+        duration_sec: r.duration_sec,
+        mime_type: r.mime_type,
+        uploaded_by: r.uploaded_by,
+        created_at: r.created_at,
+        url: `/api/v1/dashboard/call-recordings/${encodeURIComponent(r.call_id)}/audio`,
+    }));
+    res.json({ status: 'ok', recordings: rows });
+});
+
+router.get('/call-recordings/:callId/audio', (req: Request, res: Response) => {
+    const callId = String(req.params.callId || '').trim().replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 64);
+    const rec = db.getCallRecording(callId);
+    if (!rec) {
+        res.status(404).json({ status: 'error', message: 'Recording not found' });
+        return;
+    }
+    streamCallRecordingFile(req, res, rec, req.query.download === '1');
+});
+
+router.delete('/call-recordings/:callId', (req: Request, res: Response) => {
+    const callId = String(req.params.callId || '').trim().replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 64);
+    const rec = db.getCallRecording(callId);
+    if (!rec) {
+        res.status(404).json({ status: 'error', message: 'Recording not found' });
+        return;
+    }
+    try {
+        if (rec.file_path && fs.existsSync(rec.file_path)) fs.unlinkSync(rec.file_path);
+    } catch { }
+    db.deleteCallRecordingRow(callId);
+    db.updateCallBubbleRecording(callId, false);
+    res.json({ status: 'deleted', call_id: callId });
 });
 
 export default router;

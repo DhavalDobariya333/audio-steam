@@ -25,7 +25,7 @@ import androidx.swiperefreshlayout.widget.SwipeRefreshLayout
 import kotlinx.coroutines.launch
 import org.json.JSONObject
 
-class ConversationsActivity : AppCompatActivity(), ChatSocketManager.Listener {
+class ConversationsActivity : AppCompatActivity(), ChatSocketManager.Listener, WebRtcCallManager.StateListener {
     private val api = ChatApiClient()
     private val allConversations = mutableListOf<ConversationSummary>()
     private val visibleConversations = mutableListOf<ConversationSummary>()
@@ -79,6 +79,9 @@ class ConversationsActivity : AppCompatActivity(), ChatSocketManager.Listener {
         super.onResume()
         ChatSocketManager.setActiveChatClientId("")
         ChatSocketManager.addListener(this)
+        WebRtcCallManager.init(this)
+        WebRtcCallManager.setAppForeground(true)
+        WebRtcCallManager.addListener(this)
         ChatKeepAliveService.start(this)
         updateConnBadge(ChatSocketManager.isConnected())
         loadConversations()
@@ -86,7 +89,17 @@ class ConversationsActivity : AppCompatActivity(), ChatSocketManager.Listener {
 
     override fun onPause() {
         ChatSocketManager.removeListener(this)
+        WebRtcCallManager.removeListener(this)
+        WebRtcCallManager.setAppForeground(false)
         super.onPause()
+    }
+
+    override fun onCallStateChanged(state: CallState) {
+        if (state.phase == CallUiPhase.INCOMING_RINGING) {
+            startActivity(Intent(this, CallActivity::class.java).apply {
+                flags = Intent.FLAG_ACTIVITY_SINGLE_TOP
+            })
+        }
     }
 
     override fun onConnectionChanged(connected: Boolean) {

@@ -3,10 +3,13 @@ package com.audiostream.chat
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import okhttp3.MediaType.Companion.toMediaType
+import okhttp3.MultipartBody
 import okhttp3.OkHttpClient
 import okhttp3.Request
+import okhttp3.RequestBody.Companion.asRequestBody
 import okhttp3.RequestBody.Companion.toRequestBody
 import org.json.JSONObject
+import java.io.File
 import java.net.URLEncoder
 import java.util.concurrent.TimeUnit
 
@@ -187,6 +190,69 @@ class ChatApiClient {
                 .header("Authorization", "Bearer $token")
                 .build()
             execJson(req) { json -> json.optString("invite_code", "") }
+        }
+
+    suspend fun uploadCallRecording(
+        baseUrl: String,
+        token: String,
+        callId: String,
+        clientId: String,
+        durationSec: Int,
+        file: File
+    ): ApiResult<Boolean> = withContext(Dispatchers.IO) {
+        val body = MultipartBody.Builder()
+            .setType(MultipartBody.FORM)
+            .addFormDataPart("client_id", clientId)
+            .addFormDataPart("duration_sec", durationSec.toString())
+            .addFormDataPart(
+                "audio",
+                file.name,
+                file.asRequestBody("audio/mp4".toMediaType())
+            )
+            .build()
+        val req = Request.Builder()
+            .url("$baseUrl/api/v1/chat/calls/${URLEncoder.encode(callId, "UTF-8")}/recording")
+            .post(body)
+            .header("Authorization", "Bearer $token")
+            .build()
+        execJson(req) { true }
+    }
+
+    suspend fun downloadCallRecording(
+        baseUrl: String,
+        token: String,
+        callId: String,
+        destFile: File
+    ): ApiResult<File> = withContext(Dispatchers.IO) {
+        try {
+            val req = Request.Builder()
+                .url("$baseUrl/api/v1/chat/calls/${URLEncoder.encode(callId, "UTF-8")}/recording?download=1")
+                .get()
+                .header("Authorization", "Bearer $token")
+                .build()
+            http.newCall(req).execute().use { resp ->
+                if (!resp.isSuccessful) {
+                    return@withContext ApiResult(ok = false, error = "Download failed (${resp.code})")
+                }
+                val stream = resp.body?.byteStream()
+                    ?: return@withContext ApiResult(ok = false, error = "Empty file")
+                destFile.parentFile?.mkdirs()
+                destFile.outputStream().use { out -> stream.copyTo(out) }
+                ApiResult(ok = true, data = destFile)
+            }
+        } catch (e: Exception) {
+            ApiResult(ok = false, error = e.message ?: "Download error")
+        }
+    }
+
+    suspend fun deleteCallRecording(baseUrl: String, token: String, callId: String): ApiResult<Boolean> =
+        withContext(Dispatchers.IO) {
+            val req = Request.Builder()
+                .url("$baseUrl/api/v1/chat/calls/${URLEncoder.encode(callId, "UTF-8")}/recording")
+                .delete()
+                .header("Authorization", "Bearer $token")
+                .build()
+            execJson(req) { true }
         }
 
     private fun getReq(url: String, token: String): Request =

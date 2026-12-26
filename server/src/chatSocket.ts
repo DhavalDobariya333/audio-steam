@@ -20,6 +20,21 @@ const STALE_SOCKET_MS = 95 * 1000;
 const PROBE_AFTER_MS = 50 * 1000;
 const SWEEP_INTERVAL_MS = 25 * 1000;
 const INVITE_SETTING_KEY = 'invite_code';
+const CALL_RING_TIMEOUT_MS = 35 * 1000;
+const CALL_RECONNECT_GRACE_MS = 12 * 1000;
+
+interface ActiveCallSession {
+    callId: string;
+    clientId: string;
+    callerRole: 'admin' | 'client';
+    callerName: string;
+    status: 'ringing' | 'active';
+    createdAtMs: number;
+    answeredAtMs: number;
+    answeredAdminMeta: ChatSocketMeta | null;
+    ringTimer: ReturnType<typeof setTimeout> | null;
+    graceTimer: ReturnType<typeof setTimeout> | null;
+}
 
 interface ChatSocketMeta {
     ws: WebSocket;
@@ -33,6 +48,7 @@ interface ChatSocketMeta {
 let chatWss: WebSocketServer | null = null;
 const adminSockets = new Set<ChatSocketMeta>();
 const clientSockets = new Map<string, Set<ChatSocketMeta>>();
+const activeCalls = new Map<string, ActiveCallSession>();
 let adminLastSeenAt = '';
 let sweepTimer: ReturnType<typeof setInterval> | null = null;
 
@@ -163,6 +179,13 @@ export function formatChatMessage(msg: db.DeviceMessage) {
         const parsed = JSON.parse(msg.reactions_json || '{}');
         if (parsed && typeof parsed === 'object') reactions = parsed;
     } catch { }
+    let callMeta: Record<string, any> | null = null;
+    if (msg.call_meta_json) {
+        try {
+            const parsed = JSON.parse(msg.call_meta_json);
+            if (parsed && typeof parsed === 'object') callMeta = parsed;
+        } catch { }
+    }
     return {
         id: msg.id,
         message_id: msg.message_id,
@@ -178,6 +201,8 @@ export function formatChatMessage(msg: db.DeviceMessage) {
         read_at: msg.read_at || '',
         edited_at: msg.edited_at || '',
         deleted_at: msg.deleted_at || '',
+        msg_type: msg.msg_type || 'text',
+        ...(callMeta ? { call_meta: callMeta } : {}),
     };
 }
 
@@ -232,6 +257,24 @@ export function initChatWebSocketServer(): WebSocketServer {
                 online_clients: Array.from(getOnlineChatClientIds()),
                 server_time: new Date().toISOString(),
             });
+            // Replay any still-ringing incoming call from a client
+            for (const call of activeCalls.values()) {
+                if (call.status === 'ringing' && call.callerRole === 'client') {
+                    sendJson(ws, {
+                        type: 'call_invite',
+                        call_id: call.callId,
+                        client_id: call.clientId,
+                        caller_role: call.callerRole,
+                        caller_name: call.callerName,
+                        created_at_ms: call.createdAtMs,
+                        replayed: true,
+                    });
+                } else if (call.status === 'active' && call.graceTimer) {
+                    clearTimeout(call.graceTimer);
+                    call.graceTimer = null;
+                    call.answeredAdminMeta = meta;
+                }
+            }
             if (!wasOnline) {
                 const lastSeen = recordAdminLastSeen();
                 for (const [cid] of clientSockets.entries()) {
@@ -285,6 +328,24 @@ export function initChatWebSocketServer(): WebSocketServer {
                 admin_last_seen_at: getAdminLastSeenAt(),
                 server_time: new Date().toISOString(),
             });
+            // Replay any still-ringing incoming call from admin or cancel disconnect grace timer
+            for (const call of activeCalls.values()) {
+                if (call.clientId !== client.client_id) continue;
+                if (call.status === 'ringing' && call.callerRole === 'admin') {
+                    sendJson(ws, {
+                        type: 'call_invite',
+                        call_id: call.callId,
+                        client_id: call.clientId,
+                        caller_role: call.callerRole,
+                        caller_name: call.callerName,
+                        created_at_ms: call.createdAtMs,
+                        replayed: true,
+                    });
+                } else if (call.status === 'active' && call.graceTimer) {
+                    clearTimeout(call.graceTimer);
+                    call.graceTimer = null;
+                }
+            }
             if (!wasOnline) {
                 pushChatEventToAdmins({
                     type: 'presence',
@@ -368,6 +429,10 @@ function handleChatDisconnect(meta: ChatSocketMeta): void {
                     last_seen_at: lastSeen,
                 });
             }
+            // Start grace timer for active calls involving admin
+            for (const call of Array.from(activeCalls.values())) {
+                scheduleCallDisconnectGrace(call, 'admin_disconnected');
+            }
         }
     } else {
         const set = clientSockets.get(meta.clientId);
@@ -384,6 +449,11 @@ function handleChatDisconnect(meta: ChatSocketMeta): void {
                 online: false,
                 last_seen_at: lastSeen,
             });
+            for (const call of Array.from(activeCalls.values())) {
+                if (call.clientId === meta.clientId) {
+                    scheduleCallDisconnectGrace(call, 'client_disconnected');
+                }
+            }
         }
     }
 }
@@ -536,6 +606,341 @@ function handleChatSocketMessage(meta: ChatSocketMeta, msg: any): void {
                     message: formatChatMessage(updated),
                 });
             }
+            break;
+        }
+
+        // ── WebRTC Voice Call Signaling ──
+        case 'call_invite':
+        case 'call_ringing':
+        case 'call_accept':
+        case 'call_reject':
+        case 'call_offer':
+        case 'call_answer':
+        case 'call_ice':
+        case 'call_mute':
+        case 'call_recording':
+        case 'call_reaction':
+        case 'call_end': {
+            handleCallSignal(meta, msg);
+            break;
+        }
+    }
+}
+
+// ── Call State Machine & Signaling Helpers ──
+
+function findCallForClient(clientId: string): ActiveCallSession | undefined {
+    for (const c of activeCalls.values()) {
+        if (c.clientId === clientId) return c;
+    }
+    return undefined;
+}
+
+function findActiveCallForAdmin(): ActiveCallSession | undefined {
+    for (const c of activeCalls.values()) {
+        if (c.status === 'active' || c.status === 'ringing') return c;
+    }
+    return undefined;
+}
+
+function clearCallTimers(call: ActiveCallSession): void {
+    if (call.ringTimer) { clearTimeout(call.ringTimer); call.ringTimer = null; }
+    if (call.graceTimer) { clearTimeout(call.graceTimer); call.graceTimer = null; }
+}
+
+function formatDuration(sec: number): string {
+    const s = Math.max(0, Math.floor(sec));
+    const m = Math.floor(s / 60);
+    const rem = s % 60;
+    return `${m}:${String(rem).padStart(2, '0')}`;
+}
+
+function persistCallTimelineBubble(
+    callId: string,
+    clientId: string,
+    callerRole: 'admin' | 'client',
+    callerName: string,
+    outcome: 'completed' | 'missed' | 'declined' | 'busy' | 'unavailable',
+    durationSec: number
+): void {
+    try {
+        const direction: 'in' | 'out' = callerRole === 'client' ? 'in' : 'out';
+        const label = outcome === 'completed'
+            ? `Voice call · ${formatDuration(durationSec)}`
+            : outcome === 'declined'
+                ? 'Call declined'
+                : outcome === 'busy'
+                    ? 'Line busy'
+                    : 'Missed call';
+        const meta = JSON.stringify({
+            call_id: callId,
+            status: outcome,
+            duration_sec: Math.max(0, Math.floor(durationSec)),
+            caller_role: callerRole,
+            has_recording: false,
+        });
+        const saved = db.saveDeviceMessage(
+            `call_${uuidv4()}`,
+            clientId,
+            direction,
+            callerName || (callerRole === 'admin' ? 'Support' : clientId),
+            label,
+            { msgType: 'call', callMetaJson: meta }
+        );
+        pushNewChatMessage(saved);
+    } catch (e) {
+        console.error('[chat-ws] Failed persisting call bubble:', e);
+    }
+}
+
+function finalizeCall(
+    call: ActiveCallSession,
+    outcome: 'completed' | 'missed' | 'declined' | 'busy' | 'unavailable',
+    reason: string,
+    notifyBoth = true
+): void {
+    if (!activeCalls.has(call.callId)) return;
+    clearCallTimers(call);
+    activeCalls.delete(call.callId);
+
+    const durationSec = call.answeredAtMs > 0
+        ? Math.max(0, Math.round((Date.now() - call.answeredAtMs) / 1000))
+        : 0;
+
+    if (notifyBoth) {
+        pushChatEventBoth(call.clientId, {
+            type: 'call_end',
+            call_id: call.callId,
+            client_id: call.clientId,
+            reason,
+            outcome,
+            duration_sec: durationSec,
+        });
+    }
+    persistCallTimelineBubble(call.callId, call.clientId, call.callerRole, call.callerName, outcome, durationSec);
+}
+
+function scheduleCallDisconnectGrace(call: ActiveCallSession, reason: string): void {
+    if (call.graceTimer) return;
+    call.graceTimer = setTimeout(() => {
+        call.graceTimer = null;
+        if (!activeCalls.has(call.callId)) return;
+        const stillDisconnected = !isChatAdminOnline() || !isChatClientOnline(call.clientId);
+        if (stillDisconnected) {
+            finalizeCall(call, call.status === 'active' ? 'completed' : 'missed', reason);
+        }
+    }, CALL_RECONNECT_GRACE_MS);
+    if (typeof call.graceTimer.unref === 'function') call.graceTimer.unref();
+}
+
+function sendToOtherAdmins(exclude: ChatSocketMeta, event: unknown): void {
+    const raw = JSON.stringify(event);
+    for (const m of adminSockets) {
+        if (m !== exclude && m.ws.readyState === WebSocket.OPEN) {
+            try { m.ws.send(raw); } catch { }
+        }
+    }
+}
+
+function forwardToPeer(meta: ChatSocketMeta, call: ActiveCallSession, payload: unknown): void {
+    if (meta.role === 'admin') {
+        pushChatEventToClient(call.clientId, payload);
+    } else {
+        // Send to the specific admin socket that answered, or all admins while ringing
+        if (call.answeredAdminMeta && call.answeredAdminMeta.ws.readyState === WebSocket.OPEN) {
+            sendJson(call.answeredAdminMeta.ws, payload);
+        } else {
+            pushChatEventToAdmins(payload);
+        }
+    }
+}
+
+function handleCallSignal(meta: ChatSocketMeta, msg: any): void {
+    const type = String(msg.type || '');
+
+    if (type === 'call_invite') {
+        const clientId = meta.role === 'client' ? meta.clientId : String(msg.client_id || '').trim();
+        if (!clientId) return;
+
+        // Check peer availability
+        const peerOnline = meta.role === 'admin' ? isChatClientOnline(clientId) : isChatAdminOnline();
+        if (!peerOnline) {
+            sendJson(meta.ws, {
+                type: 'call_unavailable',
+                client_id: clientId,
+                reason: 'peer_offline',
+            });
+            persistCallTimelineBubble(String(msg.call_id || uuidv4()), clientId, meta.role, meta.displayName, 'unavailable', 0);
+            return;
+        }
+
+        // Glare & busy check
+        const existingClientCall = findCallForClient(clientId);
+        if (existingClientCall) {
+            // Deterministic glare tie-break: admin invite supersedes simultaneous client invite
+            if (
+                meta.role === 'admin' &&
+                existingClientCall.status === 'ringing' &&
+                existingClientCall.callerRole === 'client'
+            ) {
+                clearCallTimers(existingClientCall);
+                activeCalls.delete(existingClientCall.callId);
+                pushChatEventBoth(clientId, {
+                    type: 'call_cancelled',
+                    call_id: existingClientCall.callId,
+                    reason: 'glare_admin_wins',
+                });
+            } else {
+                sendJson(meta.ws, {
+                    type: 'call_busy',
+                    client_id: clientId,
+                    call_id: String(msg.call_id || ''),
+                });
+                return;
+            }
+        } else if (meta.role === 'client' && findActiveCallForAdmin()) {
+            sendJson(meta.ws, {
+                type: 'call_busy',
+                client_id: clientId,
+                call_id: String(msg.call_id || ''),
+            });
+            return;
+        }
+
+        const callId = typeof msg.call_id === 'string' && msg.call_id.trim()
+            ? msg.call_id.trim().slice(0, 80)
+            : `call_${uuidv4().replace(/-/g, '').slice(0, 12)}`;
+        const callerName = meta.role === 'client' ? meta.displayName : 'Support';
+
+        const call: ActiveCallSession = {
+            callId,
+            clientId,
+            callerRole: meta.role,
+            callerName,
+            status: 'ringing',
+            createdAtMs: Date.now(),
+            answeredAtMs: 0,
+            answeredAdminMeta: meta.role === 'admin' ? meta : null,
+            ringTimer: null,
+            graceTimer: null,
+        };
+
+        call.ringTimer = setTimeout(() => {
+            call.ringTimer = null;
+            if (call.status === 'ringing') {
+                finalizeCall(call, 'missed', 'ring_timeout');
+            }
+        }, CALL_RING_TIMEOUT_MS);
+        if (typeof call.ringTimer.unref === 'function') call.ringTimer.unref();
+
+        activeCalls.set(callId, call);
+
+        sendJson(meta.ws, {
+            type: 'call_created',
+            call_id: callId,
+            client_id: clientId,
+            caller_role: meta.role,
+        });
+
+        const invitePayload = {
+            type: 'call_invite',
+            call_id: callId,
+            client_id: clientId,
+            caller_role: meta.role,
+            caller_name: callerName,
+            created_at_ms: call.createdAtMs,
+        };
+        if (meta.role === 'admin') {
+            pushChatEventToClient(clientId, invitePayload);
+        } else {
+            pushChatEventToAdmins(invitePayload);
+        }
+        return;
+    }
+
+    const callId = String(msg.call_id || '').trim();
+    const call = activeCalls.get(callId);
+    if (!call) {
+        if (type !== 'call_end' && type !== 'call_ice') {
+            sendJson(meta.ws, { type: 'call_end', call_id: callId, reason: 'not_found' });
+        }
+        return;
+    }
+
+    // Security check: client can only signal their own calls
+    if (meta.role === 'client' && call.clientId !== meta.clientId) return;
+
+    switch (type) {
+        case 'call_ringing': {
+            forwardToPeer(meta, call, {
+                type: 'call_ringing',
+                call_id: call.callId,
+                client_id: call.clientId,
+            });
+            break;
+        }
+        case 'call_accept': {
+            if (call.status !== 'ringing') return;
+            if (call.ringTimer) { clearTimeout(call.ringTimer); call.ringTimer = null; }
+            call.status = 'active';
+            call.answeredAtMs = Date.now();
+            if (meta.role === 'admin') {
+                call.answeredAdminMeta = meta;
+                // Stop ringing on any other connected admin devices
+                sendToOtherAdmins(meta, {
+                    type: 'call_cancelled',
+                    call_id: call.callId,
+                    reason: 'answered_elsewhere',
+                });
+            }
+            forwardToPeer(meta, call, {
+                type: 'call_accept',
+                call_id: call.callId,
+                client_id: call.clientId,
+                accepted_by: meta.role,
+            });
+            break;
+        }
+        case 'call_reject': {
+            if (meta.role === 'admin') {
+                sendToOtherAdmins(meta, {
+                    type: 'call_cancelled',
+                    call_id: call.callId,
+                    reason: 'declined_elsewhere',
+                });
+            }
+            const quickReplyText = typeof msg.quick_reply === 'string' ? msg.quick_reply.trim().slice(0, 300) : '';
+            finalizeCall(call, 'declined', 'rejected');
+            if (quickReplyText) {
+                const dir: 'in' | 'out' = meta.role === 'client' ? 'in' : 'out';
+                const saved = db.saveDeviceMessage(
+                    `cmsg_${uuidv4()}`,
+                    call.clientId,
+                    dir,
+                    meta.role === 'client' ? meta.displayName : 'Support',
+                    quickReplyText
+                );
+                pushNewChatMessage(saved);
+            }
+            break;
+        }
+        case 'call_offer':
+        case 'call_answer':
+        case 'call_ice':
+        case 'call_mute':
+        case 'call_recording':
+        case 'call_reaction': {
+            forwardToPeer(meta, call, {
+                ...msg,
+                call_id: call.callId,
+                client_id: call.clientId,
+                from: meta.role,
+            });
+            break;
+        }
+        case 'call_end': {
+            const outcome = call.status === 'active' ? 'completed' : 'missed';
+            finalizeCall(call, outcome, String(msg.reason || 'hangup'));
             break;
         }
     }

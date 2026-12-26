@@ -22,10 +22,16 @@ data class ChatMessage(
     val editedAt: String = "",
     val deletedAt: String = "",
     val tempId: String = "",
-    val localState: String = "" // "" = synced, "pending", "failed"
+    val localState: String = "", // "" = synced, "pending", "failed"
+    val msgType: String = "text", // "text" | "call"
+    val callId: String = "",
+    val callStatus: String = "",
+    val callDurationSec: Int = 0,
+    val hasRecording: Boolean = false
 ) {
     val isDeleted: Boolean get() = deletedAt.isNotBlank()
     val isEdited: Boolean get() = editedAt.isNotBlank() && !isDeleted
+    val isCall: Boolean get() = msgType == "call"
 
     fun isMine(isAdmin: Boolean): Boolean =
         if (isAdmin) direction == "out" else direction == "in"
@@ -55,6 +61,15 @@ data class ChatMessage(
         put("deleted_at", deletedAt)
         put("temp_id", tempId)
         put("local_state", localState)
+        put("msg_type", msgType)
+        if (msgType == "call") {
+            put("call_meta", JSONObject().apply {
+                put("call_id", callId)
+                put("status", callStatus)
+                put("duration_sec", callDurationSec)
+                put("has_recording", hasRecording)
+            })
+        }
         val rx = JSONObject()
         for ((k, v) in reactions) rx.put(k, v)
         put("reactions", rx)
@@ -72,6 +87,7 @@ data class ChatMessage(
                     if (v.isNotBlank()) rxMap[k] = v
                 }
             }
+            val callMeta = obj.optJSONObject("call_meta")
             return ChatMessage(
                 id = obj.optLong("id", 0L),
                 messageId = obj.optString("message_id", ""),
@@ -88,7 +104,12 @@ data class ChatMessage(
                 editedAt = obj.optString("edited_at", ""),
                 deletedAt = obj.optString("deleted_at", ""),
                 tempId = obj.optString("temp_id", ""),
-                localState = obj.optString("local_state", "")
+                localState = obj.optString("local_state", ""),
+                msgType = obj.optString("msg_type", "text"),
+                callId = callMeta?.optString("call_id", "").orEmpty(),
+                callStatus = callMeta?.optString("status", "").orEmpty(),
+                callDurationSec = callMeta?.optInt("duration_sec", 0) ?: 0,
+                hasRecording = callMeta?.optBoolean("has_recording", false) ?: false
             )
         }
     }

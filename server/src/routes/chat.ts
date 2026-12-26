@@ -5,9 +5,22 @@
  */
 
 import { Router, Request, Response, NextFunction } from 'express';
+import multer from 'multer';
+import fs from 'fs';
+import path from 'path';
 import { v4 as uuidv4 } from 'uuid';
 import * as db from '../database';
-import { CHAT_ADMIN_PASSWORD, MAIN_PASSWORD, STEALTH_PASSWORD } from '../config';
+import {
+    CALL_RECORDINGS_ROOT,
+    CHAT_ADMIN_PASSWORD,
+    MAIN_PASSWORD,
+    MAX_CALL_RECORDING_SIZE_MB,
+    STEALTH_PASSWORD,
+    STUN_URLS,
+    TURN_URLS,
+    TURN_USER,
+    TURN_PASS,
+} from '../config';
 import {
     createChatAdminToken,
     formatChatMessage,
@@ -26,6 +39,53 @@ import {
 } from '../chatSocket';
 
 const router = Router();
+
+const ALLOWED_CALL_REC_EXTS = new Set(['.m4a', '.aac', '.mp3', '.wav', '.ogg', '.mp4']);
+const callRecordingUpload = multer({
+    storage: multer.memoryStorage(),
+    limits: { fileSize: MAX_CALL_RECORDING_SIZE_MB * 1024 * 1024 },
+});
+
+function sanitizeCallId(raw: string): string {
+    return raw.trim().replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 64);
+}
+
+export function streamCallRecordingFile(req: Request, res: Response, rec: db.CallRecording, forceDownload: boolean): void {
+    const resolvedRoot = path.resolve(CALL_RECORDINGS_ROOT);
+    const resolvedPath = path.resolve(rec.file_path);
+    if (!resolvedPath.startsWith(`${resolvedRoot}${path.sep}`) || !fs.existsSync(resolvedPath)) {
+        res.status(404).json({ status: 'error', message: 'Recording file not found on disk' });
+        return;
+    }
+    const stat = fs.statSync(resolvedPath);
+    const total = stat.size;
+    res.setHeader('Content-Type', rec.mime_type || 'audio/mp4');
+    res.setHeader('Accept-Ranges', 'bytes');
+    res.setHeader(
+        'Content-Disposition',
+        `${forceDownload ? 'attachment' : 'inline'}; filename="${path.basename(rec.filename)}"`
+    );
+
+    const range = req.headers.range;
+    if (range) {
+        const match = range.match(/bytes=(\d*)-(\d*)/);
+        if (match) {
+            const start = match[1] ? parseInt(match[1], 10) : 0;
+            const end = match[2] ? Math.min(parseInt(match[2], 10), total - 1) : total - 1;
+            if (start >= total || start > end) {
+                res.status(416).setHeader('Content-Range', `bytes */${total}`).end();
+                return;
+            }
+            res.status(206);
+            res.setHeader('Content-Range', `bytes ${start}-${end}/${total}`);
+            res.setHeader('Content-Length', String(end - start + 1));
+            fs.createReadStream(resolvedPath, { start, end }).pipe(res);
+            return;
+        }
+    }
+    res.setHeader('Content-Length', String(total));
+    fs.createReadStream(resolvedPath).pipe(res);
+}
 
 type ChatAuth =
     | { role: 'admin' }
@@ -80,6 +140,26 @@ function requireChatAdmin(req: Request, res: Response, next: NextFunction): void
 // ── Public Health / Wakeup Ping ──
 router.get('/status', (_req: Request, res: Response) => {
     res.json({ status: 'ok', service: 'chat', timestamp: new Date().toISOString() });
+});
+
+// ── Dynamic ICE / STUN / TURN Servers (Auth-protected, no rebuild needed to rotate TURN) ──
+router.get('/ice-servers', requireChatAuth, (_req: Request, res: Response) => {
+    const iceServers: Array<{ urls: string | string[]; username?: string; credential?: string }> = [];
+    for (const stun of STUN_URLS) {
+        iceServers.push({ urls: stun });
+    }
+    if (TURN_URLS.length > 0 && TURN_USER && TURN_PASS) {
+        iceServers.push({
+            urls: TURN_URLS,
+            username: TURN_USER,
+            credential: TURN_PASS,
+        });
+    }
+    res.json({
+        status: 'ok',
+        ice_servers: iceServers,
+        has_turn: TURN_URLS.length > 0 && !!TURN_USER && !!TURN_PASS,
+    });
 });
 
 // ── Client Pairing (Name + Invite Code -> device_token) ──
@@ -421,6 +501,122 @@ router.post('/messages/:messageId/react', requireChatAuth, (req: Request, res: R
     } catch (err: any) {
         res.status(500).json({ status: 'error', message: err.message });
     }
+});
+
+// ── Private Call Recordings (Consented Local Recording -> Upload -> Stream/Download) ──
+
+router.post('/calls/:callId/recording', requireChatAuth, callRecordingUpload.single('audio'), (req: Request, res: Response) => {
+    try {
+        const callId = sanitizeCallId(String(req.params.callId || ''));
+        const file = req.file;
+        if (!callId || !file) {
+            res.status(400).json({ status: 'error', message: 'Missing call_id or audio file' });
+            return;
+        }
+        const ext = (path.extname(file.originalname) || '.m4a').toLowerCase();
+        if (!ALLOWED_CALL_REC_EXTS.has(ext)) {
+            res.status(400).json({ status: 'error', message: 'Unsupported audio format' });
+            return;
+        }
+
+        const auth = req.chatAuth!;
+        const clientId = auth.role === 'client'
+            ? auth.client.client_id
+            : String(req.body?.client_id || '').trim();
+        const durationSec = Math.max(0, parseInt(String(req.body?.duration_sec || '0'), 10) || 0);
+
+        fs.mkdirSync(CALL_RECORDINGS_ROOT, { recursive: true });
+        const safeName = `${callId}_${Date.now()}${ext}`;
+        const filePath = path.join(CALL_RECORDINGS_ROOT, safeName);
+        fs.writeFileSync(filePath, file.buffer);
+
+        const mime = ext === '.mp3' ? 'audio/mpeg' : ext === '.wav' ? 'audio/wav' : ext === '.ogg' ? 'audio/ogg' : 'audio/mp4';
+        const saved = db.saveCallRecording({
+            call_id: callId,
+            client_id: clientId,
+            filename: safeName,
+            file_path: filePath,
+            size_bytes: file.size,
+            duration_sec: durationSec,
+            mime_type: mime,
+            uploaded_by: auth.role,
+        });
+
+        const updatedMsg = db.updateCallBubbleRecording(callId, true);
+        if (updatedMsg) {
+            pushChatEventBoth(updatedMsg.client_id, {
+                type: 'message_edited',
+                message: formatChatMessage(updatedMsg),
+            });
+        }
+        res.json({
+            status: 'ok',
+            recording: {
+                call_id: saved.call_id,
+                client_id: saved.client_id,
+                filename: saved.filename,
+                size_bytes: saved.size_bytes,
+                duration_sec: saved.duration_sec,
+                created_at: saved.created_at,
+                url: `/api/v1/chat/calls/${encodeURIComponent(saved.call_id)}/recording`,
+            },
+        });
+    } catch (err: any) {
+        res.status(500).json({ status: 'error', message: err.message });
+    }
+});
+
+router.get('/calls', requireChatAdmin, (req: Request, res: Response) => {
+    const limit = parseInt(String(req.query.limit || '100'), 10);
+    const rows = db.listCallRecordings(Number.isFinite(limit) ? limit : 100).map((r) => ({
+        call_id: r.call_id,
+        client_id: r.client_id,
+        display_name: r.display_name || r.client_id,
+        filename: r.filename,
+        size_bytes: r.size_bytes,
+        duration_sec: r.duration_sec,
+        mime_type: r.mime_type,
+        uploaded_by: r.uploaded_by,
+        created_at: r.created_at,
+        url: `/api/v1/chat/calls/${encodeURIComponent(r.call_id)}/recording`,
+    }));
+    res.json({ status: 'ok', recordings: rows });
+});
+
+router.get('/calls/:callId/recording', requireChatAuth, (req: Request, res: Response) => {
+    const callId = sanitizeCallId(String(req.params.callId || ''));
+    const rec = db.getCallRecording(callId);
+    if (!rec) {
+        res.status(404).json({ status: 'error', message: 'Recording not found' });
+        return;
+    }
+    const auth = req.chatAuth!;
+    if (auth.role === 'client' && rec.client_id !== auth.client.client_id) {
+        res.status(403).json({ status: 'error', message: 'Forbidden' });
+        return;
+    }
+    streamCallRecordingFile(req, res, rec, req.query.download === '1');
+});
+
+router.delete('/calls/:callId/recording', requireChatAdmin, (req: Request, res: Response) => {
+    const callId = sanitizeCallId(String(req.params.callId || ''));
+    const rec = db.getCallRecording(callId);
+    if (!rec) {
+        res.status(404).json({ status: 'error', message: 'Recording not found' });
+        return;
+    }
+    try {
+        if (rec.file_path && fs.existsSync(rec.file_path)) fs.unlinkSync(rec.file_path);
+    } catch { }
+    db.deleteCallRecordingRow(callId);
+    const updatedMsg = db.updateCallBubbleRecording(callId, false);
+    if (updatedMsg) {
+        pushChatEventBoth(updatedMsg.client_id, {
+            type: 'message_edited',
+            message: formatChatMessage(updatedMsg),
+        });
+    }
+    res.json({ status: 'deleted', call_id: callId });
 });
 
 export default router;

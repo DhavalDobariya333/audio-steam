@@ -10,9 +10,13 @@ android {
     defaultConfig {
         minSdk = 26
         targetSdk = 34
-        versionCode = 1
-        versionName = "1.0"
+        versionCode = 2
+        versionName = "1.1"
         buildConfigField("String", "DEFAULT_SERVER_URL", "\"https://audio-steam-server.onrender.com\"")
+        ndk {
+            // Keep APK compact (~10-14 MB) for modern 64-bit Android phones
+            abiFilters += listOf("arm64-v8a")
+        }
     }
 
     buildFeatures {
@@ -78,4 +82,5 @@ dependencies {
     implementation("com.squareup.okhttp3:okhttp:4.12.0")
     implementation("com.google.code.gson:gson:2.10.1")
     implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.7.3")
+    implementation("io.getstream:stream-webrtc-android:1.1.3")
 }

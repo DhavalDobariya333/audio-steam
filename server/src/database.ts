@@ -138,7 +138,9 @@ export function initDatabase(): void {
             delivered_at    TEXT    DEFAULT '',
             read_at         TEXT    DEFAULT '',
             edited_at       TEXT    DEFAULT '',
-            deleted_at      TEXT    DEFAULT ''
+            deleted_at      TEXT    DEFAULT '',
+            msg_type        TEXT    DEFAULT 'text',
+            call_meta_json  TEXT    DEFAULT ''
         );
 
         CREATE TABLE IF NOT EXISTS chat_clients (
@@ -154,6 +156,18 @@ export function initDatabase(): void {
         CREATE TABLE IF NOT EXISTS chat_settings (
             key             TEXT    PRIMARY KEY,
             value           TEXT    NOT NULL
+        );
+
+        CREATE TABLE IF NOT EXISTS call_recordings (
+            call_id         TEXT    PRIMARY KEY,
+            client_id       TEXT    NOT NULL,
+            filename        TEXT    NOT NULL,
+            file_path       TEXT    NOT NULL,
+            size_bytes      INTEGER NOT NULL DEFAULT 0,
+            duration_sec    INTEGER NOT NULL DEFAULT 0,
+            mime_type       TEXT    NOT NULL DEFAULT 'audio/mp4',
+            uploaded_by     TEXT    NOT NULL DEFAULT 'admin',
+            created_at      TEXT    NOT NULL
         );
 
         CREATE TABLE IF NOT EXISTS session_redirects (
@@ -232,6 +246,12 @@ export function initDatabase(): void {
     } catch { }
     try {
         db.exec("ALTER TABLE device_messages ADD COLUMN deleted_at TEXT DEFAULT ''");
+    } catch { }
+    try {
+        db.exec("ALTER TABLE device_messages ADD COLUMN msg_type TEXT DEFAULT 'text'");
+    } catch { }
+    try {
+        db.exec("ALTER TABLE device_messages ADD COLUMN call_meta_json TEXT DEFAULT ''");
     } catch { }
 
     db.exec(`
@@ -953,6 +973,8 @@ export interface DeviceMessage {
     read_at?: string;
     edited_at?: string;
     deleted_at?: string;
+    msg_type?: 'text' | 'call';
+    call_meta_json?: string;
 }
 
 export interface ChatClient {
@@ -986,14 +1008,14 @@ export function saveDeviceMessage(
     direction: 'in' | 'out',
     sender: string,
     text: string,
-    extra?: { replyToId?: string; replyPreview?: string; deliveredAt?: string }
+    extra?: { replyToId?: string; replyPreview?: string; deliveredAt?: string; msgType?: 'text' | 'call'; callMetaJson?: string }
 ): DeviceMessage {
     const now = new Date().toISOString();
     const existing = queryOne<DeviceMessage>('SELECT * FROM device_messages WHERE message_id = ?', [messageId]);
     if (existing) return existing;
     execute(
-        `INSERT INTO device_messages (message_id, client_id, direction, sender, text, created_at, reply_to_id, reply_preview, reactions_json, delivered_at, read_at, edited_at, deleted_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, '{}', ?, '', '', '')`,
+        `INSERT INTO device_messages (message_id, client_id, direction, sender, text, created_at, reply_to_id, reply_preview, reactions_json, delivered_at, read_at, edited_at, deleted_at, msg_type, call_meta_json)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, '{}', ?, '', '', '', ?, ?)`,
         [
             messageId,
             clientId,
@@ -1004,6 +1026,8 @@ export function saveDeviceMessage(
             extra?.replyToId || '',
             extra?.replyPreview || '',
             extra?.deliveredAt || '',
+            extra?.msgType || 'text',
+            extra?.callMetaJson || '',
         ]
     );
     return queryOne<DeviceMessage>('SELECT * FROM device_messages WHERE message_id = ?', [messageId])!;
@@ -1157,6 +1181,75 @@ export function setChatSetting(key: string, value: string): void {
          ON CONFLICT(key) DO UPDATE SET value = excluded.value`,
         [key, value]
     );
+}
+
+// ── Call Recordings ──
+
+export interface CallRecording {
+    call_id: string;
+    client_id: string;
+    filename: string;
+    file_path: string;
+    size_bytes: number;
+    duration_sec: number;
+    mime_type: string;
+    uploaded_by: string;
+    created_at: string;
+}
+
+export function saveCallRecording(rec: Omit<CallRecording, 'created_at'>): CallRecording {
+    const now = new Date().toISOString();
+    execute(
+        `INSERT INTO call_recordings (call_id, client_id, filename, file_path, size_bytes, duration_sec, mime_type, uploaded_by, created_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+         ON CONFLICT(call_id) DO UPDATE SET
+            filename = excluded.filename,
+            file_path = excluded.file_path,
+            size_bytes = excluded.size_bytes,
+            duration_sec = excluded.duration_sec,
+            mime_type = excluded.mime_type,
+            uploaded_by = excluded.uploaded_by,
+            created_at = excluded.created_at`,
+        [rec.call_id, rec.client_id, rec.filename, rec.file_path, rec.size_bytes, rec.duration_sec, rec.mime_type, rec.uploaded_by, now]
+    );
+    return getCallRecording(rec.call_id)!;
+}
+
+export function getCallRecording(callId: string): CallRecording | undefined {
+    return queryOne<CallRecording>('SELECT * FROM call_recordings WHERE call_id = ?', [callId]);
+}
+
+export function listCallRecordings(limit: number = 100): Array<CallRecording & { display_name?: string }> {
+    const safeLimit = Math.min(Math.max(limit, 1), 300);
+    return queryAll<CallRecording & { display_name?: string }>(
+        `SELECT r.*, c.display_name
+         FROM call_recordings r
+         LEFT JOIN chat_clients c ON c.client_id = r.client_id
+         ORDER BY r.created_at DESC
+         LIMIT ?`,
+        [safeLimit]
+    );
+}
+
+export function deleteCallRecordingRow(callId: string): boolean {
+    return execute('DELETE FROM call_recordings WHERE call_id = ?', [callId]).changes > 0;
+}
+
+export function updateCallBubbleRecording(callId: string, hasRecording: boolean): DeviceMessage | undefined {
+    const rows = queryAll<DeviceMessage>(
+        `SELECT * FROM device_messages WHERE msg_type = 'call' AND call_meta_json LIKE ? ORDER BY id DESC LIMIT 1`,
+        [`%"call_id":"${callId}"%`]
+    );
+    const target = rows[0];
+    if (!target) return undefined;
+    let meta: Record<string, any> = {};
+    try {
+        const parsed = JSON.parse(target.call_meta_json || '{}');
+        if (parsed && typeof parsed === 'object') meta = parsed;
+    } catch { }
+    meta.has_recording = hasRecording;
+    execute('UPDATE device_messages SET call_meta_json = ? WHERE message_id = ?', [JSON.stringify(meta), target.message_id]);
+    return getDeviceMessageById(target.message_id);
 }
 
 export function getChatConversations(onlineClientIds: Set<string>): ChatConversationSummary[] {

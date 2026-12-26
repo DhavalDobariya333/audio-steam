@@ -717,6 +717,18 @@
                             <span>☑️</span>
                             <span id="select-all-text">Select All</span>
                         </button>
+                        <button class="btn-select-all" id="btn-zip-all-sessions" title="Build a compressed ZIP of ALL matching sessions on server first, then download">
+                            <span>📦</span>
+                            <span>Zip All</span>
+                        </button>
+                    </div>
+
+                    <div id="zip-all-banner" style="display:none; margin-top:8px; padding:10px 12px; border-radius:10px; background:rgba(37,99,235,0.12); border:1px solid rgba(59,130,246,0.35); font-size:0.84rem; align-items:center; justify-content:space-between; gap:10px; flex-wrap:wrap;">
+                        <span id="zip-all-status">Preparing ZIP archive…</span>
+                        <div style="display:flex; gap:8px; align-items:center;">
+                            <a id="zip-all-download" href="#" style="display:none; padding:5px 12px; border-radius:8px; background:#2563eb; color:#fff; text-decoration:none; font-weight:600; font-size:0.8rem;">⬇ Download ZIP</a>
+                            <button type="button" id="zip-all-delete" style="display:none; padding:5px 10px; border-radius:8px; background:rgba(239,68,68,0.16); color:#fca5a5; border:1px solid rgba(239,68,68,0.4); cursor:pointer; font-size:0.8rem;">🗑</button>
+                        </div>
                     </div>
 
                     <div class="session-search-row">

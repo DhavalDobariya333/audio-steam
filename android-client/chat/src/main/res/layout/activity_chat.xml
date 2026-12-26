@@ -80,6 +80,14 @@
         </LinearLayout>
 
         <ImageButton
+            android:id="@+id/btnCall"
+            android:layout_width="42dp"
+            android:layout_height="42dp"
+            android:background="?attr/selectableItemBackgroundBorderless"
+            android:contentDescription="Voice call"
+            android:src="@drawable/ic_call" />
+
+        <ImageButton
             android:id="@+id/btnSearch"
             android:layout_width="42dp"
             android:layout_height="42dp"
@@ -139,6 +147,56 @@
     </LinearLayout>
 
     <View android:layout_width="match_parent" android:layout_height="1dp" android:background="@color/chat_divider" />
+
+    <!-- Subtle Snapchat-Style Active / Incoming Call Top Banner -->
+    <LinearLayout
+        android:id="@+id/barCallBanner"
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:layout_marginHorizontal="10dp"
+        android:layout_marginTop="8dp"
+        android:background="@drawable/bg_call_banner"
+        android:gravity="center_vertical"
+        android:orientation="horizontal"
+        android:paddingHorizontal="14dp"
+        android:paddingVertical="9dp"
+        android:visibility="gone">
+
+        <TextView
+            android:id="@+id/tvCallBannerText"
+            android:layout_width="0dp"
+            android:layout_height="wrap_content"
+            android:layout_weight="1"
+            android:fontFamily="sans-serif-medium"
+            android:text="Voice call · Tap to return"
+            android:textColor="#F8FAFC"
+            android:textSize="13sp" />
+
+        <TextView
+            android:id="@+id/btnBannerDecline"
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content"
+            android:layout_marginEnd="8dp"
+            android:background="@drawable/bg_pill_danger"
+            android:paddingHorizontal="12dp"
+            android:paddingVertical="5dp"
+            android:text="Decline"
+            android:textColor="#FFFFFF"
+            android:textSize="11sp"
+            android:visibility="gone" />
+
+        <TextView
+            android:id="@+id/btnBannerAccept"
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content"
+            android:background="@drawable/bg_pill_green"
+            android:paddingHorizontal="12dp"
+            android:paddingVertical="5dp"
+            android:text="Accept"
+            android:textColor="#FFFFFF"
+            android:textSize="11sp"
+            android:visibility="gone" />
+    </LinearLayout>
 
     <!-- Subtle Connection Pill -->
     <TextView

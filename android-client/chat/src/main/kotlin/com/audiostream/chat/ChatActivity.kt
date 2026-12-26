@@ -1,10 +1,14 @@
 package com.audiostream.chat
 
+import android.Manifest
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
+import android.content.pm.PackageManager
+import android.media.MediaPlayer
 import android.os.Bundle
+import android.os.Environment
 import android.os.Handler
 import android.os.Looper
 import android.text.Editable
@@ -17,6 +21,7 @@ import android.widget.LinearLayout
 import android.widget.PopupMenu
 import android.widget.TextView
 import android.widget.Toast
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AlertDialog
 import androidx.appcompat.app.AppCompatActivity
 import androidx.core.content.ContextCompat
@@ -29,7 +34,7 @@ import kotlinx.coroutines.launch
 import org.json.JSONObject
 import java.util.UUID
 
-class ChatActivity : AppCompatActivity(), ChatSocketManager.Listener {
+class ChatActivity : AppCompatActivity(), ChatSocketManager.Listener, WebRtcCallManager.StateListener {
     companion object {
         const val EXTRA_CLIENT_ID = "client_id"
         const val EXTRA_TITLE = "title"
@@ -57,6 +62,22 @@ class ChatActivity : AppCompatActivity(), ChatSocketManager.Listener {
     private lateinit var tvSearchCount: TextView
     private lateinit var scrollQuickReplies: View
     private lateinit var layoutQuickReplies: LinearLayout
+    private lateinit var barCallBanner: View
+    private lateinit var tvCallBannerText: TextView
+    private lateinit var btnBannerAccept: View
+    private lateinit var btnBannerDecline: View
+
+    private var pendingCallAction: (() -> Unit)? = null
+    private val micPermLauncher = registerForActivityResult(
+        ActivityResultContracts.RequestPermission()
+    ) { granted ->
+        if (granted) {
+            pendingCallAction?.invoke()
+        } else {
+            Toast.makeText(this, "Microphone permission is required for calls", Toast.LENGTH_SHORT).show()
+        }
+        pendingCallAction = null
+    }
 
     private var clientId = ""
     private var peerTitle = ""
@@ -106,9 +127,31 @@ class ChatActivity : AppCompatActivity(), ChatSocketManager.Listener {
         tvSearchCount = findViewById(R.id.tvSearchCount)
         scrollQuickReplies = findViewById(R.id.scrollQuickReplies)
         layoutQuickReplies = findViewById(R.id.layoutQuickReplies)
+        barCallBanner = findViewById(R.id.barCallBanner)
+        tvCallBannerText = findViewById(R.id.tvCallBannerText)
+        btnBannerAccept = findViewById(R.id.btnBannerAccept)
+        btnBannerDecline = findViewById(R.id.btnBannerDecline)
 
+        val btnCall = findViewById<ImageButton>(R.id.btnCall)
         val btnQuick = findViewById<ImageButton>(R.id.btnQuickReplies)
         val btnSend = findViewById<ImageButton>(R.id.btnSend)
+
+        WebRtcCallManager.init(this)
+        btnCall.setOnClickListener { initiateVoiceCall() }
+        barCallBanner.setOnClickListener {
+            if (WebRtcCallManager.hasActiveCall()) {
+                startActivity(Intent(this, CallActivity::class.java))
+            }
+        }
+        btnBannerAccept.setOnClickListener {
+            ensureMicThen {
+                WebRtcCallManager.acceptIncomingCall(this)
+                startActivity(Intent(this, CallActivity::class.java))
+            }
+        }
+        btnBannerDecline.setOnClickListener {
+            WebRtcCallManager.declineIncomingCall(this, "")
+        }
 
         btnBack.visibility = if (BuildConfig.IS_ADMIN) View.VISIBLE else View.GONE
         btnBack.setOnClickListener { finish() }
@@ -120,7 +163,10 @@ class ChatActivity : AppCompatActivity(), ChatSocketManager.Listener {
         adapter = MessageAdapter(
             isAdmin = BuildConfig.IS_ADMIN,
             onLongPress = { showMessageActions(it) },
-            onRetryClick = { retryFailedMessage(it) }
+            onRetryClick = { retryFailedMessage(it) },
+            onCallBackClick = { initiateVoiceCall() },
+            onPlayRecordingClick = { playCallRecording(it) },
+            onSaveRecordingClick = { saveCallRecording(it) }
         )
         layoutManager = LinearLayoutManager(this).apply { stackFromEnd = true }
         rv.layoutManager = layoutManager
@@ -220,6 +266,8 @@ class ChatActivity : AppCompatActivity(), ChatSocketManager.Listener {
         super.onResume()
         ChatSocketManager.setActiveChatClientId(clientId)
         ChatSocketManager.addListener(this)
+        WebRtcCallManager.setAppForeground(true)
+        WebRtcCallManager.addListener(this)
         ChatKeepAliveService.start(this)
         ChatNotificationHelper.clearConversation(this, clientId)
         updateConnPill(ChatSocketManager.isConnected())
@@ -237,7 +285,62 @@ class ChatActivity : AppCompatActivity(), ChatSocketManager.Listener {
             ChatSocketManager.setActiveChatClientId("")
         }
         ChatSocketManager.removeListener(this)
+        WebRtcCallManager.removeListener(this)
+        WebRtcCallManager.setAppForeground(false)
         super.onPause()
+    }
+
+    private fun ensureMicThen(action: () -> Unit) {
+        if (ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED) {
+            action()
+        } else {
+            pendingCallAction = action
+            micPermLauncher.launch(Manifest.permission.RECORD_AUDIO)
+        }
+    }
+
+    private fun initiateVoiceCall() {
+        if (WebRtcCallManager.hasActiveCall()) {
+            startActivity(Intent(this, CallActivity::class.java))
+            return
+        }
+        if (!peerOnline) {
+            Toast.makeText(this, "$peerTitle is offline — send a message instead", Toast.LENGTH_SHORT).show()
+            return
+        }
+        ensureMicThen {
+            if (WebRtcCallManager.startOutgoingCall(this, clientId, peerTitle)) {
+                startActivity(Intent(this, CallActivity::class.java))
+            }
+        }
+    }
+
+    override fun onCallStateChanged(state: CallState) {
+        when (state.phase) {
+            CallUiPhase.INCOMING_RINGING -> {
+                barCallBanner.visibility = View.VISIBLE
+                tvCallBannerText.text = "Incoming voice · ${state.peerName}"
+                btnBannerAccept.visibility = View.VISIBLE
+                btnBannerDecline.visibility = View.VISIBLE
+            }
+            CallUiPhase.OUTGOING_RINGING,
+            CallUiPhase.CONNECTING,
+            CallUiPhase.RECONNECTING,
+            CallUiPhase.ACTIVE -> {
+                barCallBanner.visibility = View.VISIBLE
+                val recTag = if (state.isRecording || state.peerRecording) " · ● REC" else ""
+                tvCallBannerText.text = if (state.phase == CallUiPhase.ACTIVE) {
+                    "Voice active$recTag · ${state.qualityLabel} · Tap to open"
+                } else {
+                    "${state.qualityLabel}$recTag · Tap to open"
+                }
+                btnBannerAccept.visibility = View.GONE
+                btnBannerDecline.visibility = View.GONE
+            }
+            else -> {
+                barCallBanner.visibility = View.GONE
+            }
+        }
     }
 
     override fun onConnectionChanged(connected: Boolean) {
@@ -653,6 +756,77 @@ class ChatActivity : AppCompatActivity(), ChatSocketManager.Listener {
             }
         }
         sheet.show()
+    }
+
+    private fun playCallRecording(m: ChatMessage) {
+        val temp = java.io.File(cacheDir, "${m.callId}.m4a")
+        Toast.makeText(this, "Loading recording…", Toast.LENGTH_SHORT).show()
+        lifecycleScope.launch {
+            val res = api.downloadCallRecording(
+                ChatPrefs.getServerUrl(this@ChatActivity),
+                ChatPrefs.getToken(this@ChatActivity),
+                m.callId,
+                temp
+            )
+            if (!res.ok || res.data == null) {
+                Toast.makeText(this@ChatActivity, res.error.ifBlank { "Unable to load recording" }, Toast.LENGTH_SHORT).show()
+                return@launch
+            }
+            val player = MediaPlayer()
+            try {
+                player.setDataSource(res.data.absolutePath)
+                player.prepare()
+                player.start()
+            } catch (e: Exception) {
+                try { player.release() } catch (_: Exception) {}
+                Toast.makeText(this@ChatActivity, "Playback failed", Toast.LENGTH_SHORT).show()
+                return@launch
+            }
+            val dlg = AlertDialog.Builder(this@ChatActivity)
+                .setTitle(m.text.ifBlank { "Call recording" })
+                .setMessage("Playing recording…")
+                .setPositiveButton("Close") { _, _ -> }
+                .apply {
+                    if (BuildConfig.IS_ADMIN) {
+                        setNeutralButton("Delete") { _, _ ->
+                            lifecycleScope.launch {
+                                api.deleteCallRecording(
+                                    ChatPrefs.getServerUrl(this@ChatActivity),
+                                    ChatPrefs.getToken(this@ChatActivity),
+                                    m.callId
+                                )
+                                loadLatestMessages()
+                            }
+                        }
+                    }
+                }
+                .setOnDismissListener {
+                    try { player.stop() } catch (_: Exception) {}
+                    try { player.release() } catch (_: Exception) {}
+                }
+                .create()
+            player.setOnCompletionListener { if (dlg.isShowing) dlg.dismiss() }
+            dlg.show()
+        }
+    }
+
+    private fun saveCallRecording(m: ChatMessage) {
+        val dir = getExternalFilesDir(Environment.DIRECTORY_MUSIC) ?: filesDir
+        val dest = java.io.File(dir, "call_${m.callId}.m4a")
+        Toast.makeText(this, "Saving recording…", Toast.LENGTH_SHORT).show()
+        lifecycleScope.launch {
+            val res = api.downloadCallRecording(
+                ChatPrefs.getServerUrl(this@ChatActivity),
+                ChatPrefs.getToken(this@ChatActivity),
+                m.callId,
+                dest
+            )
+            if (res.ok && res.data != null) {
+                Toast.makeText(this@ChatActivity, "Saved: ${res.data.name}", Toast.LENGTH_LONG).show()
+            } else {
+                Toast.makeText(this@ChatActivity, res.error.ifBlank { "Save failed" }, Toast.LENGTH_SHORT).show()
+            }
+        }
     }
 
     private fun populateQuickReplies() {

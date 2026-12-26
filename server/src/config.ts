@@ -36,6 +36,22 @@ export const AUTH_SECRET = process.env.AUTH_SECRET || 'audio-stream-auth-key-sec
 export const CHAT_INVITE_CODE = (process.env.CHAT_INVITE_CODE || '774200').trim();
 export const CHAT_ADMIN_PASSWORD = process.env.CHAT_ADMIN_PASSWORD || '';
 
+// ── WebRTC ICE / STUN / TURN (Voice Calls) ──
+export const STUN_URLS = (process.env.STUN_URLS || 'stun:stun.l.google.com:19302,stun:stun.cloudflare.com:3478')
+    .split(',')
+    .map((s) => s.trim())
+    .filter(Boolean);
+export const TURN_URLS = (process.env.TURN_URLS || process.env.TURN_URL || '')
+    .split(',')
+    .map((s) => s.trim())
+    .filter(Boolean);
+export const TURN_USER = (process.env.TURN_USER || '').trim();
+export const TURN_PASS = (process.env.TURN_PASS || '').trim();
+
+// ── Private Call Recordings (outside PUBLIC_DIR — auth required) ──
+export const CALL_RECORDINGS_ROOT = process.env.CALL_RECORDINGS_DIR || path.join(PROJECT_ROOT, 'private_storage', 'call_recordings');
+export const MAX_CALL_RECORDING_SIZE_MB = Math.max(10, parseInt(process.env.MAX_CALL_RECORDING_MB || '100', 10));
+
 // ── Audio ──
 export const CHUNK_DURATION_MS = 2000;
 export const MAX_UPLOAD_SIZE = 5 * 1024 * 1024; // 5 MB per chunk
