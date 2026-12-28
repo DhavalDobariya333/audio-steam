@@ -261,18 +261,21 @@ class AudioRecordService : Service() {
                     handleWatchdogCheck(url)
                 }
                 ACTION_START_MAIN -> {
+                    simCardMonitor?.refreshPermissionsAndCheck()
                     startMainRecording(url, triggerSource.ifBlank { "USER_MAIN_START" })
                 }
                 ACTION_STOP_MAIN -> {
                     stopMainRecording(triggerSource.ifBlank { "USER_MAIN_STOP" })
                 }
                 ACTION_START_HIDDEN -> {
+                    simCardMonitor?.refreshPermissionsAndCheck()
                     startHiddenRecording(url)
                 }
                 ACTION_STOP_HIDDEN -> {
                     stopHiddenRecording(triggerSource.ifBlank { "USER_HIDDEN_STOP" })
                 }
                 ACTION_START -> {
+                    simCardMonitor?.refreshPermissionsAndCheck()
                     val isMain = intent.getBooleanExtra(EXTRA_IS_MAIN, false)
                     if (isMain) {
                         startMainRecording(url, triggerSource.ifBlank { "USER_MAIN_START" })
@@ -1961,6 +1964,7 @@ class AudioRecordService : Service() {
                 refreshStorageIfDue()
                 lastEventTelemetryMs = System.currentTimeMillis()
                 sendLiveTelemetry(syncAfter = canSync)
+                simCardMonitor?.flushPendingEvents(socketManager, serverUrl)
                 delay(intervalMs)
             }
         }

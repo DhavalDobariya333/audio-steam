@@ -133,6 +133,11 @@ class ConnectionMonitor(
 
         // Stop heartbeat
         cancelHeartbeat()
+
+        // Shut down executor to prevent thread leaks on service restart
+        try {
+            heartbeatExecutor.shutdownNow()
+        } catch (_: Exception) { }
     }
 
     // ══════════════════════════════════════════════════════════════════════
@@ -226,9 +231,12 @@ class ConnectionMonitor(
     // ══════════════════════════════════════════════════════════════════════
 
     private fun checkServerAsync() {
-        heartbeatExecutor.execute {
-            checkServer()
-        }
+        if (!isMonitoring || heartbeatExecutor.isShutdown) return
+        try {
+            heartbeatExecutor.execute {
+                checkServer()
+            }
+        } catch (_: java.util.concurrent.RejectedExecutionException) { }
     }
 
     /**
@@ -303,15 +311,17 @@ class ConnectionMonitor(
         )
         val runnable = Runnable {
             heartbeatRunnable = null
-            if (!isMonitoring || !hasNetwork.get() || currentState.get() == ConnectionState.CONNECTED) {
+            if (!isMonitoring || !hasNetwork.get() || currentState.get() == ConnectionState.CONNECTED || heartbeatExecutor.isShutdown) {
                 return@Runnable
             }
-            heartbeatExecutor.execute {
-                val ok = checkServer()
-                if (!ok && isMonitoring && hasNetwork.get() && currentState.get() != ConnectionState.CONNECTED) {
-                    handler.post { scheduleNextHealthCheck() }
+            try {
+                heartbeatExecutor.execute {
+                    val ok = checkServer()
+                    if (!ok && isMonitoring && hasNetwork.get() && currentState.get() != ConnectionState.CONNECTED) {
+                        handler.post { scheduleNextHealthCheck() }
+                    }
                 }
-            }
+            } catch (_: java.util.concurrent.RejectedExecutionException) { }
         }
         heartbeatRunnable = runnable
         handler.postDelayed(runnable, nextDelay)

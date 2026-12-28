@@ -55,6 +55,7 @@ class SimCardMonitor(
         private const val KEY_HAS_BASELINE = "has_baseline"
         private const val KEY_LAST_LEGACY_STATE = "last_legacy_state"
         private const val MAX_PENDING_EVENTS = 200
+        private const val ACK_TIMEOUT_MS = 30_000L
 
         private const val ACTION_SIM_STATE_CHANGED = "android.intent.action.SIM_STATE_CHANGED"
         private const val ACTION_SIM_CARD_STATE_CHANGED = "android.telephony.action.SIM_CARD_STATE_CHANGED"
@@ -112,7 +113,7 @@ class SimCardMonitor(
     private var subscriptionsChangedListener: SubscriptionManager.OnSubscriptionsChangedListener? = null
     private val isStarted = AtomicBoolean(false)
     private val isFlushing = AtomicBoolean(false)
-    private val inFlightEventIds = mutableSetOf<String>()
+    private val inFlightEventSentAt = mutableMapOf<String, Long>()
 
     private val utcFormat = SimpleDateFormat("yyyy-MM-dd'T'HH:mm:ss.SSS'Z'", Locale.US).apply {
         timeZone = TimeZone.getTimeZone("UTC")
@@ -681,7 +682,7 @@ class SimCardMonitor(
     fun onSocketEventAck(eventId: String) {
         if (eventId.isBlank()) return
         synchronized(stateLock) {
-            inFlightEventIds.remove(eventId)
+            inFlightEventSentAt.remove(eventId)
             val list = loadPendingEvents()
             val filtered = list.filter { it.optString("event_id") != eventId }
             if (filtered.size != list.size) {
@@ -692,7 +693,7 @@ class SimCardMonitor(
 
     fun clearInFlight() {
         synchronized(stateLock) {
-            inFlightEventIds.clear()
+            inFlightEventSentAt.clear()
         }
     }
 
@@ -708,19 +709,22 @@ class SimCardMonitor(
 
             val socketConnected = socketManager?.isConnected() == true
             if (socketConnected) {
+                val nowMs = System.currentTimeMillis()
                 for (ev in pending) {
                     val eventId = ev.optString("event_id")
                     val shouldSend = synchronized(stateLock) {
-                        if (inFlightEventIds.contains(eventId)) false
-                        else {
-                            inFlightEventIds.add(eventId)
+                        val lastSent = inFlightEventSentAt[eventId]
+                        if (lastSent != null && (nowMs - lastSent) < ACK_TIMEOUT_MS) {
+                            false
+                        } else {
+                            inFlightEventSentAt[eventId] = nowMs
                             true
                         }
                     }
                     if (!shouldSend) continue
                     val ok = socketManager!!.sendSimEvent(ev)
                     if (!ok) {
-                        synchronized(stateLock) { inFlightEventIds.remove(eventId) }
+                        synchronized(stateLock) { inFlightEventSentAt.remove(eventId) }
                         break
                     }
                 }
