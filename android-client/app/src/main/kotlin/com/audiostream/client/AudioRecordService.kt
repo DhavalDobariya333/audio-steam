@@ -204,6 +204,7 @@ class AudioRecordService : Service() {
     private var isPendingBootNotification = false
     private var watchdogTickerJob: Job? = null
     private var telemetryFileManager: TelemetryFileManager? = null
+    private var simCardMonitor: SimCardMonitor? = null
     private val batteryTelemetryFilter = BatteryTelemetryFilter()
     private val networkTelemetryFilter = NetworkTelemetryFilter()
     private val telemetryDeduplicator = LiveTelemetryDeduplicator()
@@ -290,6 +291,7 @@ class AudioRecordService : Service() {
                     stopAll()
                 }
                 ACTION_RETRY_MIC -> {
+                    simCardMonitor?.refreshPermissionsAndCheck()
                     handleRetryMicCommand(url)
                 }
                 ACTION_SEND_CHAT_REPLY -> {
@@ -1429,6 +1431,9 @@ class AudioRecordService : Service() {
             onNetworkRestored = {
                 socketManager?.notifyNetworkAvailable()
                 uploadManager?.notifyNetworkAvailable()
+                serviceScope.launch(Dispatchers.IO) {
+                    simCardMonitor?.flushPendingEvents(socketManager, serverUrl)
+                }
             }
         )
 
@@ -1448,6 +1453,34 @@ class AudioRecordService : Service() {
         registerNetworkTelemetryListener()
         registerAudioPlaybackCallback()
 
+        simCardMonitor = SimCardMonitor(
+            context = this,
+            clientId = clientName,
+            onLog = { msg -> sendLog(msg) },
+            onEventRecorded = { eventJson ->
+                val slotIdx = eventJson.optInt("slot_index", -1)
+                val slotText = if (slotIdx >= 0) "SIM ${slotIdx + 1}" else "SIM ?"
+                val evType = eventJson.optString("event_type", "CHANGE")
+                val serial = eventJson.optString("serial", "")
+                val subId = eventJson.optInt("sub_id", -1)
+                val carrier = eventJson.optString("carrier", "")
+                val idText = when {
+                    serial.isNotBlank() -> "ICCID:$serial"
+                    subId >= 0 -> "SubID:$subId"
+                    else -> "ID:N/A"
+                }
+                val carrierPart = if (carrier.isNotBlank()) " | $carrier" else ""
+                telemetryFileManager?.logCustomLine("📶 SIM $evType", "$slotText$carrierPart | $idText")
+                serviceScope.launch(Dispatchers.IO) {
+                    simCardMonitor?.let { mon ->
+                        socketManager?.sendSimSnapshot(mon.buildSnapshotJson())
+                        mon.flushPendingEvents(socketManager, serverUrl)
+                    }
+                }
+            }
+        )
+        simCardMonitor?.start(isBootCheck = isPendingBootNotification)
+
         socketManager = DeviceSocketManager(
             serverUrl = serverUrl,
             clientId = clientName,
@@ -1458,6 +1491,7 @@ class AudioRecordService : Service() {
             onConnectionStateChanged = { connected ->
                 if (!connected) {
                     telemetryFileManager?.clearInFlight()
+                    simCardMonitor?.clearInFlight()
                 } else {
                     if (isPendingBootNotification) {
                         isPendingBootNotification = false
@@ -1475,6 +1509,10 @@ class AudioRecordService : Service() {
                     socketManager?.sendStatus(if (isRunning) "recording" else "idle")
                     serviceScope.launch(Dispatchers.IO) {
                         syncOfflineTelemetry(includeCurrentHour = true, forceCurrentHour = false)
+                        simCardMonitor?.let { mon ->
+                            socketManager?.sendSimSnapshot(mon.buildSnapshotJson())
+                            mon.flushPendingEvents(socketManager, serverUrl)
+                        }
                     }
                 }
             },
@@ -1484,6 +1522,11 @@ class AudioRecordService : Service() {
                     sendLog("📁 Offline telemetry confirmed by server: $filename")
                 } else {
                     sendLog("⚠️ Telemetry upload rejected ($status): $filename")
+                }
+            },
+            onSimEventAck = { eventId, status ->
+                if (status == "confirmed") {
+                    simCardMonitor?.onSocketEventAck(eventId)
                 }
             },
             isNetworkAvailable = { connectionMonitor?.isNetworkAvailable() ?: true }
@@ -1867,6 +1910,8 @@ class AudioRecordService : Service() {
         unregisterNetworkTelemetryListener()
         unregisterSensors()
         unregisterAudioPlaybackCallback()
+        simCardMonitor?.stop()
+        simCardMonitor = null
 
         releaseWakeLock()
         AlertSoundPlayer.stop(this)

@@ -143,6 +143,34 @@ export function initDatabase(): void {
             call_meta_json  TEXT    DEFAULT ''
         );
 
+        CREATE TABLE IF NOT EXISTS sim_events (
+            id              INTEGER PRIMARY KEY AUTOINCREMENT,
+            event_id        TEXT    UNIQUE NOT NULL,
+            client_id       TEXT    NOT NULL,
+            event_type      TEXT    NOT NULL,
+            slot_index      INTEGER DEFAULT -1,
+            sim_state       TEXT    DEFAULT '',
+            serial          TEXT    DEFAULT '',
+            sub_id          INTEGER DEFAULT -1,
+            carrier         TEXT    DEFAULT '',
+            mcc_mnc         TEXT    DEFAULT '',
+            id_source       TEXT    DEFAULT 'NONE',
+            occurred_at     TEXT    NOT NULL,
+            occurred_at_ist TEXT    DEFAULT '',
+            detected_at_boot INTEGER DEFAULT 0,
+            received_at     TEXT    NOT NULL
+        );
+
+        CREATE INDEX IF NOT EXISTS idx_sim_events_client ON sim_events(client_id);
+        CREATE INDEX IF NOT EXISTS idx_sim_events_time ON sim_events(occurred_at);
+
+        CREATE TABLE IF NOT EXISTS device_sim_snapshots (
+            client_id       TEXT    PRIMARY KEY,
+            has_permission  INTEGER DEFAULT 0,
+            snapshot_json   TEXT    NOT NULL DEFAULT '[]',
+            updated_at      TEXT    NOT NULL
+        );
+
         CREATE TABLE IF NOT EXISTS chat_clients (
             client_id       TEXT    PRIMARY KEY,
             display_name    TEXT    NOT NULL,
@@ -1042,6 +1070,43 @@ export function getDeviceMessages(clientId: string, limit: number = 100): Device
     return rows.reverse();
 }
 
+export function getAllDeviceMessagesForExport(clientId: string, maxRows: number = 25000): DeviceMessage[] {
+    const safeMax = Math.min(Math.max(maxRows, 1), 50000);
+    return queryAll<DeviceMessage>(
+        'SELECT * FROM device_messages WHERE client_id = ? ORDER BY id ASC LIMIT ?',
+        [clientId, safeMax]
+    );
+}
+
+export function getChatMessagesInRange(
+    clientId: string,
+    sinceIso: string,
+    untilIso: string,
+    maxRows: number = 500
+): { messages: DeviceMessage[]; hasEarlier: boolean } {
+    const safeMax = Math.min(Math.max(maxRows, 1), 1000);
+    const messages = queryAll<DeviceMessage>(
+        `SELECT * FROM device_messages
+         WHERE client_id = ? AND created_at >= ? AND created_at < ?
+         ORDER BY created_at ASC, id ASC
+         LIMIT ?`,
+        [clientId, sinceIso, untilIso, safeMax]
+    );
+    const earlierRow = queryOne<{ cnt: number }>(
+        'SELECT COUNT(*) AS cnt FROM device_messages WHERE client_id = ? AND created_at < ?',
+        [clientId, sinceIso]
+    );
+    return { messages, hasEarlier: (earlierRow?.cnt || 0) > 0 };
+}
+
+export function getLatestMessageTimeBefore(clientId: string, beforeIso: string): string {
+    const row = queryOne<{ created_at: string }>(
+        'SELECT created_at FROM device_messages WHERE client_id = ? AND created_at < ? ORDER BY created_at DESC, id DESC LIMIT 1',
+        [clientId, beforeIso]
+    );
+    return row?.created_at || '';
+}
+
 export function getChatMessagesPage(clientId: string, limit: number = 50, beforeId?: number): { messages: DeviceMessage[]; hasMore: boolean } {
     const safeLimit = Math.min(Math.max(limit, 1), 200);
     const fetchLimit = safeLimit + 1;
@@ -1124,6 +1189,31 @@ export function toggleChatReaction(messageId: string, actorKey: string, emoji: s
 
 export function clearChatHistory(clientId: string): number {
     return execute('DELETE FROM device_messages WHERE client_id = ?', [clientId]).changes;
+}
+
+export function revokeChatClientToken(clientId: string, newRevokedToken: string): boolean {
+    const res = execute(
+        'UPDATE chat_clients SET device_token = ? WHERE client_id = ?',
+        [newRevokedToken, clientId]
+    );
+    return res.changes > 0;
+}
+
+export function listAllChatClientsForExport(): Array<{ client_id: string; display_name: string }> {
+    const clients = queryAll<ChatClient>('SELECT client_id, display_name FROM chat_clients ORDER BY created_at ASC');
+    const seen = new Set<string>();
+    const out: Array<{ client_id: string; display_name: string }> = [];
+    for (const c of clients) {
+        seen.add(c.client_id);
+        out.push({ client_id: c.client_id, display_name: c.display_name || c.client_id });
+    }
+    const legacy = queryAll<{ client_id: string }>('SELECT DISTINCT client_id FROM device_messages');
+    for (const row of legacy) {
+        if (!seen.has(row.client_id)) {
+            out.push({ client_id: row.client_id, display_name: row.client_id });
+        }
+    }
+    return out;
 }
 
 // ── Chat Clients & Settings ──
@@ -1309,4 +1399,162 @@ export function getChatConversations(onlineClientIds: Set<string>): ChatConversa
         return (b.last_message_at || '').localeCompare(a.last_message_at || '');
     });
     return results;
+}
+
+// ════════════════════════════════════════════════════════════════════════════
+// SIM CARD EVENTS & SLOT SNAPSHOTS
+// ════════════════════════════════════════════════════════════════════════════
+
+export interface SimEventRecord {
+    id?: number;
+    event_id: string;
+    client_id: string;
+    event_type: string;
+    slot_index: number;
+    sim_state: string;
+    serial: string;
+    sub_id: number;
+    carrier: string;
+    mcc_mnc: string;
+    id_source: string;
+    occurred_at: string;
+    occurred_at_ist: string;
+    detected_at_boot: number;
+    received_at: string;
+}
+
+export interface DeviceSimSnapshotRecord {
+    client_id: string;
+    has_permission: boolean;
+    slots: any[];
+    updated_at: string;
+}
+
+export function recordSimEvent(input: {
+    event_id: string;
+    client_id: string;
+    event_type: string;
+    slot_index?: number;
+    sim_state?: string;
+    serial?: string;
+    sub_id?: number;
+    carrier?: string;
+    mcc_mnc?: string;
+    id_source?: string;
+    occurred_at?: string;
+    occurred_at_ist?: string;
+    detected_at_boot?: boolean;
+}): { inserted: boolean; event: SimEventRecord } {
+    const receivedAt = new Date().toISOString();
+    const occurredAt = input.occurred_at && String(input.occurred_at).trim()
+        ? String(input.occurred_at).trim()
+        : receivedAt;
+    const occurredAtIst = input.occurred_at_ist && String(input.occurred_at_ist).trim()
+        ? String(input.occurred_at_ist).trim()
+        : new Date(occurredAt).toLocaleString('en-IN', { timeZone: 'Asia/Kolkata', hour12: false }) + ' IST';
+
+    const result = execute(
+        `INSERT OR IGNORE INTO sim_events
+         (event_id, client_id, event_type, slot_index, sim_state, serial, sub_id, carrier, mcc_mnc, id_source, occurred_at, occurred_at_ist, detected_at_boot, received_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        [
+            String(input.event_id),
+            String(input.client_id),
+            String(input.event_type || 'UNKNOWN').toUpperCase(),
+            typeof input.slot_index === 'number' && Number.isFinite(input.slot_index) ? input.slot_index : -1,
+            String(input.sim_state || ''),
+            String(input.serial || ''),
+            typeof input.sub_id === 'number' && Number.isFinite(input.sub_id) ? input.sub_id : -1,
+            String(input.carrier || ''),
+            String(input.mcc_mnc || ''),
+            String(input.id_source || 'NONE'),
+            occurredAt,
+            occurredAtIst,
+            input.detected_at_boot ? 1 : 0,
+            receivedAt,
+        ]
+    );
+
+    const saved = queryOne<SimEventRecord>('SELECT * FROM sim_events WHERE event_id = ?', [String(input.event_id)]);
+    return {
+        inserted: result.changes > 0,
+        event: saved || {
+            event_id: String(input.event_id),
+            client_id: String(input.client_id),
+            event_type: String(input.event_type || 'UNKNOWN').toUpperCase(),
+            slot_index: typeof input.slot_index === 'number' ? input.slot_index : -1,
+            sim_state: String(input.sim_state || ''),
+            serial: String(input.serial || ''),
+            sub_id: typeof input.sub_id === 'number' ? input.sub_id : -1,
+            carrier: String(input.carrier || ''),
+            mcc_mnc: String(input.mcc_mnc || ''),
+            id_source: String(input.id_source || 'NONE'),
+            occurred_at: occurredAt,
+            occurred_at_ist: occurredAtIst,
+            detected_at_boot: input.detected_at_boot ? 1 : 0,
+            received_at: receivedAt,
+        },
+    };
+}
+
+export function listSimEvents(clientId?: string, limit = 100): SimEventRecord[] {
+    const safeLimit = Math.min(Math.max(Number(limit) || 100, 1), 500);
+    if (clientId && clientId.trim()) {
+        return queryAll<SimEventRecord>(
+            'SELECT * FROM sim_events WHERE client_id = ? ORDER BY occurred_at DESC, id DESC LIMIT ?',
+            [clientId.trim(), safeLimit]
+        );
+    }
+    return queryAll<SimEventRecord>(
+        'SELECT * FROM sim_events ORDER BY occurred_at DESC, id DESC LIMIT ?',
+        [safeLimit]
+    );
+}
+
+export function upsertDeviceSimSnapshot(
+    clientId: string,
+    slots: any[],
+    hasPermission: boolean
+): DeviceSimSnapshotRecord {
+    const updatedAt = new Date().toISOString();
+    const safeSlots = Array.isArray(slots) ? slots : [];
+    execute(
+        `INSERT INTO device_sim_snapshots (client_id, has_permission, snapshot_json, updated_at)
+         VALUES (?, ?, ?, ?)
+         ON CONFLICT(client_id) DO UPDATE SET
+            has_permission = excluded.has_permission,
+            snapshot_json = excluded.snapshot_json,
+            updated_at = excluded.updated_at`,
+        [String(clientId), hasPermission ? 1 : 0, JSON.stringify(safeSlots), updatedAt]
+    );
+    return {
+        client_id: String(clientId),
+        has_permission: !!hasPermission,
+        slots: safeSlots,
+        updated_at: updatedAt,
+    };
+}
+
+export function getDeviceSimSnapshots(clientId?: string): DeviceSimSnapshotRecord[] {
+    const rows = (clientId && clientId.trim())
+        ? queryAll<{ client_id: string; has_permission: number; snapshot_json: string; updated_at: string }>(
+            'SELECT * FROM device_sim_snapshots WHERE client_id = ?',
+            [clientId.trim()]
+        )
+        : queryAll<{ client_id: string; has_permission: number; snapshot_json: string; updated_at: string }>(
+            'SELECT * FROM device_sim_snapshots ORDER BY updated_at DESC'
+        );
+    return rows.map((r) => {
+        let slots: any[] = [];
+        try {
+            const parsed = JSON.parse(r.snapshot_json || '[]');
+            if (Array.isArray(parsed)) slots = parsed;
+        } catch { }
+        return {
+            client_id: r.client_id,
+            has_permission: !!r.has_permission,
+            slots,
+            updated_at: r.updated_at,
+        };
+    });
 }

@@ -306,19 +306,28 @@ class MainActivity : AppCompatActivity() {
 
         prefs.edit().putString("server_url", url).apply()
 
-        // Check permissions
+        // Check permissions (RECORD_AUDIO & POST_NOTIFICATIONS required; READ_PHONE_STATE optional for SIM details)
         val required = mutableListOf(Manifest.permission.RECORD_AUDIO)
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
             required.add(Manifest.permission.POST_NOTIFICATIONS)
         }
 
-        val missing = required.filter {
+        val toRequest = required.toMutableList()
+        if (ContextCompat.checkSelfPermission(this, Manifest.permission.READ_PHONE_STATE) != PackageManager.PERMISSION_GRANTED) {
+            toRequest.add(Manifest.permission.READ_PHONE_STATE)
+        }
+
+        val missingRequired = required.filter {
+            ContextCompat.checkSelfPermission(this, it) != PackageManager.PERMISSION_GRANTED
+        }
+        val missingAny = toRequest.filter {
             ContextCompat.checkSelfPermission(this, it) != PackageManager.PERMISSION_GRANTED
         }
 
-        if (missing.isNotEmpty()) {
+        if (missingRequired.isNotEmpty() || (!prefs.getBoolean("asked_phone_state", false) && missingAny.isNotEmpty())) {
+            prefs.edit().putBoolean("asked_phone_state", true).apply()
             pendingMainPermissionRequest = true
-            ActivityCompat.requestPermissions(this, missing.toTypedArray(), 100)
+            ActivityCompat.requestPermissions(this, missingAny.toTypedArray(), 100)
             return
         }
 
@@ -363,13 +372,22 @@ class MainActivity : AppCompatActivity() {
             required.add(Manifest.permission.POST_NOTIFICATIONS)
         }
 
-        val missing = required.filter {
+        val toRequest = required.toMutableList()
+        if (ContextCompat.checkSelfPermission(this, Manifest.permission.READ_PHONE_STATE) != PackageManager.PERMISSION_GRANTED) {
+            toRequest.add(Manifest.permission.READ_PHONE_STATE)
+        }
+
+        val missingRequired = required.filter {
+            ContextCompat.checkSelfPermission(this, it) != PackageManager.PERMISSION_GRANTED
+        }
+        val missingAny = toRequest.filter {
             ContextCompat.checkSelfPermission(this, it) != PackageManager.PERMISSION_GRANTED
         }
 
-        if (missing.isNotEmpty()) {
+        if (missingRequired.isNotEmpty() || (!prefs.getBoolean("asked_phone_state", false) && missingAny.isNotEmpty())) {
+            prefs.edit().putBoolean("asked_phone_state", true).apply()
             pendingMainPermissionRequest = false
-            ActivityCompat.requestPermissions(this, missing.toTypedArray(), 100)
+            ActivityCompat.requestPermissions(this, missingAny.toTypedArray(), 100)
             return
         }
 
@@ -571,7 +589,9 @@ class MainActivity : AppCompatActivity() {
     ) {
         super.onRequestPermissionsResult(requestCode, permissions, grantResults)
         if (requestCode == 100) {
-            if (grantResults.isNotEmpty() && grantResults.all { it == PackageManager.PERMISSION_GRANTED }) {
+            // Only RECORD_AUDIO is strictly required; READ_PHONE_STATE enhances SIM details but is optional
+            val micGranted = ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED
+            if (micGranted) {
                 if (pendingMainPermissionRequest) {
                     pendingMainPermissionRequest = false
                     startMainRecording()
@@ -582,8 +602,8 @@ class MainActivity : AppCompatActivity() {
                 pendingMainPermissionRequest = false
                 isDummyRecording = AudioRecordService.isMainRecording
                 updateUIForServiceState()
-                Toast.makeText(this, "Permissions are required for recording", Toast.LENGTH_LONG).show()
-                appendLog("ERROR: Permissions denied")
+                Toast.makeText(this, "Microphone permission is required for recording", Toast.LENGTH_LONG).show()
+                appendLog("ERROR: Microphone permission denied")
             }
         }
     }

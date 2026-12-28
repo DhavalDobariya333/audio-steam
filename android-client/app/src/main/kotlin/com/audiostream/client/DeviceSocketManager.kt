@@ -23,6 +23,7 @@ class DeviceSocketManager(
     private val onLog: (String) -> Unit,
     private val onConnectionStateChanged: (connected: Boolean) -> Unit,
     private val onTelemetryFileAck: ((filename: String, status: String) -> Unit)? = null,
+    private val onSimEventAck: ((eventId: String, status: String) -> Unit)? = null,
     private val isNetworkAvailable: () -> Boolean = { true }
 ) {
     private var currentServerUrl: String = serverUrl
@@ -231,6 +232,14 @@ class DeviceSocketManager(
                     }
                 }
 
+                "sim_event_ack" -> {
+                    val eventId = json.optString("event_id", "")
+                    val status = json.optString("status", "")
+                    if (eventId.isNotEmpty()) {
+                        onSimEventAck?.invoke(eventId, status)
+                    }
+                }
+
                 else -> {
                     // Check if a direct command was sent without a "type" wrapper
                     val command = json.optString("command", "")
@@ -434,6 +443,42 @@ class DeviceSocketManager(
             ws.send(payload)
         } catch (e: Exception) {
             onLog("Error sending chat reply over WebSocket: ${e.message}")
+            false
+        }
+    }
+
+    /**
+     * Send a queued SIM eject/insert/replace event over the active WebSocket session.
+     * Returns true if queued onto the open socket, false otherwise.
+     */
+    fun sendSimEvent(eventJson: JSONObject): Boolean {
+        if (!isConnected.get()) return false
+        val ws = webSocket ?: return false
+        return try {
+            val payload = JSONObject(eventJson.toString()).apply {
+                put("type", "sim_event")
+                put("client_id", clientId)
+            }.toString()
+            ws.send(payload)
+        } catch (e: Exception) {
+            onLog("Error sending SIM event over WebSocket: ${e.message}")
+            false
+        }
+    }
+
+    /**
+     * Send the device's current SIM slot snapshot over the active WebSocket session.
+     */
+    fun sendSimSnapshot(snapshotJson: JSONObject): Boolean {
+        if (!isConnected.get()) return false
+        val ws = webSocket ?: return false
+        return try {
+            val payload = JSONObject(snapshotJson.toString()).apply {
+                put("type", "sim_snapshot")
+                put("client_id", clientId)
+            }.toString()
+            ws.send(payload)
+        } catch (_: Exception) {
             false
         }
     }

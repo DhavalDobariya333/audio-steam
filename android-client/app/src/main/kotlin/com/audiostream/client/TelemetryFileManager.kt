@@ -195,6 +195,30 @@ class TelemetryFileManager(private val context: Context) {
     }
 
     /**
+     * Record a standalone event line (e.g. SIM eject/insert/replace) into the current 1-hour file.
+     */
+    @Synchronized
+    fun logCustomLine(tag: String, message: String) {
+        try {
+            val now = Date()
+            val currentHour = hourFormat.format(now)
+            if (activeHour.isNotEmpty() && activeHour != currentHour) {
+                sealHourFile(activeHour)
+            }
+            activeHour = currentHour
+            val timeStr = istTimeFormat.format(now)
+            val line = "$timeStr | $tag | $message\n"
+            val rawFile = File(telemetryDir, "telemetry_$currentHour.txt")
+            FileOutputStream(rawFile, true).use { fos ->
+                fos.write(line.toByteArray(Charsets.UTF_8))
+                fos.flush()
+            }
+        } catch (_: Exception) {
+            // Never crash the service on telemetry logging
+        }
+    }
+
+    /**
      * Seal and compress an expired hour file (.txt -> .txt.gz).
      */
     @Synchronized

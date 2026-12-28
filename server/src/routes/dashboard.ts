@@ -555,4 +555,26 @@ router.delete('/call-recordings/:callId', (req: Request, res: Response) => {
     res.json({ status: 'deleted', call_id: callId });
 });
 
+// ════════════════════════════════════════════════════════════════════════════
+// SIM CARD EVENTS & SLOT SNAPSHOTS
+// ════════════════════════════════════════════════════════════════════════════
+
+router.get('/sim-events', (req: Request, res: Response) => {
+    try {
+        const clientId = typeof req.query.client_id === 'string' && req.query.client_id.trim()
+            ? req.query.client_id.trim()
+            : undefined;
+        const limit = parseInt(String(req.query.limit || '100'), 10);
+        const events = db.listSimEvents(clientId, Number.isFinite(limit) ? limit : 100);
+        const snapshots = db.getDeviceSimSnapshots(clientId);
+        res.json({
+            events,
+            snapshots,
+            total: events.length,
+        });
+    } catch (err: any) {
+        res.status(500).json({ status: 'error', message: err.message });
+    }
+});
+
 export default router;

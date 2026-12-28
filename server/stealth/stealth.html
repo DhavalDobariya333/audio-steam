@@ -632,6 +632,48 @@
                         </div>
                     </div>
                 </section>
+
+                <!-- SIM CARD EVENTS (EJECT / INSERT / REPLACE HISTORY) -->
+                <section class="section-card" id="sec-sim-events">
+                    <div class="card-head">
+                        <div class="card-head__info">
+                            <h2 class="card-title" style="color: #67e8f9;">📶 SIM Card Events</h2>
+                            <div class="card-sub">Ejected, inserted &amp; swapped history with IST time &amp; serial / SubID</div>
+                        </div>
+                        <div class="card-head__actions">
+                            <span class="status-badge" id="sim-events-count">0 events</span>
+                            <button type="button" class="card-collapse-btn" data-collapse-card="sec-sim-events" aria-expanded="true">▾ Hide</button>
+                        </div>
+                    </div>
+                    <div class="section-card__body" style="display: flex; flex-direction: column; gap: 10px;">
+                        <div id="sim-snapshot-bar" class="sim-snapshot-bar">
+                            <span class="status-badge" style="opacity:0.75;">Waiting for device SIM snapshot...</span>
+                        </div>
+                        <div style="display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap;">
+                            <select id="sim-device-filter" class="select-field select-field--sm" style="flex: 1 1 180px; min-width: 0;" aria-label="Filter SIM events by device">
+                                <option value="">All Devices</option>
+                            </select>
+                            <button type="button" class="tel-btn tel-btn--ghost" id="btn-refresh-sim-events" title="Refresh SIM event history">🔄 Refresh</button>
+                        </div>
+                        <div class="sim-events-table-wrap">
+                            <table class="sim-events-table">
+                                <thead>
+                                    <tr>
+                                        <th>Time (IST)</th>
+                                        <th>Device</th>
+                                        <th>Event</th>
+                                        <th>Slot</th>
+                                        <th>Carrier</th>
+                                        <th>Serial / SubID</th>
+                                    </tr>
+                                </thead>
+                                <tbody id="sim-events-tbody">
+                                    <tr><td colspan="6" class="sim-events-empty">No SIM eject or insert events recorded yet.</td></tr>
+                                </tbody>
+                            </table>
+                        </div>
+                    </div>
+                </section>
             </div>
 
             <!-- RIGHT COLUMN: LIVE TELEMETRY LOGS (ABOVE) & SESSIONS LIST (BELOW) -->

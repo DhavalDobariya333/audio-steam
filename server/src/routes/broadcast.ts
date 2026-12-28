@@ -1606,6 +1606,53 @@ router.post('/chat/reply', (req: Request, res: Response) => {
 });
 
 // ════════════════════════════════════════════════════════════════════════════
+// SIM CARD EVENT (APK HTTP fallback when WebSocket is temporarily offline)
+// ════════════════════════════════════════════════════════════════════════════
+
+router.post('/sim-event', (req: Request, res: Response) => {
+    try {
+        const body = req.body || {};
+        const clientId = String(body.client_id || '').trim();
+        const eventId = typeof body.event_id === 'string' && body.event_id.trim()
+            ? body.event_id.trim()
+            : `sim_${uuidv4()}`;
+
+        if (!clientId) {
+            res.status(400).json({ status: 'error', message: 'Missing client_id' });
+            return;
+        }
+
+        const { inserted, event } = db.recordSimEvent({
+            event_id: eventId,
+            client_id: clientId,
+            event_type: typeof body.event_type === 'string' ? body.event_type : 'UNKNOWN',
+            slot_index: typeof body.slot_index === 'number' ? body.slot_index : -1,
+            sim_state: typeof body.sim_state === 'string' ? body.sim_state : '',
+            serial: typeof body.serial === 'string' ? body.serial : '',
+            sub_id: typeof body.sub_id === 'number' ? body.sub_id : -1,
+            carrier: typeof body.carrier === 'string' ? body.carrier : '',
+            mcc_mnc: typeof body.mcc_mnc === 'string' ? body.mcc_mnc : '',
+            id_source: typeof body.id_source === 'string' ? body.id_source : 'NONE',
+            occurred_at: typeof body.occurred_at === 'string' ? body.occurred_at : undefined,
+            occurred_at_ist: typeof body.occurred_at_ist === 'string' ? body.occurred_at_ist : undefined,
+            detected_at_boot: body.detected_at_boot === true || body.detected_at_boot === 1,
+        });
+
+        if (inserted) {
+            const slotLabel = event.slot_index >= 0 ? `SIM ${event.slot_index + 1}` : 'SIM ?';
+            const idLabel = event.serial ? `ICCID:${event.serial}` : (event.sub_id >= 0 ? `SubID:${event.sub_id}` : 'ID:N/A');
+            console.log(`[broadcast] 📶 SIM ${event.event_type} via HTTP from ${clientId}: ${slotLabel}${event.carrier ? ' ' + event.carrier : ''} (${idLabel})`);
+            broadcastLiveEvent({ type: 'sim_event', data: event });
+        }
+
+        res.json({ status: 'ok', event_id: eventId, inserted, event });
+    } catch (err: any) {
+        console.error('[broadcast] Error recording sim event:', err);
+        res.status(500).json({ status: 'error', message: err.message });
+    }
+});
+
+// ════════════════════════════════════════════════════════════════════════════
 // GET SESSION INFO (Must remain after /command to prevent route shadowing)
 // ════════════════════════════════════════════════════════════════════════════
 

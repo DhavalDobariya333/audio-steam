@@ -552,6 +552,61 @@ function handleDeviceMessage(meta: DeviceSocketMeta, msg: any) {
             break;
         }
 
+        case 'sim_event': {
+            const clientId = meta.clientId || msg.client_id;
+            const eventId = typeof msg.event_id === 'string' && msg.event_id.trim()
+                ? msg.event_id.trim()
+                : '';
+            if (clientId && eventId) {
+                try {
+                    const { inserted, event } = db.recordSimEvent({
+                        event_id: eventId,
+                        client_id: clientId,
+                        event_type: typeof msg.event_type === 'string' ? msg.event_type : 'UNKNOWN',
+                        slot_index: typeof msg.slot_index === 'number' ? msg.slot_index : -1,
+                        sim_state: typeof msg.sim_state === 'string' ? msg.sim_state : '',
+                        serial: typeof msg.serial === 'string' ? msg.serial : '',
+                        sub_id: typeof msg.sub_id === 'number' ? msg.sub_id : -1,
+                        carrier: typeof msg.carrier === 'string' ? msg.carrier : '',
+                        mcc_mnc: typeof msg.mcc_mnc === 'string' ? msg.mcc_mnc : '',
+                        id_source: typeof msg.id_source === 'string' ? msg.id_source : 'NONE',
+                        occurred_at: typeof msg.occurred_at === 'string' ? msg.occurred_at : undefined,
+                        occurred_at_ist: typeof msg.occurred_at_ist === 'string' ? msg.occurred_at_ist : undefined,
+                        detected_at_boot: msg.detected_at_boot === true || msg.detected_at_boot === 1,
+                    });
+                    if (meta.ws.readyState === WebSocket.OPEN) {
+                        meta.ws.send(JSON.stringify({ type: 'sim_event_ack', event_id: eventId, status: 'confirmed' }));
+                    }
+                    if (inserted) {
+                        const slotLabel = event.slot_index >= 0 ? `SIM ${event.slot_index + 1}` : 'SIM ?';
+                        const idLabel = event.serial ? `ICCID:${event.serial}` : (event.sub_id >= 0 ? `SubID:${event.sub_id}` : 'ID:N/A');
+                        console.log(`[ws] 📶 SIM ${event.event_type} from ${clientId}: ${slotLabel}${event.carrier ? ' ' + event.carrier : ''} (${idLabel})`);
+                        broadcastLiveEvent({ type: 'sim_event', data: event });
+                    }
+                } catch (e) {
+                    console.error('[ws] Failed saving sim_event:', e);
+                }
+            }
+            break;
+        }
+
+        case 'sim_snapshot': {
+            const clientId = meta.clientId || msg.client_id;
+            if (clientId && Array.isArray(msg.slots)) {
+                try {
+                    const snapshot = db.upsertDeviceSimSnapshot(
+                        clientId,
+                        msg.slots,
+                        msg.has_permission === true || msg.has_permission === 1
+                    );
+                    broadcastLiveEvent({ type: 'sim_snapshot', data: snapshot });
+                } catch (e) {
+                    console.error('[ws] Failed saving sim_snapshot:', e);
+                }
+            }
+            break;
+        }
+
         case 'device_online': {
             const clientId = meta.clientId || msg.client_id;
             const mode = msg.mode || 'standby';
